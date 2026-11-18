@@ -1,0 +1,7 @@
+{
+  "agent": "c6",
+  "ready_for_run": true,
+  "branch": "feat/coredevice-shim-2026-11",
+  "env_flags": ["MACRUN_COREDEVICE_STUB=1"],
+  "expected_outcomes": ["'Unable to load simulator devices' alert never appears", "Xcode device picker shows 1 physical device"]
+}

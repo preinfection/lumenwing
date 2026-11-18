@@ -8,6 +8,7 @@
 #   components: AE AppKit CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox
 #               HIServices
 #               ServiceManagement Foundation CFNetwork xar corecrypto CloudKit
+#               CoreFoundation libobjc libswiftDarwin SoftLinking libMobileGestalt OSLog
 #               (default: all)
 set -e
 SRC="${MACRUN_DARLING_SRC:-/root/darling/src}"
@@ -15,6 +16,7 @@ BUILD="${MACRUN_DARLING_BUILD:-/root/darling/build}"
 INST="${MACRUN_DARLING_INST:-/usr/local/libexec/darling}"
 ADD="${MACRUN_DARLING_ADD:-/root/macrun-darling-additions}"
 WIN="${MACRUN_DARLING_WIN:-/mnt/c/Users/ekfb2/projects/macrun/wsl/darling-additions}"
+GAP_STUBS="${MACRUN_GAP_STUBS:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/gap-stubs}"
 
 NOBUILD=
 MANIFEST_ONLY=
@@ -26,7 +28,7 @@ while [[ "$1" == --* ]]; do
   esac
 done
 COMPONENTS=("$@")
-[ ${#COMPONENTS[@]} -eq 0 ] && COMPONENTS=(AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit)
+[ ${#COMPONENTS[@]} -eq 0 ] && COMPONENTS=(AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit libobjc libswiftDarwin SoftLinking libMobileGestalt OSLog)
 
 # fresh LF copy of the additions
 rm -rf "$ADD"; mkdir -p "$ADD"
@@ -362,6 +364,37 @@ PY
     include_once $d/CloudKit.m '#include "macrun-constants.m"'
     grep -rq 'CKCurrentUserDefaultName' $d/*.m || include_once $d/macrun-constants.m 'NSString* const CKCurrentUserDefaultName = @"__defaultOwner__";'
     want src/frameworks/CloudKit/CloudKit ;;
+  libobjc|CoreFoundation|libswiftDarwin|SoftLinking|libMobileGestalt|OSLog)
+    # The gap-stubs/ components are self-contained dylibs built from C/ObjC stubs.
+    # We build them via the Makefile in each subdir and install directly.
+    d="$GAP_STUBS/$c"
+    want_name="lib${c}_additions.so"
+    # Need to handle special names
+    [[ "$c" == "CoreFoundation" ]] && want_name="libcf_additions.so"
+    [[ "$c" == "libobjc" ]] && want_name="libobjc_additions.so"
+    [[ "$c" == "libMobileGestalt" ]] && want_name="libMobileGestalt_additions.so"
+    [[ "$c" == "OSLog" ]] && want_name="OSLog_additions.so"
+    [[ "$c" == "SoftLinking" ]] && want_name="SoftLinking_additions.so"
+
+    # Build it in-place using its Makefile
+    (cd "$d" && make -f Makefile)
+    
+    # Define install destination
+    case $c in
+        CoreFoundation) dest="$INST/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" ;;
+        libobjc) dest="$INST/usr/lib/libobjc.A.dylib" ;;
+        libswiftDarwin) dest="$INST/usr/lib/swift/libswiftDarwin.dylib" ;;
+        SoftLinking) dest="$INST/System/Library/PrivateFrameworks/SoftLinking.framework/Versions/A/SoftLinking" ;;
+        libMobileGestalt) dest="$INST/usr/lib/libMobileGestalt.dylib" ;;
+        OSLog) dest="$INST/usr/lib/system/libsystem_trace.dylib" ;;
+    esac
+    
+    [ -z "$dest" ] && { echo "!! unknown gap-stub $c"; exit 1; }
+    backup "$dest"
+    cp "$d/$want_name" "$dest"
+    echo "installed $want_name -> $dest"
+    # No build/ninja for these - they are already built
+    ;;
   *) echo "unknown component $c"; exit 1 ;;
   esac
 done
