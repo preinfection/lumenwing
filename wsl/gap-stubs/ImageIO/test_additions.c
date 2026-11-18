@@ -530,6 +530,70 @@ static void test_all_181_exported_symbols(void) {
     dlclose(h);
 }
 
+static void anim_cb(void *lit_raw, size_t index, CGImageRef img, bool *stop) {
+    struct EnumCtx { int count; int stop_after; };
+    struct AnimLit {
+        void *isa; int flags; int reserved;
+        void (*invoke)(void *, size_t, CGImageRef, bool *);
+        void *desc; struct EnumCtx *ctx;
+    } *lit = (struct AnimLit *)lit_raw;
+    assert(img != NULL && iio_image_get_width(img) == 48 && iio_image_get_height(img) == 32);
+    (void)index;
+    lit->ctx->count++;
+    if (lit->ctx->stop_after > 0 && lit->ctx->count >= lit->ctx->stop_after) {
+        *stop = true;
+    }
+}
+
+static void test_incremental_gif_and_animation(void) {
+    assert(CGImageSourceGetTypeID() != 0);
+    assert(CGImageDestinationGetTypeID() != 0);
+    assert(CGImageSourceGetTypeID() != CGImageDestinationGetTypeID());
+
+    /* GIF89a 48x32 header */
+    const uint8_t gif89a[14] = {
+        'G', 'I', 'F', '8', '9', 'a',
+        48, 0,  /* width = 48 (LE) */
+        32, 0,  /* height = 32 (LE) */
+        0xF7, 0x00, 0x00, 0x3B
+    };
+    CGImageSourceRef inc = CGImageSourceCreateIncremental(NULL);
+    assert(inc != NULL);
+    assert(CGImageSourceGetStatus(inc) == kCGImageStatusReadingHeader);
+
+    CFDataRef part = iio_cfdata_create(gif89a, 6);
+    CGImageSourceUpdateData(inc, part, false);
+    assert(CGImageSourceGetStatus(inc) == kCGImageStatusIncomplete);
+    iio_cfrelease(part);
+
+    CFDataRef full = iio_cfdata_create(gif89a, sizeof(gif89a));
+    CGImageSourceUpdateData(inc, full, true);
+    assert(CGImageSourceGetStatus(inc) == kCGImageStatusComplete);
+
+    CFDictionaryRef gprops = CGImageSourceCopyProperties(inc, NULL);
+    CFStringRef k_pw = iio_cfstring_create("PixelWidth");
+    CFStringRef k_ph = iio_cfstring_create("PixelHeight");
+    int64_t gw = 0, gh = 0;
+    assert(iio_cfnumber_get_int(iio_cfdict_get(gprops, k_pw), &gw) && gw == 48);
+    assert(iio_cfnumber_get_int(iio_cfdict_get(gprops, k_ph), &gh) && gh == 32);
+
+    struct { int count; int stop_after; } actx = {0, 1};
+    struct {
+        void *isa; int flags; int reserved;
+        void (*invoke)(void *, size_t, CGImageRef, bool *);
+        void *desc; void *user;
+    } ablk = { NULL, 0, 0, anim_cb, NULL, &actx };
+    assert(CGAnimateImageDataWithBlock(full, NULL, &ablk) == 0);
+    assert(actx.count == 1);
+    assert(CGAnimateImageDataWithBlock(NULL, NULL, &ablk) == -22140);
+
+    iio_cfrelease(k_pw);
+    iio_cfrelease(k_ph);
+    iio_cfrelease(gprops);
+    iio_cfrelease(full);
+    iio_cfrelease(inc);
+}
+
 int main(void) {
     iio_reset_logged_call_count();
     test_utis_and_extensions();
@@ -537,10 +601,11 @@ int main(void) {
     test_metadata_xmp_and_enumeration();
     test_jpeg_writer_aux_data_and_hdr_helpers();
     test_all_181_exported_symbols();
+    test_incremental_gif_and_animation();
 
     uint64_t calls = iio_get_logged_call_count();
-    assert(calls >= 50);
-    printf("PASS: ImageIO gap-stubs verified (%llu logged stub calls, 181/181 exported symbols).\n",
+    assert(calls >= 60);
+    printf("PASS: ImageIO gap-stubs verified (%llu logged stub calls, 187/187 exported symbols).\n",
            (unsigned long long)calls);
     return 0;
 }
