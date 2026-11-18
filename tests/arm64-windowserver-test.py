@@ -302,6 +302,26 @@ class Handlers(unittest.TestCase):
         self.server.update_unobscured()
         record = self.server.handle(request(30117, local=endpoint))['descriptors'][0]['data']
         self.assertEqual(struct.unpack_from('<3I', record, 8), (1318, self.server.notification_sequence, 0))
+    def test_30479_validates_the_issued_unobscured_security_token_until_occluded(self):
+        self.kernel.ports[1] = dict(kind='guest')
+        endpoint = self.connect()['descriptors'][0]['name']
+        self.server.windows[12] = dict(endpoint=endpoint, visible=True, layer_context=12)
+        self.server.handle(request(30379, NDR + struct.pack('<III', 2, 1318, 1319), local=endpoint))
+        record = self.server.handle(request(30117, local=endpoint))['descriptors'][0]['data']
+        token, = struct.unpack_from('<Q', record, 28)
+        for check, expected in ((token, 1), (token + 5, 1), (token - 1, 0)):
+            reply = self.server.handle(request(30479, NDR + struct.pack('<IQ', 12, check), local=endpoint))
+            self.assertEqual(reply, dict(id=30579, body=NDR + struct.pack('<iB3x', 0, expected), descriptors=[]))
+            self.assertEqual(24 + len(reply['body']), 40)
+        # Unknown context or occluded again (1318) returns valid=0.
+        self.assertEqual(self.server.handle(request(30479, NDR + struct.pack('<IQ', 99, token), local=endpoint))['body'], NDR + struct.pack('<iB3x', 0, 0))
+        self.server.windows[12]['visible'] = False
+        self.server.update_unobscured()
+        self.assertEqual(self.server.handle(request(30479, NDR + struct.pack('<IQ', 12, token), local=endpoint))['body'], NDR + struct.pack('<iB3x', 0, 0))
+        with self.assertRaisesRegex(ValueError, 'unknown connection'):
+            self.server.handle(request(30479, NDR + struct.pack('<IQ', 12, token), local=0xdead))
+        with self.assertRaisesRegex(ValueError, 'Malformed'):
+            self.server.handle(request(30479, NDR + struct.pack('<I', 12), local=endpoint))
     def test_a_window_on_a_connection_that_did_not_register_is_not_told(self):
         self.kernel.ports[1] = dict(kind='guest')
         endpoint = self.connect()['descriptors'][0]['name']

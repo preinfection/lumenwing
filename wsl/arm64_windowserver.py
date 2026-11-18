@@ -106,8 +106,9 @@ class WindowServer:
         return True
     def update_unobscured(self):
         """Connection notifications 1319 and 1318, a layer context's region of interest became unoccluded or occluded. Real AppKit's NSOcclusionDetectionView registers both, and its real clickjacking guard keeps a real save panel's default button off until 1319 arrives for its context: reason 2 of -[NSOcclusionDetectionView occlusionReason], measured on a real NSLocalSavePanel. Layout from the real sender, recalculate_unobscured_state at SkyLight 0x182a8aa9c, and the real handlers at AppKit 0x18aa754c0 and 0x18aa7565c: 16 bytes, u32 context, u32 0, u64 mach_absolute_time as a token.
-        Inferred, labelled, as for 912 above: on this server's one display and one desktop, with no overlap computed, an ordered-in window's region is uncovered. The real server compares the region with what lies above it. Using the token, SLSValidateUnobscuredLayerSecurityToken, stops by name, since nothing here checks it."""
+        Inferred, labelled, as for 912 above: on this server's one display and one desktop, with no overlap computed, an ordered-in window's region is uncovered. The real server compares the region with what lies above it; 30479 checks the issued token."""
         told=self.__dict__.setdefault('unobscured_told',set())
+        tokens=self.__dict__.setdefault('unobscured_tokens',{})
         for ident,window in self.windows.items():
             context=window.get('layer_context')
             if not context:continue
@@ -115,9 +116,10 @@ class WindowServer:
             if visible==(context in told):continue
             owner=next((n for n,c in self.connections.items() if window['endpoint'] in c['endpoints']),None)
             if owner is None:continue
-            if self.post_connection_notification(owner,1319 if visible else 1318,struct.pack('<IIQ',context,0,time.monotonic_ns())):
-                if visible:told.add(context)
-                else:told.discard(context)
+            token=time.monotonic_ns()
+            if self.post_connection_notification(owner,1319 if visible else 1318,struct.pack('<IIQ',context,0,token)):
+                if visible:told.add(context);tokens[context]=token
+                else:told.discard(context);tokens.pop(context,None)
     def queue_datagram(self,owner,datagram_type,payload):
         """write_datagram (0x1828d1aa0): append {u32 type, u32 length, payload} to the connection's buffer, which 30117 hands
         over and empties. When the buffer was empty, ping the client the way send_datagram_available_ping (0x1828d7714)
@@ -1514,6 +1516,20 @@ class WindowServer:
             if len(message['body'])!=12 or message['descriptors']:raise ValueError('Malformed WindowServer display-seed request')
             valid=struct.unpack_from('<I',message['body'],8)[0]==self.DISPLAY_CHANGED_SEED
             return dict(id=30573,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iB3x',0,valid),descriptors=[])
+        if message['id']==30479:
+            # SLSValidateUnobscuredLayerSecurityToken (client SkyLight 0x1829b9668, called by -[NSOcclusionDetectionView validateNoOcclusionSinceToken:]
+            # at AppKit 0x18aa75068 whenNSLocalSavePanel's default Create button fires); real server __XValidateUnobscuredRemoteRegionSecurityToken
+            # 0x182b52b3c..c54: simple 44-byte request, NDR, u32 context at +32, u64 token at +36. Checks that the connection endpoint is known (else 1003),
+            # the context is currently unobscured (+536 == 1), and its stored unobscured timestamp (+544) <= token (0x182b52bc0..bc4); reply 30579 simple,
+            # 40 bytes: NDR, RetCode 0, u8 valid at +36.
+            if len(message['body'])!=20 or message['descriptors']:raise ValueError('Malformed WindowServer unobscured-token validation request')
+            if not any(message['local'] in c['endpoints'] for c in self.connections.values()):
+                raise ValueError('WindowServer unobscured-token validation on an unknown connection endpoint')
+            context,token=struct.unpack_from('<IQ',message['body'],8)
+            tokens=getattr(self,'unobscured_tokens',{})
+            valid=int(context in getattr(self,'unobscured_told',set()) and context in tokens and tokens[context]<=token)
+            self.kernel.record(dict(kind='window',action='validate-unobscured-token',context=context,token=token,valid=valid))
+            return dict(id=30579,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iB3x',0,valid),descriptors=[])
         if message['id']==32015:
             # SLSGetSymbolicHotKeyValuesAndStates, SkyLight, client read at 0x182ae7408..0x182ae7640, r72's stop 12: NDR, u32 count at +8, then count u32 ids; reply 32115. A 36-byte reply with a nonzero return code is returned as is, and HIToolbox's caller 0x18eefed74 branches past on any failure.
             # As for 32011 next to it: this server's session has no hot keys, so it answers 1007 for the whole list. Inferred; the real server's stub for this one was not read.
