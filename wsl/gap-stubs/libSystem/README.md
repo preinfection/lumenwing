@@ -1,6 +1,6 @@
 # `libSystem.B.dylib` Gap Additions (`wsl/gap-stubs/libSystem`)
 
-Substantive C implementations for the **86 missing `/usr/lib/libSystem.B.dylib` symbols** imported by Xcode 27.2 across its 231 transitive Mach-O binaries, plus **95+ additional modern Darwin `dyld_shared_cache` symbols** across `pthread`, `dispatch`, `os_unfair_lock`/`os_sync`/`os_log`/`featureflags`/`simd`, `dyld4`/`macho`/`mach_vm`, `xpc`/`launch_service_stats`, `containermanager`/`sandbox`/`voucher`/`responsibility`, and `networking`/`necp`.
+Substantive C implementations for **all 115 missing `/usr/lib/libSystem.B.dylib` symbols** across Xcode 27.2 (`86` across the 231 core `MacOS` + `Frameworks` binaries and `29` across 435 `PlugIns` + `SharedFrameworks` + `XPCServices` + `Developer/usr/bin` binaries), plus **182 additional modern Darwin `dyld_shared_cache` symbols** (**`297` total Mach-O exports**) across `pthread`, `dispatch`, `os`/`malloc_type`/`simd`/`darwin`, `dyld4`/`macho`/`mach_vm`, `xpc`/`launch_service_stats`, `containermanager`/`sandbox`/`quarantine`/`corecrypto`/`voucher`, and `networking`/`necp`/`dnssd`.
 
 ## Module Layout
 
@@ -14,8 +14,8 @@ Substantive C implementations for the **86 missing `/usr/lib/libSystem.B.dylib` 
 | `libsystem_xpc.c` | Refcounted XPC dictionary/array/string/int64/uint64/bool/connection objects (`xpc_dictionary_create_empty`, `xpc_array_create_empty`, `xpc_connection_copy_invalidation_reason`, `xpc_service_instance_set_use_sec_transition_shims`, `xpc_service_kickstart_with_flags`), `launch_service_stats_*` (`_launch_service_stats_copy_impl`), and `xpc_binprefs_*`. |
 | `libsystem_voucher.c` | `CONTAINER_PERSONA_PRIMARY` + all 12 `container_query_*`/`container_get_path`/`container_copy_sandbox_token`/`container_error_*` APIs, FNV-1a signed `sandbox_extension_issue_file*`/`consume`/`release` handle table, `responsibility_*`, `posix_spawnattr_set_use_sec_transition_shims_np`, and 11 `voucher_activity_*`/`voucher_mach_msg_clear` APIs. |
 | `libsystem_networking.c` | `dup3`, `pipe2`, scatter/gather batch `sendmsg_x` & `recvmsg_x`, `connectx` & `disconnectx`, `necp_drop_dest_copy_dest_entry_list`, `necp_*` session/client helpers, and `inet_ntop4_darwin`. |
-| `test_additions.c` | 25-case C verification suite compiled for both host x86-64 and `arm64-apple-macos11`. |
-| `verify_macrun_macho.py` | Phase 5 verifier checking all 86/86 Mach-O exports via `llvm-nm` and executing `test_macho_arm64` linked against `libSystem.B.dylib` inside `macrun` (`arm64_dyld` + Unicorn `Runner`). |
+| `test_additions.c` | 35-case C verification suite compiled for both host x86-64 and `arm64-apple-macos11`. |
+| `verify_macrun_macho.py` | End-to-end verifier checking all 115/115 Xcode-wide Mach-O exports (`297` total) via `llvm-nm` and executing `test_macho_arm64` linked against `libSystem.B.dylib` inside `macrun` (`35/35` passed). |
 
 ## Build & Test
 

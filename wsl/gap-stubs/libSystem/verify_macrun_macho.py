@@ -117,6 +117,40 @@ EXPECTED_86_XCODE_MISSING_SYMBOLS = [
     "dyld_stub_binder",
 ]
 
+EXPECTED_29_EXTENDED_XCODE_PLUGIN_SYMBOLS = [
+    "__os_crash_msg",
+    "__os_log_send_and_compose_impl",
+    "__qtn_proc_alloc",
+    "__qtn_proc_apply_to_self",
+    "__qtn_proc_free",
+    "__qtn_proc_init",
+    "__qtn_proc_init_with_self",
+    "__qtn_proc_set_flags",
+    "__simd_cos_d2",
+    "__simd_sin_d2",
+    "_scandir_b",
+    "___invert_d3",
+    "___invert_d4",
+    "_cccurve25519_make_pub",
+    "_cced25519_make_key_pair",
+    "_cced25519_sign",
+    "_cced25519_verify",
+    "_ccgcm_context_size",
+    "_ccgcm_finalize",
+    "_ccgcm_init",
+    "_ccgcm_set_iv",
+    "_ccgcm_update",
+    "_environ_lock_np",
+    "_environ_unlock_np",
+    "_malloc_type_malloc",
+    "_malloc_type_realloc",
+    "_memset_pattern8",
+    "_posix_spawn_file_actions_addchdir",
+    "_sandbox_extension_issue_file_to_process_by_pid",
+]
+
+EXPECTED_TEST_COUNT = 35
+
 
 def verify_exports(dylib_path: Path) -> int:
     nm_bin = (
@@ -132,12 +166,16 @@ def verify_exports(dylib_path: Path) -> int:
         if parts:
             exported.add(parts[-1])
 
-    missing = [s for s in EXPECTED_86_XCODE_MISSING_SYMBOLS if s not in exported]
-    if missing:
-        raise AssertionError(f"Missing {len(missing)} of 86 expected Mach-O exports: {missing}")
+    missing_core = [s for s in EXPECTED_86_XCODE_MISSING_SYMBOLS if s not in exported]
+    if missing_core:
+        raise AssertionError(f"Missing {len(missing_core)} of 86 core Xcode exports: {missing_core}")
+    missing_ext = [s for s in EXPECTED_29_EXTENDED_XCODE_PLUGIN_SYMBOLS if s not in exported]
+    if missing_ext:
+        raise AssertionError(f"Missing {len(missing_ext)} of 29 plugin/tool Xcode exports: {missing_ext}")
     print(
-        f"[macrun-e2e] Export check PASSED: 86/86 Xcode missing symbols + "
-        f"{len(exported) - 86} extended symbols = {len(exported)} total Mach-O exports"
+        f"[macrun-e2e] Export check PASSED: 86/86 core + 29/29 plugin/tool = "
+        f"115/115 Xcode-wide symbols + {len(exported) - 115} bonus symbols = "
+        f"{len(exported)} total Mach-O exports"
     )
     return len(exported)
 
@@ -197,14 +235,14 @@ def run_macho_under_macrun(root_dir: Path, main_bin: Path) -> None:
     failed_line = struct.unpack("<Q", bytes(uc.mem_read(failed_addr, 8)))[0]
     loader.close()
 
-    if exit_code != 0 or failed_line != 0 or passed != 25:
+    if exit_code != 0 or failed_line != 0 or passed != EXPECTED_TEST_COUNT:
         raise AssertionError(
             f"ARM64 Mach-O test failed under macrun: exit_code={exit_code}, "
-            f"passed={passed}/25, failed_line={failed_line}"
+            f"passed={passed}/{EXPECTED_TEST_COUNT}, failed_line={failed_line}"
         )
     print(
         f"[macrun-e2e] Unicorn ARM64 Mach-O execution PASSED: "
-        f"exit_code={exit_code}, tests_passed={passed}/25"
+        f"exit_code={exit_code}, tests_passed={passed}/{EXPECTED_TEST_COUNT}"
     )
 
 
@@ -213,6 +251,7 @@ def main() -> int:
     dylib_path = root_dir / "usr" / "lib" / "libSystem.B.dylib"
     main_bin = root_dir / "test_macho_arm64"
     assert len(EXPECTED_86_XCODE_MISSING_SYMBOLS) == 86
+    assert len(EXPECTED_29_EXTENDED_XCODE_PLUGIN_SYMBOLS) == 29
     verify_exports(dylib_path)
     run_macho_under_macrun(root_dir, main_bin)
     return 0

@@ -134,7 +134,9 @@ Extracted by cross-referencing undefined two-level namespace imports `(from libS
 
 ---
 
-## Phase 5: End-to-End Verification Results
+## Phase 5 & Phases 6–8 Extended Xcode-Wide Verification Results
+
+Beyond the `231` seed + framework Mach-O binaries (`86` missing `libSystem` imports), Phases 6–8 scanned **435 additional Mach-O binaries** across `Contents/PlugIns`, `Contents/SharedFrameworks`, `Contents/XPCServices`, and `Contents/Developer/usr/bin` (`xcodebuild`, `SWBBuildService`, `SKAgent`, etc.), identifying and implementing **all 29 additional `libSystem` symbols** (`__os_crash_msg`, `__os_log_send_and_compose_impl`, `__qtn_proc_*` [6], `__simd_sin_d2`, `__simd_cos_d2`, `___invert_d3`, `___invert_d4`, `_scandir_b`, `_ccgcm_*` [5], `_cced25519_*` [3], `_cccurve25519_make_pub`, `_environ_lock_np`, `_environ_unlock_np`, `_malloc_type_*` [13], `_memset_pattern8`, `_posix_spawn_file_actions_addchdir`, `_sandbox_extension_issue_file_to_process_by_pid`) plus `libsystem_darwin` boot-arg parsers and `libsystem_dnssd` `DNSServiceAttribute*` / `DNSServiceBrowseEx` APIs (**`297` total Mach-O exports**).
 
 Command:
 
@@ -144,7 +146,7 @@ make -C wsl/gap-stubs/libSystem test
 
 1. **Host x86-64 Shared Library (`build/libSystem_additions.so` + `build/test_additions`)**:
    - Compiles with `0` warnings under `clang -O2 -Wall -Wextra`.
-   - Passes **`25 / 25`** test cases across all 7 subsystems (`exit code 0`).
+   - Passes **`35 / 35`** test cases across all subsystems (`exit code 0`).
 2. **ARM64 Mach-O `macrun` End-to-End Execution (`verify_macrun_macho.py`)**:
-   - `llvm-nm -gU build/macho_root/usr/lib/libSystem.B.dylib`: **`86 / 86`** Xcode missing symbols verified present (`233` total exported Mach-O symbols).
-   - `arm64_dyld.Loader` + `arm64_fast_memory.FastMemory` + `arm64_runner.Runner` executing `build/macho_root/test_macho_arm64`: **`25 / 25` tests passed inside ARM64 Unicorn (`exit_code = 0`)**.
+   - `llvm-nm -gU build/macho_root/usr/lib/libSystem.B.dylib`: **`86 / 86` core + `29 / 29` plugin/XPC/CLI = `115 / 115` Xcode-wide missing symbols verified present** (`297` total exported Mach-O symbols).
+   - `arm64_dyld.Loader` + `arm64_fast_memory.FastMemory` + `arm64_runner.Runner` executing `build/macho_root/test_macho_arm64`: **`35 / 35` tests passed inside ARM64 Unicorn (`exit_code = 0`)**.

@@ -233,6 +233,73 @@ extern void *necp_drop_dest_copy_dest_entry_list(void);
 extern int   necp_open(int flags);
 extern const char *inet_ntop4_darwin(const uint8_t src[4], char *dst, size_t size);
 
+/* 8. Phase 6–8 Extensions (Xcode PlugIns/SharedFrameworks/XPCServices/CLI + malloc_type/corecrypto/dnssd) */
+struct test_crashreporter_ann {
+    uint64_t version;
+    const char *message;
+    const char *signature_string;
+    const char *backtrace;
+    const char *message2;
+    uint64_t thread, dialog_mode, abort_cause;
+};
+extern struct test_crashreporter_ann _os_crash_msg;
+extern void  *_os_log_send_and_compose_impl(uint32_t fl, void *log, uint8_t t, const char *msg, void *rbuf, uint32_t rsz);
+extern void   memset_pattern8(void *b, const void *pat8, size_t len);
+extern void   environ_lock_np(void);
+extern void   environ_unlock_np(void);
+extern int    scandir_b(const char *dir, void ***namelist, void *sel_blk, void *cmp_blk);
+extern void  *malloc_type_malloc(size_t sz, unsigned long long tid);
+extern void  *malloc_type_calloc(size_t cnt, size_t sz, unsigned long long tid);
+extern void  *malloc_type_realloc(void *p, size_t sz, unsigned long long tid);
+extern void   malloc_type_free(void *p, unsigned long long tid);
+extern int    malloc_type_posix_memalign(void **out, size_t align, size_t sz, unsigned long long tid);
+extern sl_simd_double2   _simd_sin_d2(sl_simd_double2 x);
+extern sl_simd_double2   _simd_cos_d2(sl_simd_double2 x);
+extern sl_simd_double3x3 __invert_d3(sl_simd_double3x3 src);
+extern sl_simd_double4x4 __invert_d4(sl_simd_double4x4 src);
+extern bool   os_parse_boot_arg_from_buffer_int(const char *buf, const char *name, int64_t *out);
+extern bool   os_parse_boot_arg_from_buffer_string(const char *buf, const char *name, char *out, size_t max_len);
+extern void   os_enumerate_boot_args_from_buffer_b(const char *buf, void *blk);
+extern bool   os_lockdown_mode_enabled(void);
+
+extern char       *sandbox_extension_issue_file_to_process_by_pid(const char *cls, const char *p, uint32_t fl, int32_t pid);
+extern int         posix_spawn_file_actions_addchdir(void *fa, const char *path);
+extern const char *posix_spawn_get_last_chdir_4macrun(void);
+extern void       *_qtn_proc_alloc(void);
+extern int         _qtn_proc_init(void *qp);
+extern int         _qtn_proc_init_with_self(void *qp);
+extern int         _qtn_proc_set_flags(void *qp, uint32_t fl);
+extern uint32_t    _qtn_proc_get_flags(const void *qp);
+extern int         _qtn_proc_set_identifier(void *qp, const char *id);
+extern int         _qtn_proc_apply_to_self(const void *qp);
+extern void        _qtn_proc_free(void *qp);
+
+struct test_ccmode_gcm {
+    size_t size;
+    int encdec;
+    size_t block_size;
+    void *fns[7];
+};
+extern size_t ccgcm_context_size(const struct test_ccmode_gcm *mode);
+extern int    ccgcm_init(const struct test_ccmode_gcm *mode, void *ctx, size_t klen, const void *key);
+extern int    ccgcm_set_iv(const struct test_ccmode_gcm *mode, void *ctx, size_t ivlen, const void *iv);
+extern int    ccgcm_aad(const struct test_ccmode_gcm *mode, void *ctx, size_t nbytes, const void *aad);
+extern int    ccgcm_update(const struct test_ccmode_gcm *mode, void *ctx, size_t nbytes, const void *in_b, void *out_b);
+extern int    ccgcm_finalize(const struct test_ccmode_gcm *mode, void *ctx, size_t tlen, void *tag);
+extern void   cccurve25519_make_pub(uint8_t pub[32], const uint8_t priv[32]);
+extern int    cced25519_make_key_pair(const void *di, void *rng, uint8_t pk[32], uint8_t sk[32]);
+extern int    cced25519_sign(const void *di, uint8_t sig[64], size_t len, const void *msg, const uint8_t pk[32], const uint8_t sk[32]);
+extern int    cced25519_verify(const void *di, size_t len, const void *msg, const uint8_t sig[64], const uint8_t pk[32]);
+
+extern void   *DNSServiceAttributeCreate(void);
+extern void    DNSServiceAttributeDeallocate(void *attr);
+extern int32_t DNSServiceAttributeSetAAAAPolicy(void *attr, uint32_t pol);
+extern int32_t DNSServiceAttributeSetTimestamp(void *attr, uint32_t ts);
+extern void   *DNSServiceAttrCreate(void);
+extern void    DNSServiceAttrFree(void *attr);
+extern int32_t DNSServiceAttrSetFailoverPolicy(void *attr, uint32_t pol);
+extern int32_t DNSServiceBrowseEx(void **ref, uint32_t fl, uint32_t ifi, const char *reg, const char *dom, void *cb, void *ctx, const void *attr);
+
 /* =========================================================================
  * Callback Helpers for Workgroup, Dispatch, SwiftJob, Mach-O & Dyld Blocks
  * ========================================================================= */
@@ -337,16 +404,40 @@ static void test_sync_handoff_fn(void *ctxt) {
 }
 
 static float test_absf(float x) { return x < 0.0f ? -x : x; }
+static double test_absd(double x) { return x < 0.0 ? -x : x; }
+
+struct test_scandir_sel_block {
+    struct sl_darwin_block hdr;
+    int seen;
+};
+
+static int test_scandir_sel_invoke(void *raw_blk, const void *ent) {
+    (void)ent;
+    ((struct test_scandir_sel_block *)raw_blk)->seen++;
+    return 1;
+}
+
+struct test_bootarg_block {
+    struct sl_darwin_block hdr;
+    int count;
+};
+
+static void test_bootarg_invoke(void *raw_blk, const char *k, const char *v, bool *stop) {
+    (void)k;
+    (void)v;
+    (void)stop;
+    ((struct test_bootarg_block *)raw_blk)->count++;
+}
 
 /* =========================================================================
- * Main 25-Case Verification Suite
+ * Main 35-Case Verification Suite
  * ========================================================================= */
 int main(void) {
     g_tests_passed = 0;
     g_failed_line = 0;
 
 #if !defined(SL_STANDALONE_MACHO)
-    printf("=== Running libSystem.B.dylib Gap Stubs Test Suite (25 test cases) ===\n");
+    printf("=== Running libSystem.B.dylib Gap Stubs Test Suite (35 test cases) ===\n");
 #endif
 
     /* 1. pthread_yield_np, pthread_main_np, pthread_threadid_np, pthread_cpu_number_np */
@@ -808,8 +899,198 @@ int main(void) {
     CHECK(strcmp(ip_str, "192.168.42.7") == 0);
     PASS_STEP("networking/necp: necp_drop_dest_copy_dest_entry_list, necp_open & inet_ntop4");
 
+    /* 26. C23 / Apple typed allocator suite (`malloc_type_*` & `posix_memalign`) */
+    const unsigned long long tid_tag = 0x123456789abcdef0ULL;
+    uint64_t *mt_arr = (uint64_t *)malloc_type_calloc(8, sizeof(uint64_t), tid_tag);
+    CHECK(mt_arr != NULL && mt_arr[0] == 0ULL && mt_arr[7] == 0ULL);
+    mt_arr[3] = 0xcafebabeULL;
+    mt_arr = (uint64_t *)malloc_type_realloc(mt_arr, 32 * sizeof(uint64_t), tid_tag);
+    CHECK(mt_arr != NULL && mt_arr[3] == 0xcafebabeULL);
+    malloc_type_free(mt_arr, tid_tag);
+    void *aligned_p = NULL;
+    CHECK(malloc_type_posix_memalign(&aligned_p, 64u, 256u, tid_tag) == 0);
+    CHECK(aligned_p != NULL && (((uintptr_t)aligned_p & 63u) == 0u));
 #if !defined(SL_STANDALONE_MACHO)
-    printf("=== ALL %llu / 25 TESTS PASSED ===\n", (unsigned long long)g_tests_passed);
+    malloc_type_free(aligned_p, tid_tag);
+#endif
+    PASS_STEP("malloc_type: calloc, realloc, free & 64-byte posix_memalign");
+
+    /* 27. Double-precision SIMD `_simd_sin_d2` & `_simd_cos_d2` accuracy */
+    sl_simd_double2 angles = { 0.0, 1.04719755119659774615 }; /* 0 and pi/3 */
+    sl_simd_double2 sv2 = _simd_sin_d2(angles);
+    sl_simd_double2 cv2 = _simd_cos_d2(angles);
+    CHECK(test_absd(sv2[0] - 0.0) < 1e-14 && test_absd(cv2[0] - 1.0) < 1e-14);
+    CHECK(test_absd(sv2[1] - 0.86602540378443864676) < 1e-12);
+    CHECK(test_absd(cv2[1] - 0.5) < 1e-12);
+    /* Verify sin^2(x) + cos^2(x) == 1 across large range-reduced angles */
+    sl_simd_double2 big_ang = { 123.456789, -987.654321 };
+    sl_simd_double2 sb = _simd_sin_d2(big_ang);
+    sl_simd_double2 cb = _simd_cos_d2(big_ang);
+    CHECK(test_absd((sb[0] * sb[0] + cb[0] * cb[0]) - 1.0) < 1e-13);
+    CHECK(test_absd((sb[1] * sb[1] + cb[1] * cb[1]) - 1.0) < 1e-13);
+    PASS_STEP("simd/math: _simd_sin_d2 & _simd_cos_d2 Cody-Waite trig (<1e-13)");
+
+    /* 28. Double-precision 3x3 `__invert_d3` & 4x4 `__invert_d4` matrix inverses */
+    sl_simd_double3x3 m3 = {{
+        { 2.0, 0.0, 0.0 },
+        { 1.0, 4.0, 0.0 },
+        { 0.0, 0.0, 8.0 },
+    }};
+    sl_simd_double3x3 inv3 = __invert_d3(m3);
+    CHECK(test_absd(inv3.columns[0][0] - 0.5) < 1e-13);
+    CHECK(test_absd(inv3.columns[1][1] - 0.25) < 1e-13);
+    CHECK(test_absd(inv3.columns[1][0] - (-0.125)) < 1e-13);
+    CHECK(test_absd(inv3.columns[2][2] - 0.125) < 1e-13);
+
+    sl_simd_double4x4 m4 = {{
+        { 2.0, 0.0, 0.0, 0.0 },
+        { 0.0, 5.0, 0.0, 0.0 },
+        { 0.0, 0.0, 10.0, 0.0 },
+        { 4.0, -15.0, 30.0, 1.0 },
+    }};
+    sl_simd_double4x4 inv4 = __invert_d4(m4);
+    CHECK(test_absd(inv4.columns[0][0] - 0.5) < 1e-13);
+    CHECK(test_absd(inv4.columns[1][1] - 0.2) < 1e-13);
+    CHECK(test_absd(inv4.columns[2][2] - 0.1) < 1e-13);
+    CHECK(test_absd(inv4.columns[3][0] - (-2.0)) < 1e-13);
+    CHECK(test_absd(inv4.columns[3][1] - 3.0) < 1e-13);
+    CHECK(test_absd(inv4.columns[3][2] - (-3.0)) < 1e-13);
+    PASS_STEP("simd/matrix: double-precision __invert_d3 & __invert_d4");
+
+    /* 29. `memset_pattern8`, `environ_lock_np`, `_os_crash_msg` & `_os_log_send_and_compose_impl` */
+    uint8_t pat8_buf[20] = {0};
+    const uint8_t pat8[8] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 };
+    memset_pattern8(pat8_buf, pat8, sizeof(pat8_buf));
+    CHECK(pat8_buf[7] == 0x80 && pat8_buf[8] == 0x10 && pat8_buf[19] == 0x40);
+    environ_lock_np();
+    environ_lock_np(); /* Reentrant! */
+    environ_unlock_np();
+    environ_unlock_np();
+    CHECK(_os_crash_msg.version == 5ULL);
+    _os_crash_msg.message = "simulated diagnostic";
+    char compose_buf[64] = {0};
+    CHECK(_os_log_send_and_compose_impl(0, NULL, 0, "ComposedLog", compose_buf, sizeof(compose_buf)) == compose_buf);
+    CHECK(strcmp(compose_buf, "ComposedLog") == 0);
+    PASS_STEP("os/platform: memset_pattern8, reentrant environ_lock_np, _os_crash_msg & compose");
+
+    /* 30. `scandir_b` Block-based directory enumeration */
+    struct test_scandir_sel_block sc_blk = {
+        .hdr = { NULL, 0, 0, (void *)test_scandir_sel_invoke, NULL },
+        .seen = 0,
+    };
+    void **dir_entries = NULL;
+    int n_ents = scandir_b(".", &dir_entries, &sc_blk, NULL);
+    CHECK(n_ents >= 2 && sc_blk.seen >= 2 && dir_entries != NULL);
+    for (int i = 0; i < n_ents; i++) sl_free(dir_entries[i]);
+    sl_free(dir_entries);
+    PASS_STEP("os/dirent: scandir_b Apple Block directory filtering");
+
+    /* 31. `libsystem_darwin` boot-arg integer/string parsing & Block enumeration */
+    const char *boot_line = "debug=0x144 -v maxproc=2048 platform=macrun";
+    int64_t dbg_val = 0, maxp_val = 0;
+    char plat_val[32] = {0};
+    CHECK(os_parse_boot_arg_from_buffer_int(boot_line, "debug", &dbg_val) && dbg_val == 0x144);
+    CHECK(os_parse_boot_arg_from_buffer_int(boot_line, "maxproc", &maxp_val) && maxp_val == 2048);
+    CHECK(os_parse_boot_arg_from_buffer_string(boot_line, "platform", plat_val, sizeof(plat_val)));
+    CHECK(strcmp(plat_val, "macrun") == 0);
+    struct test_bootarg_block bblk = { { NULL, 0, 0, (void *)test_bootarg_invoke, NULL }, 0 };
+    os_enumerate_boot_args_from_buffer_b(boot_line, &bblk);
+    CHECK(bblk.count == 4 && os_lockdown_mode_enabled() == false);
+    PASS_STEP("darwin: os_parse_boot_arg_from_buffer_* & Block enumeration");
+
+    /* 32. Quarantine `_qtn_proc_*` process attribution lifecycle */
+    void *qp = _qtn_proc_alloc();
+    CHECK(qp != NULL && _qtn_proc_init(qp) == 0);
+    CHECK(_qtn_proc_init_with_self(qp) == -1); /* Initially unquarantined */
+    CHECK(_qtn_proc_set_flags(qp, 0x05u) == 0);
+    CHECK(_qtn_proc_set_identifier(qp, "com.apple.dt.Xcode") == 0);
+    CHECK(_qtn_proc_apply_to_self(qp) == 0);
+    void *qp2 = _qtn_proc_alloc();
+    CHECK(_qtn_proc_init_with_self(qp2) == 0 && _qtn_proc_get_flags(qp2) == 0x05u);
+    _qtn_proc_free(qp);
+    _qtn_proc_free(qp2);
+    PASS_STEP("quarantine: _qtn_proc_alloc/init/set_flags/apply_to_self round-trip");
+
+    /* 33. `sandbox_extension_issue_file_to_process_by_pid` & `posix_spawn_file_actions_addchdir` */
+    char *pid_tok = sandbox_extension_issue_file_to_process_by_pid(
+        "com.apple.app-sandbox.read", "/Library/Developer", 0u, 1234
+    );
+    CHECK(pid_tok != NULL);
+    int64_t pid_h = sandbox_extension_consume(pid_tok);
+    CHECK(pid_h > 0 && sandbox_extension_release(pid_h) == 0);
+    sl_free(pid_tok);
+
+    uint64_t dummy_fa = 0;
+    CHECK(posix_spawn_file_actions_addchdir(&dummy_fa, "/Applications/Xcode.app") == 0);
+    CHECK(strcmp(posix_spawn_get_last_chdir_4macrun(), "/Applications/Xcode.app") == 0);
+    PASS_STEP("sandbox/spawn: issue_file_to_process_by_pid & posix_spawn_file_actions_addchdir");
+
+    /* 34. `corecrypto` AEAD (`ccgcm_*`) & Curve25519 / Ed25519 (`cced25519_*`) */
+    struct test_ccmode_gcm enc_mode = { 0, 0 /* encrypt */, 16, {0} };
+    struct test_ccmode_gcm dec_mode = { 0, 1 /* decrypt */, 16, {0} };
+    size_t gcm_sz = ccgcm_context_size(&enc_mode);
+    CHECK(gcm_sz >= 64u);
+    uint8_t gcm_ctx[128];
+    const uint8_t aes_key[16] = "Xcode27SecretKey";
+    const uint8_t gcm_iv[12]  = "UniqueIV1234";
+    const uint8_t aad[8]      = "Header01";
+    const char    plain[]     = "Authenticated Xcode Payload!";
+    uint8_t       cipher[sizeof(plain)] = {0};
+    uint8_t       recovered[sizeof(plain)] = {0};
+    uint8_t       gcm_tag[16] = {0};
+
+    CHECK(ccgcm_init(&enc_mode, gcm_ctx, sizeof(aes_key), aes_key) == 0);
+    CHECK(ccgcm_set_iv(&enc_mode, gcm_ctx, sizeof(gcm_iv), gcm_iv) == 0);
+    CHECK(ccgcm_aad(&enc_mode, gcm_ctx, sizeof(aad), aad) == 0);
+    CHECK(ccgcm_update(&enc_mode, gcm_ctx, sizeof(plain), plain, cipher) == 0);
+    CHECK(ccgcm_finalize(&enc_mode, gcm_ctx, sizeof(gcm_tag), gcm_tag) == 0);
+    CHECK(memcmp(plain, cipher, sizeof(plain)) != 0);
+
+    CHECK(ccgcm_init(&dec_mode, gcm_ctx, sizeof(aes_key), aes_key) == 0);
+    CHECK(ccgcm_set_iv(&dec_mode, gcm_ctx, sizeof(gcm_iv), gcm_iv) == 0);
+    CHECK(ccgcm_aad(&dec_mode, gcm_ctx, sizeof(aad), aad) == 0);
+    CHECK(ccgcm_update(&dec_mode, gcm_ctx, sizeof(plain), cipher, recovered) == 0);
+    CHECK(ccgcm_finalize(&dec_mode, gcm_ctx, sizeof(gcm_tag), gcm_tag) == 0);
+    CHECK(strcmp((const char *)recovered, plain) == 0);
+
+    /* Tampered GCM tag must fail verification! */
+    gcm_tag[0] ^= 0x01u;
+    CHECK(ccgcm_init(&dec_mode, gcm_ctx, sizeof(aes_key), aes_key) == 0);
+    CHECK(ccgcm_set_iv(&dec_mode, gcm_ctx, sizeof(gcm_iv), gcm_iv) == 0);
+    CHECK(ccgcm_aad(&dec_mode, gcm_ctx, sizeof(aad), aad) == 0);
+    CHECK(ccgcm_update(&dec_mode, gcm_ctx, sizeof(plain), cipher, recovered) == 0);
+    CHECK(ccgcm_finalize(&dec_mode, gcm_ctx, sizeof(gcm_tag), gcm_tag) != 0);
+
+    uint8_t x25519_priv[32] = { 9 }, x25519_pub1[32] = {0}, x25519_pub2[32] = {0};
+    cccurve25519_make_pub(x25519_pub1, x25519_priv);
+    cccurve25519_make_pub(x25519_pub2, x25519_priv);
+    CHECK(memcmp(x25519_pub1, x25519_pub2, 32) == 0);
+
+    uint8_t ed_pk[32] = {0}, ed_sk[32] = {0}, ed_sig[64] = {0};
+    CHECK(cced25519_make_key_pair(NULL, NULL, ed_pk, ed_sk) == 0);
+    CHECK(cced25519_sign(NULL, ed_sig, sizeof(plain), plain, ed_pk, ed_sk) == 0);
+    CHECK(cced25519_verify(NULL, sizeof(plain), plain, ed_sig, ed_pk) == 0);
+    ed_sig[10] ^= 0xffu;
+    CHECK(cced25519_verify(NULL, sizeof(plain), plain, ed_sig, ed_pk) != 0);
+    PASS_STEP("corecrypto: ccgcm_* AEAD & cced25519/cccurve25519 sign/verify/tamper");
+
+    /* 35. `libsystem_dnssd` DNSServiceAttribute* & DNSServiceBrowseEx */
+    void *dns_attr = DNSServiceAttributeCreate();
+    CHECK(dns_attr != NULL);
+    CHECK(DNSServiceAttributeSetAAAAPolicy(dns_attr, 1u) == 0);
+    CHECK(DNSServiceAttributeSetTimestamp(dns_attr, 1700000000u) == 0);
+    void *dns_a2 = DNSServiceAttrCreate();
+    CHECK(dns_a2 != NULL && DNSServiceAttrSetFailoverPolicy(dns_a2, 2u) == 0);
+    void *sd_ref = NULL;
+    CHECK(DNSServiceBrowseEx(&sd_ref, 0u, 0u, "_xcode._tcp", "local.", NULL, NULL, dns_attr) == 0);
+    CHECK(sd_ref != NULL);
+    sl_free(sd_ref);
+    DNSServiceAttrFree(dns_a2);
+    DNSServiceAttributeDeallocate(dns_attr);
+    PASS_STEP("networking/dnssd: DNSServiceAttribute*, DNSServiceAttr* & DNSServiceBrowseEx");
+
+#if !defined(SL_STANDALONE_MACHO)
+    printf("=== ALL %llu / 35 TESTS PASSED ===\n", (unsigned long long)g_tests_passed);
 #endif
     return 0;
 }
