@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""AIR (`.metallib` container + Apple LLVM bitcode / IR) parser for Phase 2.B.
+"""AIR (`.metallib` container + Apple LLVM bitcode / IR) parser for Phase 2.
 
 Supports:
-1. Binary `.metallib` (`MTLB`) container parsing (`parse_metallib`) and building
-   (`build_metallib` + `assemble_air_bitcode`), verified against real Xcode 27.2
-   `.metallib` files (`MTLB` header, `NAME`/`TYPE`/`HASH`/`OFFT`/`VERS`/`MDSZ`
-   function directory tags, and `0x0B17C0DE` Darwin bitcode wrappers).
+1. Binary `.metallib` (`MTLB`) container parsing (`parse_metallib`), including
+   Universal Fat (`0xCAFEBABE`) `.metallib` containers, `0xca`-encoded Apple
+   proprietary compressed bitcode detection (`CompressedAIRBitcodeError`), and
+   `0x0B17C0DE` Darwin bitcode unwrapping.
 2. Disassembling LLVM bitcode (`BC\\xc0\\xde` or Darwin bitcode wrapper) via
-   `llvm-dis-18` / `llvm-dis-15` / `llvm-dis` (or `llvmlite` fallback), plus
-   direct textual AIR LLVM-IR parsing.
+   `llvm-dis-20` / `llvm-dis-19` / `llvm-dis-18` / `llvm-dis` (or `llvmlite`),
+   plus direct textual AIR LLVM-IR parsing.
 3. Extracting AIR module headers (`air.version`, `air.language_version`, target
-   triple), entry points (`!air.vertex`, `!air.fragment`, `!air.kernel`),
-   function signatures, stage inputs/outputs, bound buffers/textures/samplers,
-   named struct layouts, and SSA basic-block instructions.
+   triple), entry points (`!air.vertex`, `!air.fragment`, `!air.kernel`,
+   `!air.visible`, plus stitchable/visible function auto-inference), C++-quoted
+   symbols & struct layouts (`%"struct.RB::Shader::Globals"`), packed `<{...}>`
+   structs, multi-line `switch` terminators, `addrspace(3)` threadgroup globals,
+   and SSA basic-block instructions.
 """
 from __future__ import annotations
 
@@ -26,24 +28,35 @@ import subprocess
 from typing import Any, Sequence
 
 MTLB_MAGIC = b'MTLB'
+FAT_CIGAM_BE = b'\xca\xfe\xba\xbe'
+FAT_CIGAM_64_BE = b'\xca\xfe\xba\xbf'
 DARWIN_BITCODE_WRAPPER_MAGIC = b'\xde\xc0\x17\x0b'
 LLVM_BITCODE_MAGIC = b'BC\xc0\xde'
 
 MTLB_FUNC_TYPE_VERTEX = 0
 MTLB_FUNC_TYPE_FRAGMENT = 1
 MTLB_FUNC_TYPE_KERNEL = 2
+MTLB_FUNC_TYPE_VISIBLE = 3
+MTLB_FUNC_TYPE_STITCHABLE = 4
 
 STAGE_BY_MTLB_TYPE: dict[int, str] = {
     MTLB_FUNC_TYPE_VERTEX: 'vertex',
     MTLB_FUNC_TYPE_FRAGMENT: 'fragment',
     MTLB_FUNC_TYPE_KERNEL: 'compute',
+    MTLB_FUNC_TYPE_VISIBLE: 'visible',
+    MTLB_FUNC_TYPE_STITCHABLE: 'visible',
 }
 MTLB_TYPE_BY_STAGE: dict[str, int] = {
     'vertex': MTLB_FUNC_TYPE_VERTEX,
     'fragment': MTLB_FUNC_TYPE_FRAGMENT,
     'compute': MTLB_FUNC_TYPE_KERNEL,
     'kernel': MTLB_FUNC_TYPE_KERNEL,
+    'visible': MTLB_FUNC_TYPE_VISIBLE,
 }
+
+
+class CompressedAIRBitcodeError(ValueError):
+    """Raised when encountering Apple's proprietary `0xca`-byte compressed AIR stream."""
 
 
 # ---------------------------------------------------------------------------
@@ -63,7 +76,19 @@ class MetallibEntry:
 
     @property
     def stage(self) -> str:
-        return STAGE_BY_MTLB_TYPE.get(self.func_type, 'unknown')
+        return STAGE_BY_MTLB_TYPE.get(self.func_type, 'visible')
+
+    @property
+    def is_ca_compressed(self) -> bool:
+        if not self.bitcode:
+            return False
+        if self.bitcode[0] == 0xCA and self.bitcode[:4] not in (FAT_CIGAM_BE, FAT_CIGAM_64_BE):
+            return True
+        if self.bitcode[:4] == DARWIN_BITCODE_WRAPPER_MAGIC and len(self.bitcode) >= 24:
+            bc_off = struct.unpack_from('<I', self.bitcode, 8)[0]
+            if 20 <= bc_off < len(self.bitcode) and self.bitcode[bc_off] == 0xCA:
+                return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -74,15 +99,33 @@ class MetallibArchive:
 
     def get_entry(self, *, name: str | None = None, stage: str | None = None) -> MetallibEntry:
         norm_stage = 'compute' if stage == 'kernel' else stage
+        wildcard_stage = norm_stage in (None, 'auto', 'unknown', 'any')
+
+        # 1. Exact name + stage match
         for entry in self.entries:
             if name is not None and entry.name != name:
                 continue
-            if norm_stage is not None and entry.stage != norm_stage:
-                continue
+            if not wildcard_stage and norm_stage != entry.stage:
+                # Allow `compute` lookup to match `visible` entries in stitchable libraries
+                if not (norm_stage == 'compute' and entry.stage == 'visible'):
+                    continue
             return entry
+
+        # 2. If `name` was specified explicitly, match by name regardless of stage metadata
+        if name is not None:
+            for entry in self.entries:
+                if entry.name == name:
+                    return entry
+
+        # 3. Fallback to any `visible` entry when multi-shader stage is unspecified/flexible
+        if norm_stage in ('compute', 'fragment', 'visible'):
+            for entry in self.entries:
+                if name is None and entry.stage == 'visible':
+                    return entry
+
         raise KeyError(
             f'No .metallib entry matching name={name!r} stage={stage!r} '
-            f'(available={[(e.name, e.stage) for e in self.entries]})'
+            f'(available={[(e.name, e.stage) for e in self.entries[:12]]})'
         )
 
 
@@ -99,23 +142,23 @@ class AIROutputBinding:
     kind: str               # 'position' | 'vertex_output' | 'render_target' | 'depth'
     type_name: str
     name: str
-    index: int = 0          # Location or render_target index
+    index: int = 0
 
 
 @dataclass(frozen=True)
 class AIRInputBinding:
     param_index: int
-    kind: str               # 'buffer' | 'texture' | 'sampler' | 'vertex_id' | 'instance_id' | 'position' | 'vertex_input' | 'fragment_input' | 'thread_position_in_grid' | 'thread_position_in_threadgroup' | 'threadgroup_position_in_grid'
+    kind: str
     location_index: int = 0
     address_space: int = 0
-    access: str = 'read'    # 'read' | 'write' | 'read_write' | 'sample'
+    access: str = 'read'
     arg_type_name: str = ''
     arg_name: str = ''
     user_tag: str = ''
     buffer_size: int = 0
     struct_fields: tuple[AIRStructField, ...] = ()
     is_unused: bool = False
-    interpolation: str = 'perspective'  # 'perspective' | 'no_perspective' | 'flat'
+    interpolation: str = 'perspective'
 
 
 @dataclass(frozen=True)
@@ -147,12 +190,13 @@ class AIRFunction:
     params: list[AIRParam]
     blocks: list[AIRBasicBlock]
     is_declaration: bool = False
+    is_internal: bool = False
 
 
 @dataclass
 class AIREntryPoint:
     name: str
-    stage: str              # 'vertex' | 'fragment' | 'compute'
+    stage: str              # 'vertex' | 'fragment' | 'compute' | 'visible'
     outputs: list[AIROutputBinding]
     inputs: list[AIRInputBinding]
     workgroup_size: tuple[int, int, int] = (64, 1, 1)
@@ -178,20 +222,40 @@ class AIRModule:
     air_version: tuple[int, int, int]
     language_version: tuple[str, int, int, int]
     compile_options: tuple[str, ...]
-    structs: dict[str, tuple[list[str], bool]]  # '%struct.X' -> (member_llvm_types, is_packed)
+    structs: dict[str, tuple[list[str], bool]]
     functions: dict[str, AIRFunction]
     entry_points: list[AIREntryPoint]
     sampler_globals: list[str]
     raw_ir: str
+    threadgroup_globals: dict[str, str] = field(default_factory=dict)
 
     def find_entry_point(self, *, stage: str | None = None, name: str | None = None) -> AIREntryPoint:
         norm_stage = 'compute' if stage == 'kernel' else stage
+        wildcard = norm_stage in (None, 'auto', 'unknown', 'any', 'visible')
+
+        # 1. Exact match
         for ep in self.entry_points:
             if name is not None and ep.name != name:
                 continue
-            if norm_stage is not None and ep.stage != norm_stage:
+            if not wildcard and ep.stage != norm_stage:
                 continue
             return ep
+
+        # 2. Match by explicit name (e.g. when caller passed stage='unknown'/'compute' for a visible/fragment fn)
+        if name is not None:
+            for ep in self.entry_points:
+                if ep.name == name:
+                    return ep
+            if name in self.functions and not self.functions[name].is_declaration:
+                return _synthesize_entry_point_from_function(self.functions[name], self.functions)
+
+        # 3. Single entry point or visible entry point fallback
+        if wildcard and self.entry_points:
+            return self.entry_points[0]
+        for ep in self.entry_points:
+            if ep.stage == 'visible':
+                return ep
+
         raise KeyError(
             f'No AIR entry point matching stage={stage!r} name={name!r} '
             f'(available={[(e.name, e.stage) for e in self.entry_points]})'
@@ -203,19 +267,26 @@ class AIRModule:
 # ---------------------------------------------------------------------------
 
 def _find_llvm_tool(prefix: str) -> str:
-    for candidate in (f'{prefix}-18', f'{prefix}-20', f'{prefix}-16', f'{prefix}-15', prefix):
+    for candidate in (f'{prefix}-20', f'{prefix}-19', f'{prefix}-18', f'{prefix}-16', f'{prefix}-15', prefix):
         found = shutil.which(candidate)
         if found:
             return found
-    raise RuntimeError(f'Required LLVM tool {prefix!r} (e.g. {prefix}-18 or {prefix}-15) not found in PATH')
+    raise RuntimeError(f'Required LLVM tool {prefix!r} (e.g. {prefix}-20 or {prefix}-18) not found in PATH')
 
 
 def unwrap_bitcode(data: bytes) -> bytes:
-    """Extract raw `BC\\xc0\\xde` stream from a Darwin bitcode wrapper if present."""
+    """Extract raw `BC\\xc0\\xde` stream from a Darwin bitcode wrapper, rejecting `0xca` compression."""
+    if not data:
+        raise ValueError('Empty AIR bitcode slice')
+    if data[0] == 0xCA and data[:4] not in (FAT_CIGAM_BE, FAT_CIGAM_64_BE):
+        raise CompressedAIRBitcodeError('Skipping 0xca-encoded proprietary compressed AIR bitcode')
     if data[:4] == DARWIN_BITCODE_WRAPPER_MAGIC and len(data) >= 20:
         _magic, _ver, bc_off, bc_size, _cpu = struct.unpack_from('<5I', data, 0)
         if 20 <= bc_off <= len(data) and bc_off + bc_size <= len(data):
-            return data[bc_off:bc_off + bc_size]
+            inner = data[bc_off:bc_off + bc_size]
+            if inner and inner[0] == 0xCA:
+                raise CompressedAIRBitcodeError('Skipping 0xca-encoded proprietary compressed AIR bitcode')
+            return inner
     if data[:4] == LLVM_BITCODE_MAGIC:
         return data
     idx = data.find(LLVM_BITCODE_MAGIC)
@@ -247,33 +318,115 @@ def assemble_air_bitcode(llvm_ir_text: str, *, wrap_darwin: bool = True) -> byte
     return wrap_darwin_bitcode(bc) if wrap_darwin else bc
 
 
+def _inline_and_sroa_air_ir(ir_text: str) -> str:
+    """Inline helper functions and run SROA on struct `alloca`s via `opt-20`."""
+    defs = re.findall(r'^define\s+[^\n]*?@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*\(', ir_text, flags=re.M)
+    fn_names = [a or b for a, b in defs]
+    non_aux_fns = [n for n in fn_names if 'air.static_init' not in n and '_stitching_traits_impl' not in n and '_GLOBAL__sub_I_' not in n]
+    has_struct_alloca = 'alloca %' in ir_text or 'alloca {' in ir_text
+    if len(non_aux_fns) <= 1 and not has_struct_alloca:
+        return ir_text
+
+    try:
+        opt_bin = _find_llvm_tool('opt')
+    except RuntimeError:
+        return ir_text
+
+    # Find entry-point symbols referenced by `!air.vertex` / `!air.fragment` / `!air.kernel` / `!air.visible`
+    ep_syms: set[str] = set()
+    if re.search(r'^!air\.(?:vertex|fragment|kernel|visible)\s*=', ir_text, flags=re.M):
+        for m_md in re.finditer(r'^!\d+\s*=\s*!\{\s*ptr\s+@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*,', ir_text, flags=re.M):
+            ep_syms.add(m_md.group(1) or m_md.group(2))
+
+    orig_triple_m = re.search(r'^target triple = "([^"]*)"', ir_text, flags=re.M)
+    orig_triple = orig_triple_m.group(1) if orig_triple_m else ''
+    rewritten = re.sub(r'^target triple = ".*"', 'target triple = "aarch64-apple-macosx14.0.0"', ir_text, flags=re.M)
+
+    def _mark_alwaysinline(m: re.Match[str]) -> str:
+        line = m.group(0)
+        if 'air.static_init' in line or '_stitching_traits_impl' in line or '_GLOBAL__sub_I_' in line:
+            return line
+        m_sym = re.search(r'@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*\(', line)
+        if not m_sym:
+            return line
+        sym = m_sym.group(1) or m_sym.group(2)
+        is_internal = bool(re.match(r'^define\s+(?:internal|linkonce_odr|private)\b', line))
+        if not is_internal and (not ep_syms or sym in ep_syms):
+            return line
+        line = re.sub(r'\b(?:noinline|optnone|alwaysinline|inlinehint)\b', '', line)
+        if re.search(r'#\d+', line):
+            return re.sub(r'(#\d+)', r'alwaysinline \1', line, count=1)
+        return re.sub(r'\s*\{$', ' alwaysinline {', line)
+
+    while True:
+        nxt = re.sub(r'^(attributes #\d+ = \{[^}]*?)\b(?:noinline|optnone|alwaysinline|inlinehint)\b', r'\1', rewritten, flags=re.M)
+        if nxt == rewritten:
+            break
+        rewritten = nxt
+    rewritten = re.sub(r'^define\b[^\n]*\{', _mark_alwaysinline, rewritten, flags=re.M)
+
+    proc = subprocess.run(
+        [opt_bin, '-S', '-passes=always-inline,function(sroa)'],
+        input=rewritten.encode('utf-8'),
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return ir_text
+    out = proc.stdout.decode('utf-8', 'replace')
+    if orig_triple:
+        out = re.sub(r'^target triple = ".*"', f'target triple = "{orig_triple}"', out, flags=re.M)
+    return out
+
+
 def disassemble_air_bitcode(bitcode_bytes: bytes) -> str:
     """Disassemble AIR bitcode (`.air` / `.bc` / Darwin-wrapped) into LLVM-IR text."""
+    unwrapped = unwrap_bitcode(bitcode_bytes)
     try:
         llvm_dis = _find_llvm_tool('llvm-dis')
     except RuntimeError:
         llvm_dis = ''
 
     if llvm_dis:
-        for payload in (bitcode_bytes, unwrap_bitcode(bitcode_bytes)):
+        for payload in (unwrapped, bitcode_bytes):
             proc = subprocess.run([llvm_dis, '-o', '-'], input=payload, capture_output=True)
             if proc.returncode == 0:
-                return proc.stdout.decode('utf-8', 'replace')
+                return _inline_and_sroa_air_ir(proc.stdout.decode('utf-8', 'replace'))
         err = proc.stderr.decode('utf-8', 'replace').strip()
         raise ValueError(f'llvm-dis failed on AIR bitcode: {err}')
 
-    # Optional llvmlite fallback if llvm-dis binary is absent
     try:
         from llvmlite import binding as llvm  # type: ignore[import-not-found]
-        mod = llvm.parse_bitcode(unwrap_bitcode(bitcode_bytes))
+        mod = llvm.parse_bitcode(unwrapped)
         return str(mod)
     except Exception as exc:  # pragma: no cover
         raise RuntimeError('Neither llvm-dis nor llvmlite could disassemble AIR bitcode') from exc
 
 
+def _unwrap_fat_metallib_if_needed(data: bytes) -> bytes:
+    """Unwrap Universal (`0xCAFEBABE` / `0xCAFEBABF`) `.metallib` containers or flag `0xca` compression."""
+    if len(data) >= 8 and data[:4] == FAT_CIGAM_BE:
+        nfat = struct.unpack_from('>I', data, 4)[0]
+        if 0 < nfat <= 32 and len(data) >= 8 + nfat * 20:
+            for i in range(nfat):
+                _cpu, _sub, offset, size, _align = struct.unpack_from('>IIIII', data, 8 + i * 20)
+                if offset + size <= len(data) and data[offset:offset + 4] == MTLB_MAGIC:
+                    return data[offset:offset + size]
+    elif len(data) >= 8 and data[:4] == FAT_CIGAM_64_BE:
+        nfat = struct.unpack_from('>I', data, 4)[0]
+        if 0 < nfat <= 32 and len(data) >= 8 + nfat * 32:
+            for i in range(nfat):
+                _cpu, _sub, offset, size, _align, _res = struct.unpack_from('>IIQQII', data, 8 + i * 32)
+                if offset + size <= len(data) and data[offset:offset + 4] == MTLB_MAGIC:
+                    return data[offset:offset + size]
+    elif data and data[0] == 0xCA:
+        raise CompressedAIRBitcodeError('Skipping 0xca-encoded proprietary compressed metallib')
+    return data
+
+
 def parse_metallib(source: bytes | str | Path) -> MetallibArchive:
-    """Parse an Apple `.metallib` (`MTLB`) binary container."""
-    data = Path(source).read_bytes() if isinstance(source, (str, Path)) else bytes(source)
+    """Parse an Apple `.metallib` (`MTLB` or Universal Fat `MTLB`) binary container."""
+    raw = Path(source).read_bytes() if isinstance(source, (str, Path)) else bytes(source)
+    data = _unwrap_fat_metallib_if_needed(raw)
     if len(data) < 88 or data[:4] != MTLB_MAGIC:
         raise ValueError('Input is not a valid MTLB (.metallib) container')
 
@@ -380,7 +533,6 @@ def build_metallib(functions: Sequence[tuple[str, str, bytes | str]]) -> bytes:
             bc = wrap_darwin_bitcode(payload)
         else:
             bc = assemble_air_bitcode(payload.decode('utf-8'), wrap_darwin=True)
-        # Pad bitcode slice to 16-byte boundary as Apple's metallib linker does
         pad = (16 - (len(bc) % 16)) % 16
         bc_padded = bc + (b'\x00' * pad)
         compiled.append((name, ftype, bc_padded))
@@ -507,20 +659,30 @@ def split_top_level(text: str, sep: str = ',') -> list[str]:
     return parts
 
 
-def _strip_ir_comment_and_trailing_metadata(line: str) -> str:
-    # Strip `; ...` comments outside quotes
+def _strip_ir_comment(line: str) -> str:
     out: list[str] = []
     in_q = False
-    for ch in line:
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == '\\' and in_q and i + 1 < len(line):
+            out.append(ch)
+            out.append(line[i + 1])
+            i += 2
+            continue
         if ch == '"':
             in_q = not in_q
         if ch == ';' and not in_q:
             break
         out.append(ch)
-    cleaned = ''.join(out).strip()
+        i += 1
+    return ''.join(out).strip()
+
+
+def _strip_ir_comment_and_trailing_metadata(line: str) -> str:
+    cleaned = _strip_ir_comment(line)
     if not cleaned:
         return ''
-    # Strip trailing instruction metadata attachments (`, !tbaa !27, !alias.scope !31`)
     parts = split_top_level(cleaned, ',')
     kept: list[str] = []
     for idx, part in enumerate(parts):
@@ -530,10 +692,17 @@ def _strip_ir_comment_and_trailing_metadata(line: str) -> str:
     return ', '.join(kept)
 
 
+def _decode_llvm_escaped_name(name: str) -> str:
+    """Decode LLVM hex escapes such as `\\01` or `\\22` inside quoted identifiers."""
+    def _repl(m: re.Match[str]) -> str:
+        return chr(int(m.group(1), 16))
+    return re.sub(r'\\([0-9A-Fa-f]{2})', _repl, name)
+
+
 def _parse_md_item(token: str) -> Any:
     tok = token.strip()
     if tok.startswith('!"') and tok.endswith('"'):
-        return tok[2:-1]
+        return _decode_llvm_escaped_name(tok[2:-1])
     if tok.startswith('!{') and tok.endswith('}'):
         inner = tok[2:-1].strip()
         if not inner:
@@ -544,9 +713,11 @@ def _parse_md_item(token: str) -> Any:
     m_int = re.fullmatch(r'i\d+\s+(-?\d+)', tok)
     if m_int:
         return int(m_int.group(1))
-    m_fn = re.search(r'@([A-Za-z0-9_.$]+)', tok)
+    # Support both `@plain_symbol` and quoted C++/namespaced `@"realitykit::vsGeometryModifier"`
+    m_fn = re.search(r'@(?:"([^"]+)"|([A-Za-z0-9_.$]+))', tok)
     if m_fn:
-        return ('symbol', m_fn.group(1))
+        sym_name = _decode_llvm_escaped_name(m_fn.group(1) or m_fn.group(2))
+        return ('symbol', sym_name)
     return tok
 
 
@@ -567,7 +738,12 @@ def _parse_struct_type_info(raw_list: Any) -> tuple[AIRStructField, ...]:
     fields: list[AIRStructField] = []
     i = 0
     while i + 4 < len(raw_list):
-        if isinstance(raw_list[i], int) and isinstance(raw_list[i + 1], int) and isinstance(raw_list[i + 3], str) and isinstance(raw_list[i + 4], str):
+        if (
+            isinstance(raw_list[i], int)
+            and isinstance(raw_list[i + 1], int)
+            and isinstance(raw_list[i + 3], str)
+            and isinstance(raw_list[i + 4], str)
+        ):
             fields.append(
                 AIRStructField(
                     offset=int(raw_list[i]),
@@ -600,7 +776,7 @@ def _parse_air_outputs(raw_outputs: Any) -> list[AIROutputBinding]:
                 arg_name = str(entry[idx + 1])
         if kind_tag == 'air.position':
             outputs.append(AIROutputBinding(kind='position', type_name=type_name, name=arg_name or 'position', index=0))
-        elif kind_tag == 'air.vertex_output':
+        elif kind_tag in ('air.vertex_output', 'air.mesh_vertex_output', 'air.mesh_primitive_output'):
             user_tag = str(entry[1]) if len(entry) > 1 and isinstance(entry[1], str) and not entry[1].startswith('air.') else ''
             outputs.append(
                 AIROutputBinding(
@@ -616,6 +792,8 @@ def _parse_air_outputs(raw_outputs: Any) -> list[AIROutputBinding]:
             outputs.append(AIROutputBinding(kind='render_target', type_name=type_name, name=arg_name or f'color{rt_idx}', index=rt_idx))
         elif kind_tag in ('air.depth', 'air.depth_any', 'air.depth_greater', 'air.depth_less'):
             outputs.append(AIROutputBinding(kind='depth', type_name='float', name=arg_name or 'depth', index=0))
+        elif kind_tag in ('air.point_size', 'air.render_target_array_index', 'air.viewport_array_index', 'air.clip_distance'):
+            outputs.append(AIROutputBinding(kind=kind_tag[4:], type_name=type_name, name=arg_name or kind_tag[4:], index=0))
     return outputs
 
 
@@ -630,6 +808,14 @@ def _parse_air_inputs(raw_inputs: Any) -> list[AIRInputBinding]:
         param_idx = int(entry[0]) if isinstance(entry[0], int) else len(inputs)
         raw_kind = str(entry[1]) if isinstance(entry[1], str) else ''
         kind = raw_kind[4:] if raw_kind.startswith('air.') else raw_kind
+        if 'air.buffer' in entry:
+            kind = 'buffer'
+        elif 'air.texture' in entry:
+            kind = 'texture'
+        elif 'air.sampler' in entry:
+            kind = 'sampler'
+        elif 'air.threadgroup' in entry:
+            kind = 'threadgroup'
 
         loc_idx = 0
         addr_space = 0
@@ -644,7 +830,7 @@ def _parse_air_inputs(raw_inputs: Any) -> list[AIRInputBinding]:
 
         if kind in ('fragment_input', 'vertex_input') and len(entry) > 2 and isinstance(entry[2], str) and not entry[2].startswith('air.'):
             user_tag = entry[2]
-        if kind == 'fragment_input':
+        if kind in ('fragment_input', 'vertex_input'):
             loc_idx = frag_in_loc
             frag_in_loc += 1
 
@@ -652,6 +838,10 @@ def _parse_air_inputs(raw_inputs: Any) -> list[AIRInputBinding]:
         while i < len(entry):
             tok = entry[i]
             if tok == 'air.location_index' and i + 1 < len(entry) and isinstance(entry[i + 1], int):
+                loc_idx = int(entry[i + 1])
+                i += 2
+                continue
+            if tok == 'air.function_constant' and i + 1 < len(entry) and isinstance(entry[i + 1], int):
                 loc_idx = int(entry[i + 1])
                 i += 2
                 continue
@@ -679,7 +869,7 @@ def _parse_air_inputs(raw_inputs: Any) -> list[AIRInputBinding]:
                 access = str(tok)[4:]
             elif tok == 'air.flat':
                 interp = 'flat'
-            elif tok == 'air.no_perspective':
+            elif tok in ('air.no_perspective', 'air.center_no_perspective', 'air.centroid_no_perspective', 'air.sample_no_perspective'):
                 interp = 'no_perspective'
             i += 1
 
@@ -704,66 +894,78 @@ def _parse_air_inputs(raw_inputs: Any) -> list[AIRInputBinding]:
 
 def _parse_param_token(param_str: str, index: int) -> AIRParam:
     tok = param_str.strip()
-    m_named = re.search(r'(%[A-Za-z0-9_.$]+)\s*$', tok)
+    # Strip leading parameter attributes occasionally placed before `ptr` (`align 16 dereferenceable(64) ptr addrspace(2) %0`)
+    leading_attrs: list[str] = []
+    while True:
+        m_la = re.match(
+            r'^(?:align\s+\d+|dereferenceable(?:_or_null)?\(\d+\)|noalias|nocapture|noundef|readonly|readnone|nonnull|signext|zeroext|inreg|byval\([^)]*\)|sret\([^)]*\))\s+(.*)$',
+            tok,
+        )
+        if not m_la:
+            break
+        tok = m_la.group(1).strip()
+
+    # 1. Extract leading LLVM type token first so unnamed `%struct.Foo` params aren't mistaken for SSA names
+    ty_s = 'i32'
+    rest = ''
+    m_ptr = re.match(r'^(ptr(?:\s+addrspace\(\d+\))?)\b(.*)$', tok)
+    if m_ptr:
+        ty_s = m_ptr.group(1).strip()
+        rest = m_ptr.group(2).strip()
+    elif tok.startswith('%'):
+        m_sty = re.match(r'^(%(?:"[^"]+"|[A-Za-z0-9_.$:-]+))(.*)$', tok)
+        if m_sty:
+            ty_s = m_sty.group(1).strip()
+            rest = m_sty.group(2).strip()
+    elif tok.startswith(('<', '{', '[')):
+        close_map = {'<': '>', '{': '}', '[': ']'}
+        open_ch = tok[0]
+        close_ch = close_map[open_ch]
+        depth = 0
+        end_pos = len(tok)
+        for pos, ch in enumerate(tok):
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    end_pos = pos + 1
+                    break
+        ty_s = tok[:end_pos].strip()
+        rest = tok[end_pos:].strip()
+        m_star = re.match(r'^((?:\s*addrspace\(\d+\))?\s*\*+)(.*)$', rest)
+        if m_star:
+            ty_s = f'{ty_s} {m_star.group(1).strip()}'
+            rest = m_star.group(2).strip()
+    else:
+        parts = tok.split(None, 1)
+        ty_s = parts[0] if parts else 'i32'
+        rest = parts[1].strip() if len(parts) > 1 else ''
+
+    # 2. Extract trailing `%ssa_name` from `rest` if present; otherwise assign unnamed `%{index}`
+    m_named = re.search(r'(?:^|\s)(%("?)[A-Za-z0-9_.$:]+\2)\s*$', rest)
     if m_named:
-        ssa_name = m_named.group(1)
-        prefix = tok[:m_named.start()].strip()
+        ssa_name = m_named.group(1).replace('"', '')
+        attrs = (leading_attrs and ' '.join(leading_attrs) + ' ' or '') + rest[:m_named.start()].strip()
     else:
         ssa_name = f'%{index}'
-        prefix = tok
+        attrs = (leading_attrs and ' '.join(leading_attrs) + ' ' or '') + rest
 
-    # Extract leading LLVM type token from parameter attributes
-    # e.g. `ptr addrspace(1) nocapture readonly ...` -> `ptr addrspace(1)`
-    # e.g. `<4 x float> returned` -> `<4 x float>`
-    # e.g. `i32 noundef` -> `i32`
-    m_ptr = re.match(r'^(ptr(?:\s+addrspace\(\d+\))?)\b(.*)$', prefix)
-    if m_ptr:
-        return AIRParam(index=index, type_str=m_ptr.group(1).strip(), name=ssa_name, attrs=m_ptr.group(2).strip())
-
-    if prefix.startswith(('<', '{', '[', '%')):
-        close_map = {'<': '>', '{': '}', '[': ']'}
-        if prefix[0] in close_map:
-            # Handle `<{ ... }>` vs `<4 x float>`
-            open_ch = prefix[0]
-            close_ch = close_map[open_ch]
-            depth = 0
-            end_pos = len(prefix)
-            for pos, ch in enumerate(prefix):
-                if ch == open_ch:
-                    depth += 1
-                elif ch == close_ch:
-                    depth -= 1
-                    if depth == 0:
-                        end_pos = pos + 1
-                        break
-            ty_s = prefix[:end_pos].strip()
-            rest = prefix[end_pos:].strip()
-            # Check typed pointer suffix `*` or `addrspace(N)*`
-            m_star = re.match(r'^((?:\s*addrspace\(\d+\))?\s*\*+)(.*)$', rest)
-            if m_star:
-                ty_s = f'{ty_s} {m_star.group(1).strip()}'
-                rest = m_star.group(2).strip()
-            return AIRParam(index=index, type_str=ty_s, name=ssa_name, attrs=rest)
-
-    parts = prefix.split(None, 1)
-    ty_s = parts[0] if parts else 'i32'
-    rest = parts[1] if len(parts) > 1 else ''
-    return AIRParam(index=index, type_str=ty_s, name=ssa_name, attrs=rest)
+    return AIRParam(index=index, type_str=ty_s, name=ssa_name, attrs=attrs.strip())
 
 
-def _parse_function_header(header_line: str) -> tuple[str, str, list[AIRParam]]:
-    # Locate `@funcName(`
+def _parse_function_header(header_line: str) -> tuple[str, str, list[AIRParam], bool]:
     m_at = re.search(r'@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*\(', header_line)
     if not m_at:
         raise ValueError(f'Cannot parse LLVM function header: {header_line!r}')
-    fn_name = m_at.group(1) or m_at.group(2)
+    fn_name = _decode_llvm_escaped_name(m_at.group(1) or m_at.group(2))
 
     prefix = header_line[:m_at.start()].strip()
-    # Strip leading `define` / `declare` and linkage/attribute tokens (`internal`, `dso_local`, `fastcc`, etc.)
+    is_internal = bool(re.search(r'\b(?:internal|private)\b', prefix))
     prefix = re.sub(r'^(?:define|declare)\s+', '', prefix)
     while True:
         stripped = re.sub(
-            r'^(?:internal|private|external|linkonce_odr|weak_odr|dso_local|local_unnamed_addr|unnamed_addr|noundef|noalias|fastcc|spir_kernel|spir_func)\s+',
+            r'^(?:internal|private|external|linkonce_odr|weak_odr|weak|available_externally|dso_local|local_unnamed_addr|unnamed_addr|noundef|noalias|signext|zeroext|inreg|fastcc|spir_kernel|spir_func|arm_aapcs_vfpcc|align\s+\d+|dereferenceable\(\d+\))\s+',
             '',
             prefix,
         )
@@ -772,18 +974,22 @@ def _parse_function_header(header_line: str) -> tuple[str, str, list[AIRParam]]:
         prefix = stripped
     return_type = prefix.strip()
 
-    # Extract balanced `(...)` parameter list starting at `m_at.end() - 1`
     open_paren = m_at.end() - 1
     depth = 0
+    in_q = False
     close_paren = len(header_line)
     for pos in range(open_paren, len(header_line)):
-        if header_line[pos] == '(':
-            depth += 1
-        elif header_line[pos] == ')':
-            depth -= 1
-            if depth == 0:
-                close_paren = pos
-                break
+        ch = header_line[pos]
+        if ch == '"':
+            in_q = not in_q
+        elif not in_q:
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0:
+                    close_paren = pos
+                    break
     params_str = header_line[open_paren + 1:close_paren].strip()
     params: list[AIRParam] = []
     if params_str and params_str != '...':
@@ -791,7 +997,114 @@ def _parse_function_header(header_line: str) -> tuple[str, str, list[AIRParam]]:
             if p_tok == '...':
                 continue
             params.append(_parse_param_token(p_tok, idx))
-    return fn_name, return_type, params
+    return fn_name, return_type, params, is_internal
+
+
+def _synthesize_entry_point_from_function(
+    fn: AIRFunction,
+    all_functions: dict[str, AIRFunction] | None = None,
+) -> AIREntryPoint:
+    """Synthesize an `AIREntryPoint` for stitchable / visible / library AIR functions."""
+    # Check whether the function (or its direct internal callees) uses fragment-only ops
+    uses_fragment_ops = False
+    tex_params: set[str] = set()
+    tex_write_params: set[str] = set()
+    sampler_params: set[str] = set()
+
+    def _scan_fn(target_fn: AIRFunction, param_map: dict[str, str], depth: int = 0) -> None:
+        nonlocal uses_fragment_ops
+        if depth > 4:
+            return
+        for blk in target_fn.blocks:
+            for inst in blk.instructions:
+                t = inst.text
+                if any(op in t for op in ('@air.dfdx.', '@air.dfdy.', '@air.fwidth.', '@air.discard_fragment')):
+                    uses_fragment_ops = True
+                if '@air.sample_texture_' in t or '@air.gather_' in t or '@air.sample_depth_' in t:
+                    m_c = re.search(r'\((.*)\)', t)
+                    if m_c:
+                        cargs = split_top_level(m_c.group(1), ',')
+                        if cargs:
+                            p0 = cargs[0].split()[-1]
+                            tex_params.add(param_map.get(p0, p0))
+                        if len(cargs) > 1:
+                            p1 = cargs[1].split()[-1]
+                            sampler_params.add(param_map.get(p1, p1))
+                elif '@air.read_texture_' in t or '@air.get_width_' in t or '@air.get_height_' in t:
+                    m_c = re.search(r'\((.*)\)', t)
+                    if m_c:
+                        cargs = split_top_level(m_c.group(1), ',')
+                        if cargs:
+                            p0 = cargs[0].split()[-1]
+                            tex_params.add(param_map.get(p0, p0))
+                elif '@air.write_texture_' in t:
+                    m_c = re.search(r'\((.*)\)', t)
+                    if m_c:
+                        cargs = split_top_level(m_c.group(1), ',')
+                        if cargs:
+                            p0 = cargs[0].split()[-1]
+                            orig = param_map.get(p0, p0)
+                            tex_params.add(orig)
+                            tex_write_params.add(orig)
+                elif inst.opcode == 'call' and all_functions:
+                    mc = re.search(r'@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*\((.*)\)', t)
+                    if mc:
+                        cname = _decode_llvm_escaped_name(mc.group(1) or mc.group(2))
+                        callee_fn = all_functions.get(cname)
+                        if callee_fn and not callee_fn.is_declaration:
+                            cargs = split_top_level(mc.group(3), ',') if mc.group(3).strip() else []
+                            sub_map = {}
+                            for pidx, cp in enumerate(callee_fn.params):
+                                if pidx < len(cargs):
+                                    av = cargs[pidx].split()[-1]
+                                    sub_map[cp.name] = param_map.get(av, av)
+                            _scan_fn(callee_fn, sub_map, depth + 1)
+
+    _scan_fn(fn, {p.name: p.name for p in fn.params})
+
+    inferred_stage = 'fragment' if uses_fragment_ops else 'compute'
+    inputs: list[AIRInputBinding] = []
+    buf_idx = 0
+    tex_idx = 0
+    loc_idx = 0
+
+    for p in fn.params:
+        if p.name in sampler_params:
+            inputs.append(AIRInputBinding(param_index=p.index, kind='sampler', location_index=0, arg_name=f'samp_{p.index}'))
+        elif p.name in tex_params or 'texture' in p.type_str:
+            acc = 'write' if p.name in tex_write_params else 'sample'
+            inputs.append(AIRInputBinding(param_index=p.index, kind='texture', location_index=tex_idx, access=acc, arg_name=f'tex_{tex_idx}'))
+            tex_idx += 1
+        elif p.type_str.startswith('ptr'):
+            addr_m = re.search(r'addrspace\((\d+)\)', p.type_str)
+            aspace = int(addr_m.group(1)) if addr_m else 1
+            if aspace == 3:
+                inputs.append(AIRInputBinding(param_index=p.index, kind='threadgroup', location_index=buf_idx, address_space=3, access='read_write', arg_name=f'tg_{buf_idx}'))
+            else:
+                ro = 'readonly' in p.attrs or aspace == 2
+                inputs.append(AIRInputBinding(param_index=p.index, kind='buffer', location_index=buf_idx, address_space=aspace, access='read' if ro else 'read_write', arg_name=f'buf_{buf_idx}'))
+            buf_idx += 1
+        else:
+            if inferred_stage == 'fragment':
+                inputs.append(AIRInputBinding(param_index=p.index, kind='fragment_input', location_index=loc_idx, arg_name=f'in_{loc_idx}'))
+            else:
+                inputs.append(AIRInputBinding(param_index=p.index, kind='value_param', location_index=loc_idx, arg_name=f'arg_{loc_idx}'))
+            loc_idx += 1
+
+    outputs: list[AIROutputBinding] = []
+    if fn.return_type.strip() != 'void':
+        if inferred_stage == 'fragment':
+            outputs.append(AIROutputBinding(kind='render_target', type_name='float4', name='out0', index=0))
+        else:
+            outputs.append(AIROutputBinding(kind='compute_return', type_name='float4', name='ret_out', index=31))
+
+    return AIREntryPoint(
+        name=fn.name,
+        stage=inferred_stage,
+        outputs=outputs,
+        inputs=inputs,
+        workgroup_size=(64, 1, 1),
+    )
 
 
 def parse_air_ir(llvm_ir: str) -> AIRModule:
@@ -801,6 +1114,7 @@ def parse_air_ir(llvm_ir: str) -> AIRModule:
     triple = ''
     structs: dict[str, tuple[list[str], bool]] = {}
     sampler_globals: list[str] = []
+    threadgroup_globals: dict[str, str] = {}
     named_md: dict[str, list[Any]] = {}
     numbered_md: dict[int, Any] = {}
     functions: dict[str, AIRFunction] = {}
@@ -834,20 +1148,34 @@ def parse_air_ir(llvm_ir: str) -> AIRModule:
             idx += 1
             continue
 
-        m_struct = re.match(r'^(%[A-Za-z0-9_.$"]+)\s*=\s*type\s+(<\{.*\}|\{.*\})\s*$', stripped)
+        # Support C++ colons/templates in quoted struct names + packed `<{ ... }>` + `opaque`
+        m_struct = re.match(r'^(%(?:"[^"]+"|[A-Za-z0-9_.$:-]+))\s*=\s*type\s+(<\{.*?\}>|\{.*\}|opaque)\s*$', stripped)
         if m_struct:
-            sname = m_struct.group(1).replace('"', '')
+            sname = _decode_llvm_escaped_name(m_struct.group(1).replace('"', ''))
             body = m_struct.group(2)
-            packed = body.startswith('<{')
-            inner = body[2:-2].strip() if packed else body[1:-1].strip()
-            members = split_top_level(inner, ',') if inner else []
-            structs[sname] = (members, packed)
+            if body == 'opaque':
+                structs[sname] = (['i32'], False)
+            else:
+                packed = body.startswith('<{')
+                inner = body[2:-2].strip() if packed else body[1:-1].strip()
+                members = split_top_level(inner, ',') if inner else []
+                structs[sname] = (members, packed)
             idx += 1
             continue
 
         if stripped.startswith('@__air_sampler_state'):
             gname = stripped.split('=', 1)[0].strip()
             sampler_globals.append(gname)
+            idx += 1
+            continue
+
+        # Module-level threadgroup global (`@tg_mem = internal ... addrspace(3) global [64 x float] undef, align ...`)
+        if stripped.startswith('@') and 'addrspace(3)' in stripped and 'global ' in stripped:
+            g_lhs, g_rhs = stripped.split('=', 1)
+            g_name = g_lhs.strip().replace('"', '')
+            m_tg = re.search(r'\bglobal\s+(.+?)\s+(?:undef|poison|zeroinitializer)\b', g_rhs)
+            if m_tg:
+                threadgroup_globals[g_name] = m_tg.group(1).strip()
             idx += 1
             continue
 
@@ -864,41 +1192,52 @@ def parse_air_ir(llvm_ir: str) -> AIRModule:
             continue
 
         if stripped.startswith('declare '):
-            fn_name, ret_ty, params = _parse_function_header(stripped)
-            functions[fn_name] = AIRFunction(name=fn_name, return_type=ret_ty, params=params, blocks=[], is_declaration=True)
+            fn_name, ret_ty, params, is_int = _parse_function_header(stripped)
+            functions[fn_name] = AIRFunction(
+                name=fn_name, return_type=ret_ty, params=params, blocks=[], is_declaration=True, is_internal=is_int
+            )
             idx += 1
             continue
 
         if stripped.startswith('define '):
-            fn_name, ret_ty, params = _parse_function_header(stripped)
+            fn_name, ret_ty, params, is_int = _parse_function_header(stripped)
             blocks: list[AIRBasicBlock] = []
-            # In LLVM IR, if parameters are unnamed (%0..%{k-1}), the unnamed entry basic block gets %{k}!
             default_entry_label = str(len(params)) if all(p.name == f'%{p.index}' for p in params) else 'entry'
             current_block: AIRBasicBlock | None = None
             idx += 1
             while idx < n:
                 bline = lines[idx]
-                bstripped = bline.strip()
+                bstripped = _strip_ir_comment(bline)
                 idx += 1
-                if not bstripped or bstripped.startswith(';'):
+                if not bstripped:
                     continue
                 if bstripped == '}':
                     break
+
                 # Explicit block label (`entry:` or `23:` or `"bb.1":`)
-                m_lbl = re.match(r'^(?:"([^"]+)"|([A-Za-z0-9_.$]+)):\s*(?:;.*)?$', bline.lstrip())
+                m_lbl = re.match(r'^(?:"([^"]+)"|([A-Za-z0-9_.$]+)):$', bstripped)
                 if m_lbl and not bline.startswith('  '):
                     lbl = m_lbl.group(1) or m_lbl.group(2)
                     current_block = AIRBasicBlock(label=lbl)
                     blocks.append(current_block)
                     continue
-                # Also handle indented numeric labels occasionally emitted
-                m_lbl_any = re.match(r'^([A-Za-z0-9_.$]+):\s*(?:;.*)?$', bstripped)
-                if m_lbl_any and '=' not in bstripped and not bstripped.startswith(('ret', 'br', 'unreachable')):
-                    current_block = AIRBasicBlock(label=m_lbl_any.group(1))
+                if m_lbl and '=' not in bstripped and not bstripped.startswith(('ret', 'br', 'unreachable', 'switch')):
+                    lbl = m_lbl.group(1) or m_lbl.group(2)
+                    current_block = AIRBasicBlock(label=lbl)
                     blocks.append(current_block)
                     continue
 
-                inst_clean = _strip_ir_comment_and_trailing_metadata(bstripped)
+                # Concatenate multi-line instructions (such as `switch ... [ ... ]`)
+                combined = bstripped
+                brack_balance = combined.count('[') - combined.count(']')
+                while brack_balance > 0 and idx < n:
+                    nxt = _strip_ir_comment(lines[idx])
+                    idx += 1
+                    if nxt:
+                        combined = f'{combined} {nxt}'
+                        brack_balance += nxt.count('[') - nxt.count(']')
+
+                inst_clean = _strip_ir_comment_and_trailing_metadata(combined)
                 if not inst_clean:
                     continue
                 if current_block is None:
@@ -907,23 +1246,23 @@ def parse_air_ir(llvm_ir: str) -> AIRModule:
 
                 m_assign = re.match(r'^(%[A-Za-z0-9_.$"]+)\s*=\s*(.+)$', inst_clean)
                 if m_assign:
-                    res_ssa = m_assign.group(1)
+                    res_ssa = m_assign.group(1).replace('"', '')
                     rhs = m_assign.group(2).strip()
                 else:
                     res_ssa = None
                     rhs = inst_clean
-                # Normalize `tail call` / `musttail call` / `notail call` -> opcode `call`
                 rhs_norm = re.sub(r'^(?:tail|musttail|notail)\s+call\b', 'call', rhs)
                 op_tok = rhs_norm.split(None, 1)[0]
                 current_block.instructions.append(
-                    AIRInstruction(opcode=op_tok, result=res_ssa, raw=bstripped, text=rhs_norm)
+                    AIRInstruction(opcode=op_tok, result=res_ssa, raw=combined, text=rhs_norm)
                 )
-            functions[fn_name] = AIRFunction(name=fn_name, return_type=ret_ty, params=params, blocks=blocks, is_declaration=False)
+            functions[fn_name] = AIRFunction(
+                name=fn_name, return_type=ret_ty, params=params, blocks=blocks, is_declaration=False, is_internal=is_int
+            )
             continue
 
         idx += 1
 
-    # Resolve AIR header metadata
     air_ver_raw = _resolve_md(named_md.get('air.version', []), numbered_md)
     air_version = (2, 6, 0)
     if isinstance(air_ver_raw, list) and air_ver_raw and isinstance(air_ver_raw[0], list) and len(air_ver_raw[0]) >= 3:
@@ -943,7 +1282,6 @@ def parse_air_ir(llvm_ir: str) -> AIRModule:
             if isinstance(item, list) and item:
                 compile_options.append(str(item[0]))
 
-    # Resolve workgroup size hints if present (`!air.max_work_group_size`)
     default_wg = (64, 1, 1)
     wg_raw = _resolve_md(named_md.get('air.max_work_group_size', []), numbered_md)
     if isinstance(wg_raw, list) and wg_raw and isinstance(wg_raw[0], list) and len(wg_raw[0]) >= 3:
@@ -951,9 +1289,13 @@ def parse_air_ir(llvm_ir: str) -> AIRModule:
         if all(isinstance(x, int) for x in w0[:3]):
             default_wg = (max(1, int(w0[0])), max(1, int(w0[1])), max(1, int(w0[2])))
 
-    # Extract `!air.vertex`, `!air.fragment`, `!air.kernel` entry points
     entry_points: list[AIREntryPoint] = []
-    for md_key, stage_name in (('air.vertex', 'vertex'), ('air.fragment', 'fragment'), ('air.kernel', 'compute')):
+    seen_ep_names: set[str] = set()
+    for md_key, stage_name in (
+        ('air.vertex', 'vertex'),
+        ('air.fragment', 'fragment'),
+        ('air.kernel', 'compute'),
+    ):
         if md_key not in named_md:
             continue
         ep_list = _resolve_md(named_md[md_key], numbered_md)
@@ -966,7 +1308,7 @@ def parse_air_ir(llvm_ir: str) -> AIRModule:
             if isinstance(sym, tuple) and len(sym) == 2 and sym[0] == 'symbol':
                 ep_name = sym[1]
             else:
-                ep_name = str(sym).lstrip('@')
+                ep_name = str(sym).lstrip('@').strip('"')
             raw_outs = ep_node[1] if len(ep_node) > 1 else []
             raw_ins = ep_node[2] if len(ep_node) > 2 else []
             entry_points.append(
@@ -978,6 +1320,16 @@ def parse_air_ir(llvm_ir: str) -> AIRModule:
                     workgroup_size=default_wg,
                 )
             )
+            seen_ep_names.add(ep_name)
+
+    # Also discover visible / stitchable / library functions (`!air.visible` or external `define`s)
+    for fn_name, fn_obj in functions.items():
+        if fn_obj.is_declaration or fn_obj.is_internal or fn_name in seen_ep_names:
+            continue
+        if fn_name.startswith(('llvm.', 'air.', '_ZN5metal22_stitching_traits_impl')):
+            continue
+        entry_points.append(_synthesize_entry_point_from_function(fn_obj, functions))
+        seen_ep_names.add(fn_name)
 
     return AIRModule(
         source_filename=source_filename,
@@ -991,6 +1343,7 @@ def parse_air_ir(llvm_ir: str) -> AIRModule:
         entry_points=entry_points,
         sampler_globals=sampler_globals,
         raw_ir=llvm_ir,
+        threadgroup_globals=threadgroup_globals,
     )
 
 
@@ -1002,8 +1355,7 @@ def parse_air_module(
 ) -> AIRModule:
     """Parse an `.metallib`, `.air`/`.bc` bitcode file/bytes, or `.ll` AIR LLVM-IR text."""
     if isinstance(source, Path) or (isinstance(source, str) and '\n' not in source and Path(source).exists()):
-        path = Path(source)
-        raw = path.read_bytes()
+        raw = Path(source).read_bytes()
     elif isinstance(source, (bytes, bytearray, memoryview)):
         raw = bytes(source)
     elif isinstance(source, str):
@@ -1011,14 +1363,15 @@ def parse_air_module(
     else:
         raise TypeError(f'Unsupported AIR module source: {type(source)!r}')
 
-    if raw[:4] == MTLB_MAGIC:
-        archive = parse_metallib(raw)
+    raw_unwrapped = _unwrap_fat_metallib_if_needed(raw)
+    if raw_unwrapped[:4] == MTLB_MAGIC:
+        archive = parse_metallib(raw_unwrapped)
         selected = archive.get_entry(name=entry_name, stage=stage)
         ir_text = disassemble_air_bitcode(selected.bitcode)
         return parse_air_ir(ir_text)
 
-    if raw[:4] in (DARWIN_BITCODE_WRAPPER_MAGIC, LLVM_BITCODE_MAGIC):
-        ir_text = disassemble_air_bitcode(raw)
+    if raw_unwrapped[:4] in (DARWIN_BITCODE_WRAPPER_MAGIC, LLVM_BITCODE_MAGIC) or (raw_unwrapped and raw_unwrapped[0] == 0xCA):
+        ir_text = disassemble_air_bitcode(raw_unwrapped)
         return parse_air_ir(ir_text)
 
-    return parse_air_ir(raw.decode('utf-8'))
+    return parse_air_ir(raw_unwrapped.decode('utf-8'))

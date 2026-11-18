@@ -8,11 +8,11 @@ Emits valid binary SPIR-V modules (`0x07230203` magic, version `1.3`, Logical
   3. ExtInstImport (`GLSL.std.450`)
   4. MemoryModel (`Logical GLSL450`)
   5. EntryPoints
-  6. ExecutionModes (`OriginUpperLeft`, `LocalSize`)
+  6. ExecutionModes (`OriginUpperLeft`, `LocalSize`, `DepthReplacing`)
   7. Debug (`OpName`, `OpMemberName`)
   8. Annotations (`OpDecorate`, `OpMemberDecorate`)
-  9. Types, Constants, and Global Variables (deduplicated / interned)
-  10. Functions (entry-block `Function` variables, basic blocks, terminators)
+  9. Types, Constants, SpecConstants, and Global Variables (deduplicated)
+  10. Functions (entry-block `Function` variables, `OpPhi` headers, basic blocks, terminators)
 
 Includes `validate_spirv_bytes` which runs Khronos `spirv-val --target-env vulkan1.3`
 when installed and always verifies binary header/word-count structural invariants.
@@ -37,9 +37,17 @@ SPIRV_GENERATOR_MACRUN = 0x4D43524E  # 'MCRN'
 CAP_MATRIX = 0
 CAP_SHADER = 1
 CAP_FLOAT16 = 9
+CAP_IMAGE_CUBE_ARRAY = 34
 CAP_SAMPLED_1D = 43
 CAP_IMAGE_1D = 44
+CAP_SAMPLED_BUFFER = 45
+CAP_IMAGE_BUFFER = 46
 CAP_IMAGE_QUERY = 50
+CAP_DERIVATIVE_CONTROL = 51
+CAP_STORAGE_IMAGE_EXTENDED_FORMATS = 54
+CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT = 55
+CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT = 56
+CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT = 5254
 
 # Addressing & Memory Models
 ADDR_MODEL_LOGICAL = 0
@@ -71,10 +79,23 @@ DIM_1D = 0
 DIM_2D = 1
 DIM_3D = 2
 DIM_CUBE = 3
+DIM_BUFFER = 5
+
+# Image Formats
+IMAGE_FORMAT_UNKNOWN = 0
+IMAGE_FORMAT_RGBA32F = 1
+IMAGE_FORMAT_RGBA16F = 2
+IMAGE_FORMAT_R32F = 3
+IMAGE_FORMAT_RGBA8 = 4
+IMAGE_FORMAT_R32UI = 33
 
 # Decorations
+DEC_SPEC_ID = 1
 DEC_BLOCK = 2
+DEC_ROW_MAJOR = 4
+DEC_COL_MAJOR = 5
 DEC_ARRAY_STRIDE = 6
+DEC_MATRIX_STRIDE = 7
 DEC_BUILTIN = 11
 DEC_NO_PERSPECTIVE = 13
 DEC_FLAT = 14
@@ -89,31 +110,68 @@ DEC_OFFSET = 35
 BUILTIN_POSITION = 0
 BUILTIN_POINT_SIZE = 1
 BUILTIN_FRAG_COORD = 15
+BUILTIN_POINT_COORD = 16
 BUILTIN_FRONT_FACING = 17
+BUILTIN_SAMPLE_ID = 18
 BUILTIN_FRAG_DEPTH = 22
+BUILTIN_NUM_WORKGROUPS = 24
+BUILTIN_WORKGROUP_SIZE = 25
 BUILTIN_WORKGROUP_ID = 26
 BUILTIN_LOCAL_INVOCATION_ID = 27
 BUILTIN_GLOBAL_INVOCATION_ID = 28
+BUILTIN_LOCAL_INVOCATION_INDEX = 29
 BUILTIN_VERTEX_INDEX = 42
 BUILTIN_INSTANCE_INDEX = 43
 
-# Function / Selection Control
+# Scopes & Memory Semantics (for barriers & atomics)
+SCOPE_DEVICE = 1
+SCOPE_WORKGROUP = 2
+SCOPE_SUBGROUP = 3
+SCOPE_INVOCATION = 4
+
+MEM_SEMANTICS_NONE = 0x0
+MEM_SEMANTICS_ACQUIRE_RELEASE = 0x8
+MEM_SEMANTICS_UNIFORM_MEMORY = 0x40
+MEM_SEMANTICS_WORKGROUP_MEMORY = 0x100
+MEM_SEMANTICS_IMAGE_MEMORY = 0x800
+
+# Function / Selection / Loop Control
 FUNC_CONTROL_NONE = 0
 SELECTION_CONTROL_NONE = 0
+LOOP_CONTROL_NONE = 0
 
 # Image Operands
+IMG_OPERAND_BIAS = 0x00000001
 IMG_OPERAND_LOD = 0x00000002
+IMG_OPERAND_GRAD = 0x00000004
+IMG_OPERAND_CONST_OFFSET = 0x00000008
 
 # GLSL.std.450 Extended Instruction Numbers
 GLSL_ROUND = 1
+GLSL_ROUND_EVEN = 2
+GLSL_TRUNC = 3
 GLSL_FABS = 4
+GLSL_SABS = 5
 GLSL_FSIGN = 6
+GLSL_SSIGN = 7
 GLSL_FLOOR = 8
 GLSL_CEIL = 9
 GLSL_FRACT = 10
+GLSL_RADIANS = 11
+GLSL_DEGREES = 12
 GLSL_SIN = 13
 GLSL_COS = 14
 GLSL_TAN = 15
+GLSL_ASIN = 16
+GLSL_ACOS = 17
+GLSL_ATAN = 18
+GLSL_SINH = 19
+GLSL_COSH = 20
+GLSL_TANH = 21
+GLSL_ASINH = 22
+GLSL_ACOSH = 23
+GLSL_ATANH = 24
+GLSL_ATAN2 = 25
 GLSL_POW = 26
 GLSL_EXP = 27
 GLSL_LOG = 28
@@ -121,6 +179,8 @@ GLSL_EXP2 = 29
 GLSL_LOG2 = 30
 GLSL_SQRT = 31
 GLSL_INVERSE_SQRT = 32
+GLSL_DETERMINANT = 33
+GLSL_MATRIX_INVERSE = 34
 GLSL_FMIN = 37
 GLSL_UMIN = 38
 GLSL_SMIN = 39
@@ -134,10 +194,31 @@ GLSL_FMIX = 46
 GLSL_STEP = 48
 GLSL_SMOOTHSTEP = 49
 GLSL_FMA = 50
+GLSL_FREXP_STRUCT = 52
+GLSL_LDEXP = 53
+GLSL_PACK_SNORM_4X8 = 54
+GLSL_PACK_UNORM_4X8 = 55
+GLSL_PACK_SNORM_2X16 = 56
+GLSL_PACK_UNORM_2X16 = 57
+GLSL_PACK_HALF_2X16 = 58
+GLSL_UNPACK_UNORM_2X16 = 60
+GLSL_UNPACK_SNORM_2X16 = 61
+GLSL_UNPACK_HALF_2X16 = 62
+GLSL_UNPACK_SNORM_4X8 = 63
+GLSL_UNPACK_UNORM_4X8 = 64
 GLSL_LENGTH = 66
 GLSL_DISTANCE = 67
 GLSL_CROSS = 68
 GLSL_NORMALIZE = 69
+GLSL_FACE_FORWARD = 70
+GLSL_REFLECT = 71
+GLSL_REFRACT = 72
+GLSL_FIND_ILSB = 73
+GLSL_FIND_SMSB = 74
+GLSL_FIND_UMSB = 75
+GLSL_NMIN = 79
+GLSL_NMAX = 80
+GLSL_NCLAMP = 81
 
 # SPIR-V Core Opcodes
 OP_NOP = 0
@@ -170,6 +251,10 @@ OP_CONSTANT_FALSE = 42
 OP_CONSTANT = 43
 OP_CONSTANT_COMPOSITE = 44
 OP_CONSTANT_NULL = 46
+OP_SPEC_CONSTANT_TRUE = 48
+OP_SPEC_CONSTANT_FALSE = 49
+OP_SPEC_CONSTANT = 50
+OP_SPEC_CONSTANT_COMPOSITE = 51
 OP_FUNCTION = 54
 OP_FUNCTION_PARAMETER = 55
 OP_FUNCTION_END = 56
@@ -177,6 +262,7 @@ OP_FUNCTION_CALL = 57
 OP_VARIABLE = 59
 OP_LOAD = 61
 OP_STORE = 62
+OP_COPY_MEMORY = 63
 OP_ACCESS_CHAIN = 65
 OP_DECORATE = 71
 OP_MEMBER_DECORATE = 72
@@ -186,15 +272,22 @@ OP_VECTOR_SHUFFLE = 79
 OP_COMPOSITE_CONSTRUCT = 80
 OP_COMPOSITE_EXTRACT = 81
 OP_COMPOSITE_INSERT = 82
+OP_COPY_OBJECT = 83
+OP_TRANSPOSE = 84
 OP_SAMPLED_IMAGE = 86
 OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87
 OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88
+OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD = 89
+OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD = 90
 OP_IMAGE_FETCH = 95
+OP_IMAGE_GATHER = 96
+OP_IMAGE_DREF_GATHER = 97
 OP_IMAGE_READ = 98
 OP_IMAGE_WRITE = 99
 OP_IMAGE = 100
 OP_IMAGE_QUERY_SIZE_LOD = 103
 OP_IMAGE_QUERY_SIZE = 104
+OP_IMAGE_QUERY_LEVELS = 106
 OP_CONVERT_F_TO_U = 109
 OP_CONVERT_F_TO_S = 110
 OP_CONVERT_S_TO_F = 111
@@ -216,9 +309,19 @@ OP_S_DIV = 135
 OP_F_DIV = 136
 OP_U_MOD = 137
 OP_S_REM = 138
+OP_S_MOD = 139
 OP_F_REM = 140
+OP_F_MOD = 141
 OP_VECTOR_TIMES_SCALAR = 142
+OP_MATRIX_TIMES_SCALAR = 143
+OP_VECTOR_TIMES_MATRIX = 144
+OP_MATRIX_TIMES_VECTOR = 145
+OP_MATRIX_TIMES_MATRIX = 146
 OP_DOT = 148
+OP_ANY = 154
+OP_ALL = 155
+OP_IS_NAN = 156
+OP_IS_INF = 157
 OP_LOGICAL_EQUAL = 164
 OP_LOGICAL_NOT_EQUAL = 165
 OP_LOGICAL_OR = 166
@@ -254,14 +357,42 @@ OP_BITWISE_OR = 197
 OP_BITWISE_XOR = 198
 OP_BITWISE_AND = 199
 OP_NOT = 200
+OP_BIT_FIELD_INSERT = 201
+OP_BIT_FIELD_S_EXTRACT = 202
+OP_BIT_FIELD_U_EXTRACT = 203
+OP_BIT_REVERSE = 204
+OP_BIT_COUNT = 205
+OP_DPDX = 207
+OP_DPDY = 208
+OP_FWIDTH = 209
+OP_CONTROL_BARRIER = 224
+OP_MEMORY_BARRIER = 225
+OP_ATOMIC_LOAD = 227
+OP_ATOMIC_STORE = 228
+OP_ATOMIC_EXCHANGE = 229
+OP_ATOMIC_COMPARE_EXCHANGE = 230
+OP_ATOMIC_I_INCREMENT = 232
+OP_ATOMIC_I_DECREMENT = 233
+OP_ATOMIC_I_ADD = 234
+OP_ATOMIC_I_SUB = 235
+OP_ATOMIC_S_MIN = 236
+OP_ATOMIC_U_MIN = 237
+OP_ATOMIC_S_MAX = 238
+OP_ATOMIC_U_MAX = 239
+OP_ATOMIC_AND = 240
+OP_ATOMIC_OR = 241
+OP_ATOMIC_XOR = 242
 OP_PHI = 245
+OP_LOOP_MERGE = 246
 OP_SELECTION_MERGE = 247
 OP_LABEL = 248
 OP_BRANCH = 249
 OP_BRANCH_CONDITIONAL = 250
+OP_SWITCH = 251
 OP_KILL = 252
 OP_RETURN = 253
 OP_RETURN_VALUE = 254
+OP_UNREACHABLE = 255
 
 
 def encode_string_words(text: str) -> list[int]:
@@ -281,9 +412,17 @@ def encode_inst(opcode: int, *operands: int) -> list[int]:
 @dataclass
 class SPIRVBasicBlockBuilder:
     label_id: int
+    phis: list[list[int]] = field(default_factory=list)
     local_vars: list[list[int]] = field(default_factory=list)
     body: list[list[int]] = field(default_factory=list)
     terminated: bool = False
+
+    def emit_phi(self, result_type_id: int, result_id: int, pairs: Sequence[tuple[int, int]]) -> None:
+        flat: list[int] = [result_type_id, result_id]
+        for val_id, pred_lbl_id in pairs:
+            flat.append(val_id)
+            flat.append(pred_lbl_id)
+        self.phis.append(encode_inst(OP_PHI, *flat))
 
     def emit_raw(self, opcode: int, *operands: int, is_terminator: bool = False) -> None:
         if self.terminated:
@@ -333,6 +472,9 @@ class SPIRVFunctionBuilder:
             words.extend(pw)
         for idx, blk in enumerate(self.blocks):
             words.extend(encode_inst(OP_LABEL, blk.label_id))
+            # SPIR-V rule: OpPhi must come first in a basic block, before OpVariable/body.
+            for phi_w in blk.phis:
+                words.extend(phi_w)
             if idx == 0:
                 for lv in blk.local_vars:
                     words.extend(lv)
@@ -406,7 +548,6 @@ class SPIRVModule:
         self._decorations.append(encode_inst(OP_MEMBER_DECORATE, struct_type_id, member_index, decoration, *extra_literals))
 
     def add_entry_point(self, exec_model: int, func_id: int, name: str, interface_ids: Sequence[int]) -> None:
-        # Deduplicate interface IDs while preserving deterministic order
         seen: set[int] = set()
         uniq: list[int] = []
         for iid in interface_ids:
@@ -484,6 +625,13 @@ class SPIRVModule:
     ) -> int:
         if dim == DIM_1D:
             self.require_capability(CAP_SAMPLED_1D if sampled == 1 else CAP_IMAGE_1D)
+        elif dim == DIM_CUBE and arrayed == 1:
+            self.require_capability(CAP_IMAGE_CUBE_ARRAY)
+        elif dim == DIM_BUFFER:
+            self.require_capability(CAP_SAMPLED_BUFFER if sampled == 1 else CAP_IMAGE_BUFFER)
+        if sampled == 2 and image_format == IMAGE_FORMAT_UNKNOWN:
+            self.require_capability(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT)
+            self.require_capability(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT)
         key = ('image', sampled_type_id, dim, depth, arrayed, ms, sampled, image_format)
         if key not in self._type_cache:
             tid = self.alloc_id()
@@ -510,7 +658,7 @@ class SPIRVModule:
         return self._type_cache[key]
 
     def type_array(self, elem_type_id: int, length: int, *, array_stride: int | None = None) -> int:
-        len_const = self.const_u32(length)
+        len_const = self.const_u32(max(1, length))
         key = ('array', elem_type_id, len_const, array_stride)
         if key not in self._type_cache:
             tid = self.alloc_id()
@@ -538,7 +686,6 @@ class SPIRVModule:
         member_offsets: Sequence[int] | None = None,
         deduplicate: bool = False,
     ) -> int:
-        # Block-decorated structs must have distinct IDs per layout/decoration set in Vulkan
         if deduplicate and not block and member_offsets is None:
             key = ('struct', tuple(member_types))
             if key in self._type_cache:
@@ -570,7 +717,7 @@ class SPIRVModule:
             self._type_cache[key] = tid
         return self._type_cache[key]
 
-    # -- Constants & Global Variables ---------------------------------------
+    # -- Constants, SpecConstants, & Global Variables -----------------------
 
     def const_bool(self, value: bool) -> int:
         bval = bool(value)
@@ -582,6 +729,29 @@ class SPIRVModule:
             self._types_consts_globals.append(encode_inst(op, bty, cid))
             self._const_cache[key] = cid
         return self._const_cache[key]
+
+    def spec_const_bool(self, spec_id: int, default: bool = False, *, name: str | None = None) -> int:
+        bty = self.type_bool()
+        cid = self.alloc_id(name)
+        op = OP_SPEC_CONSTANT_TRUE if default else OP_SPEC_CONSTANT_FALSE
+        self._types_consts_globals.append(encode_inst(op, bty, cid))
+        self.decorate(cid, DEC_SPEC_ID, spec_id)
+        return cid
+
+    def spec_const_u32(self, spec_id: int, default: int = 0, *, name: str | None = None) -> int:
+        uty = self.type_int(32, 0)
+        cid = self.alloc_id(name)
+        self._types_consts_globals.append(encode_inst(OP_SPEC_CONSTANT, uty, cid, default & 0xFFFFFFFF))
+        self.decorate(cid, DEC_SPEC_ID, spec_id)
+        return cid
+
+    def spec_const_f32(self, spec_id: int, default: float = 0.0, *, name: str | None = None) -> int:
+        fty = self.type_float(32)
+        bits = struct.unpack('<I', struct.pack('<f', float(default)))[0]
+        cid = self.alloc_id(name)
+        self._types_consts_globals.append(encode_inst(OP_SPEC_CONSTANT, fty, cid, bits))
+        self.decorate(cid, DEC_SPEC_ID, spec_id)
+        return cid
 
     def const_int(self, int_type_id: int, value: int, *, width: int = 32) -> int:
         masked = value & ((1 << width) - 1)
@@ -649,10 +819,15 @@ class SPIRVModule:
         flat: bool = False,
         no_perspective: bool = False,
         non_writable: bool = False,
+        non_readable: bool = False,
+        initializer_id: int | None = None,
     ) -> int:
         ptr_ty = self.type_pointer(storage_class, pointee_type_id)
         vid = self.alloc_id(name)
-        self._types_consts_globals.append(encode_inst(OP_VARIABLE, ptr_ty, vid, storage_class))
+        ops = [ptr_ty, vid, storage_class]
+        if initializer_id is not None:
+            ops.append(initializer_id)
+        self._types_consts_globals.append(encode_inst(OP_VARIABLE, *ops))
         if location is not None:
             self.decorate(vid, DEC_LOCATION, location)
         if builtin is not None:
@@ -667,6 +842,8 @@ class SPIRVModule:
             self.decorate(vid, DEC_NO_PERSPECTIVE)
         if non_writable:
             self.decorate(vid, DEC_NON_WRITABLE)
+        if non_readable:
+            self.decorate(vid, DEC_NON_READABLE)
         return vid
 
     # -- Functions & Instruction Emission -----------------------------------
@@ -735,7 +912,6 @@ class SPIRVModule:
             words.extend(tcg)
         for fn in self._functions:
             words.extend(fn.encode())
-        # Update bound header word in case encoding allocated no further IDs
         words[3] = self.bound
         return words
 
@@ -759,7 +935,6 @@ def validate_spirv_bytes(
     if bound < 1 or reserved != 0:
         return False, f'Invalid SPIR-V header bound={bound} reserved={reserved}'
 
-    # Walk instruction stream to verify exact word counts
     total_words = len(spirv_bytes) // 4
     words = struct.unpack(f'<{total_words}I', spirv_bytes)
     cursor = 5
