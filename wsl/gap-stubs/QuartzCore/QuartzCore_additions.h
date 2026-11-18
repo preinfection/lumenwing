@@ -320,6 +320,148 @@ void CARenderSetSeparatedLayerCulledBlock(void *block);
 void CARenderSetSeparatedLayerUnchangedBlock(void *block);
 void CARenderSetSeparatedOptionsDefaults(void *defaults);
 
+/* ============================================================================
+ * Phase 2 Extension: Public CoreAnimation Media Clock, CATransform3D Value API,
+ * Affine Transform Bridge, and Standard CoreAnimation Constants
+ * ============================================================================ */
+
+typedef struct QCAffineTransform {
+    double a, b, c, d;
+    double tx, ty;
+} QCAffineTransform;
+
+extern const CATransform3D CATransform3DIdentity;
+
+double CACurrentMediaTime(void);
+
+bool CATransform3DIsIdentity(CATransform3D t);
+bool CATransform3DEqualToTransform(CATransform3D a, CATransform3D b);
+CATransform3D CATransform3DMakeTranslation(double tx, double ty, double tz);
+CATransform3D CATransform3DMakeScale(double sx, double sy, double sz);
+CATransform3D CATransform3DMakeRotation(double angle, double x, double y, double z);
+CATransform3D CATransform3DTranslate(CATransform3D t, double tx, double ty, double tz);
+CATransform3D CATransform3DScale(CATransform3D t, double sx, double sy, double sz);
+CATransform3D CATransform3DRotate(CATransform3D t, double angle, double x, double y, double z);
+CATransform3D CATransform3DConcat(CATransform3D a, CATransform3D b);
+CATransform3D CATransform3DInvert(CATransform3D t);
+CATransform3D CATransform3DMakeAffineTransform(QCAffineTransform m);
+bool CATransform3DIsAffine(CATransform3D t);
+QCAffineTransform CATransform3DGetAffineTransform(CATransform3D t);
+
+/* Text Alignment & Truncation */
+extern const char * const kCAAlignmentNatural;
+extern const char * const kCAAlignmentLeft;
+extern const char * const kCAAlignmentRight;
+extern const char * const kCAAlignmentCenter;
+extern const char * const kCAAlignmentJustified;
+extern const char * const kCATruncationNone;
+extern const char * const kCATruncationStart;
+extern const char * const kCATruncationEnd;
+extern const char * const kCATruncationMiddle;
+
+/* Keyframe Calculation & Rotation Modes */
+extern const char * const kCAAnimationLinear;
+extern const char * const kCAAnimationDiscrete;
+extern const char * const kCAAnimationPaced;
+extern const char * const kCAAnimationCubic;
+extern const char * const kCAAnimationCubicPaced;
+extern const char * const kCAAnimationRotateAuto;
+extern const char * const kCAAnimationRotateAutoReverse;
+
+/* Fill Modes */
+extern const char * const kCAFillModeForwards;
+extern const char * const kCAFillModeBackwards;
+extern const char * const kCAFillModeBoth;
+extern const char * const kCAFillModeRemoved;
+
+/* Shape Layer Rules, Line Caps & Joins */
+extern const char * const kCAFillRuleNonZero;
+extern const char * const kCAFillRuleEvenOdd;
+extern const char * const kCALineCapButt;
+extern const char * const kCALineCapRound;
+extern const char * const kCALineCapSquare;
+extern const char * const kCALineJoinMiter;
+extern const char * const kCALineJoinRound;
+extern const char * const kCALineJoinBevel;
+
+/* Layer Magnification/Minification & Additional Color Filters */
+extern const char * const kCAFilterNearest;
+extern const char * const kCAFilterLinear;
+extern const char * const kCAFilterTrilinear;
+extern const char * const kCAFilterColorBrightness;
+extern const char * const kCAFilterColorHueRotate;
+extern const char * const kCAFilterColorMatrix;
+extern const char * const kCAFilterMultiplyBlendMode;
+
+/* Gradient Layer Types */
+extern const char * const kCAGradientLayerAxial;
+extern const char * const kCAGradientLayerRadial;
+extern const char * const kCAGradientLayerConic;
+
+/* Layer Contents Gravity */
+extern const char * const kCAGravityCenter;
+extern const char * const kCAGravityTop;
+extern const char * const kCAGravityBottom;
+extern const char * const kCAGravityLeft;
+extern const char * const kCAGravityRight;
+extern const char * const kCAGravityTopLeft;
+extern const char * const kCAGravityTopRight;
+extern const char * const kCAGravityBottomLeft;
+extern const char * const kCAGravityBottomRight;
+extern const char * const kCAGravityResize;
+extern const char * const kCAGravityResizeAspect;
+extern const char * const kCAGravityResizeAspectFill;
+
+/* Media Timing Function Names */
+extern const char * const kCAMediaTimingFunctionLinear;
+extern const char * const kCAMediaTimingFunctionEaseIn;
+extern const char * const kCAMediaTimingFunctionEaseOut;
+extern const char * const kCAMediaTimingFunctionEaseInEaseOut;
+extern const char * const kCAMediaTimingFunctionDefault;
+
+/* Renderer & Transaction Keys */
+extern const char * const kCARendererColorSpace;
+extern const char * const kCATransactionAnimationDuration;
+extern const char * const kCATransactionDisableActions;
+extern const char * const kCATransactionAnimationTimingFunction;
+extern const char * const kCATransactionCompletionBlock;
+
+/* Transition Types & Subtypes */
+extern const char * const kCATransitionFade;
+extern const char * const kCATransitionMoveIn;
+extern const char * const kCATransitionPush;
+extern const char * const kCATransitionReveal;
+extern const char * const kCATransitionFromRight;
+extern const char * const kCATransitionFromLeft;
+extern const char * const kCATransitionFromTop;
+extern const char * const kCATransitionFromBottom;
+
+/* Scroll Modes */
+extern const char * const kCAScrollNone;
+extern const char * const kCAScrollVertically;
+extern const char * const kCAScrollHorizontally;
+extern const char * const kCAScrollBoth;
+
+/* Value Function Names */
+extern const char * const kCAValueFunctionTranslate;
+extern const char * const kCAValueFunctionTranslateX;
+extern const char * const kCAValueFunctionTranslateY;
+extern const char * const kCAValueFunctionTranslateZ;
+extern const char * const kCAValueFunctionScale;
+extern const char * const kCAValueFunctionScaleX;
+extern const char * const kCAValueFunctionScaleY;
+extern const char * const kCAValueFunctionScaleZ;
+extern const char * const kCAValueFunctionRotateX;
+extern const char * const kCAValueFunctionRotateY;
+extern const char * const kCAValueFunctionRotateZ;
+
+/* Emitter Layer Shapes & Modes */
+extern const char * const kCAEmitterLayerPoint;
+extern const char * const kCAEmitterLayerLine;
+extern const char * const kCAEmitterLayerRectangle;
+extern const char * const kCAEmitterLayerAdditive;
+extern const char * const kCAEmitterLayerUnordered;
+
 #ifdef __cplusplus
 }
 #endif

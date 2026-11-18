@@ -1160,3 +1160,234 @@ void CARenderSetSeparatedLayerBlock(void *block) { (void)block; }
 void CARenderSetSeparatedLayerCulledBlock(void *block) { (void)block; }
 void CARenderSetSeparatedLayerUnchangedBlock(void *block) { (void)block; }
 void CARenderSetSeparatedOptionsDefaults(void *defaults) { (void)defaults; }
+
+/* ============================================================================
+ * Phase 2 Extension: Public CoreAnimation Media Clock, CATransform3D Value API,
+ * Affine Transform Bridge, and Standard CoreAnimation Constants
+ * ============================================================================ */
+
+const CATransform3D CATransform3DIdentity = {
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0
+};
+
+double CACurrentMediaTime(void) {
+    return (double)qc_monotonic_ns() * 1e-9;
+}
+
+bool CATransform3DEqualToTransform(CATransform3D a, CATransform3D b) {
+    const double *x = &a.m11;
+    const double *y = &b.m11;
+    for (int i = 0; i < 16; ++i) {
+        if (fabs(x[i] - y[i]) > 1e-12) return false;
+    }
+    return true;
+}
+
+bool CATransform3DIsIdentity(CATransform3D t) {
+    return CATransform3DEqualToTransform(t, CATransform3DIdentity);
+}
+
+CATransform3D CATransform3DMakeTranslation(double tx, double ty, double tz) {
+    CATransform3D out;
+    CATransform3DMakeTranslation_(&out, tx, ty, tz);
+    return out;
+}
+
+CATransform3D CATransform3DMakeScale(double sx, double sy, double sz) {
+    CATransform3D out = CATransform3DIdentity;
+    out.m11 = sx;
+    out.m22 = sy;
+    out.m33 = sz;
+    return out;
+}
+
+CATransform3D CATransform3DMakeRotation(double angle, double x, double y, double z) {
+    CATransform3D out;
+    CATransform3DRotate_(&out, &CATransform3DIdentity, angle, x, y, z);
+    return out;
+}
+
+CATransform3D CATransform3DTranslate(CATransform3D t, double tx, double ty, double tz) {
+    CATransform3D out;
+    CATransform3DTranslate_(&out, &t, tx, ty, tz);
+    return out;
+}
+
+CATransform3D CATransform3DScale(CATransform3D t, double sx, double sy, double sz) {
+    CATransform3D out;
+    CATransform3DScale_(&out, &t, sx, sy, sz);
+    return out;
+}
+
+CATransform3D CATransform3DRotate(CATransform3D t, double angle, double x, double y, double z) {
+    CATransform3D out;
+    CATransform3DRotate_(&out, &t, angle, x, y, z);
+    return out;
+}
+
+CATransform3D CATransform3DConcat(CATransform3D a, CATransform3D b) {
+    CATransform3D out;
+    CATransform3DConcat_(&out, &a, &b);
+    return out;
+}
+
+CATransform3D CATransform3DInvert(CATransform3D t) {
+    const double *m = &t.m11;
+    double inv[16];
+    inv[0]  =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4]  = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8]  =  m[4]*m[9]*m[15]  - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14]  + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+
+    inv[1]  = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5]  =  m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9]  = -m[0]*m[9]*m[15]  + m[0]*m[11]*m[13] - m[8]*m[1]*m[15] + m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] =  m[0]*m[9]*m[14]  - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+
+    inv[2]  =  m[1]*m[6]*m[15]  - m[1]*m[7]*m[14]  - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7]  - m[13]*m[3]*m[6];
+    inv[6]  = -m[0]*m[6]*m[15]  + m[0]*m[7]*m[14]  + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7]  + m[12]*m[3]*m[6];
+    inv[10] =  m[0]*m[5]*m[15]  - m[0]*m[7]*m[13]  - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7]  - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14]  + m[0]*m[6]*m[13]  + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6]  + m[12]*m[2]*m[5];
+
+    inv[3]  = -m[1]*m[6]*m[11]  + m[1]*m[7]*m[10]  + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7]   + m[9]*m[3]*m[6];
+    inv[7]  =  m[0]*m[6]*m[11]  - m[0]*m[7]*m[10]  - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7]   - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11]  + m[0]*m[7]*m[9]   + m[4]*m[1]*m[11] - m[4]*m[3]*m[9]  - m[8]*m[1]*m[7]   + m[8]*m[3]*m[5];
+    inv[15] =  m[0]*m[5]*m[10]  - m[0]*m[6]*m[9]   - m[4]*m[1]*m[10] + m[4]*m[2]*m[9]  + m[8]*m[1]*m[6]   - m[8]*m[2]*m[5];
+
+    double det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (fabs(det) < 1e-15) {
+        return t;
+    }
+    CATransform3D r;
+    double *R = &r.m11;
+    double invDet = 1.0 / det;
+    for (int i = 0; i < 16; ++i) {
+        R[i] = inv[i] * invDet;
+    }
+    return r;
+}
+
+CATransform3D CATransform3DMakeAffineTransform(QCAffineTransform m) {
+    CATransform3D t = CATransform3DIdentity;
+    t.m11 = m.a;  t.m12 = m.b;
+    t.m21 = m.c;  t.m22 = m.d;
+    t.m41 = m.tx; t.m42 = m.ty;
+    return t;
+}
+
+bool CATransform3DIsAffine(CATransform3D t) {
+    return fabs(t.m13) < 1e-12 && fabs(t.m14) < 1e-12 &&
+           fabs(t.m23) < 1e-12 && fabs(t.m24) < 1e-12 &&
+           fabs(t.m31) < 1e-12 && fabs(t.m32) < 1e-12 &&
+           fabs(t.m33 - 1.0) < 1e-12 && fabs(t.m34) < 1e-12 &&
+           fabs(t.m43) < 1e-12 && fabs(t.m44 - 1.0) < 1e-12;
+}
+
+QCAffineTransform CATransform3DGetAffineTransform(CATransform3D t) {
+    QCAffineTransform m = { t.m11, t.m12, t.m21, t.m22, t.m41, t.m42 };
+    return m;
+}
+
+const char * const kCAAlignmentNatural = "natural";
+const char * const kCAAlignmentLeft = "left";
+const char * const kCAAlignmentRight = "right";
+const char * const kCAAlignmentCenter = "center";
+const char * const kCAAlignmentJustified = "justified";
+const char * const kCATruncationNone = "none";
+const char * const kCATruncationStart = "start";
+const char * const kCATruncationEnd = "end";
+const char * const kCATruncationMiddle = "middle";
+
+const char * const kCAAnimationLinear = "linear";
+const char * const kCAAnimationDiscrete = "discrete";
+const char * const kCAAnimationPaced = "paced";
+const char * const kCAAnimationCubic = "cubic";
+const char * const kCAAnimationCubicPaced = "cubicPaced";
+const char * const kCAAnimationRotateAuto = "auto";
+const char * const kCAAnimationRotateAutoReverse = "autoReverse";
+
+const char * const kCAFillModeForwards = "forwards";
+const char * const kCAFillModeBackwards = "backwards";
+const char * const kCAFillModeBoth = "both";
+const char * const kCAFillModeRemoved = "removed";
+
+const char * const kCAFillRuleNonZero = "non-zero";
+const char * const kCAFillRuleEvenOdd = "even-odd";
+const char * const kCALineCapButt = "butt";
+const char * const kCALineCapRound = "round";
+const char * const kCALineCapSquare = "square";
+const char * const kCALineJoinMiter = "miter";
+const char * const kCALineJoinRound = "round";
+const char * const kCALineJoinBevel = "bevel";
+
+const char * const kCAFilterNearest = "nearest";
+const char * const kCAFilterLinear = "linear";
+const char * const kCAFilterTrilinear = "trilinear";
+const char * const kCAFilterColorBrightness = "colorBrightness";
+const char * const kCAFilterColorHueRotate = "colorHueRotate";
+const char * const kCAFilterColorMatrix = "colorMatrix";
+const char * const kCAFilterMultiplyBlendMode = "multiplyBlendMode";
+
+const char * const kCAGradientLayerAxial = "axial";
+const char * const kCAGradientLayerRadial = "radial";
+const char * const kCAGradientLayerConic = "conic";
+
+const char * const kCAGravityCenter = "center";
+const char * const kCAGravityTop = "top";
+const char * const kCAGravityBottom = "bottom";
+const char * const kCAGravityLeft = "left";
+const char * const kCAGravityRight = "right";
+const char * const kCAGravityTopLeft = "topLeft";
+const char * const kCAGravityTopRight = "topRight";
+const char * const kCAGravityBottomLeft = "bottomLeft";
+const char * const kCAGravityBottomRight = "bottomRight";
+const char * const kCAGravityResize = "resize";
+const char * const kCAGravityResizeAspect = "resizeAspect";
+const char * const kCAGravityResizeAspectFill = "resizeAspectFill";
+
+const char * const kCAMediaTimingFunctionLinear = "linear";
+const char * const kCAMediaTimingFunctionEaseIn = "easeIn";
+const char * const kCAMediaTimingFunctionEaseOut = "easeOut";
+const char * const kCAMediaTimingFunctionEaseInEaseOut = "easeInEaseOut";
+const char * const kCAMediaTimingFunctionDefault = "default";
+
+const char * const kCARendererColorSpace = "colorSpace";
+const char * const kCATransactionAnimationDuration = "animationDuration";
+const char * const kCATransactionDisableActions = "disableActions";
+const char * const kCATransactionAnimationTimingFunction = "animationTimingFunction";
+const char * const kCATransactionCompletionBlock = "completionBlock";
+
+const char * const kCATransitionFade = "fade";
+const char * const kCATransitionMoveIn = "moveIn";
+const char * const kCATransitionPush = "push";
+const char * const kCATransitionReveal = "reveal";
+const char * const kCATransitionFromRight = "fromRight";
+const char * const kCATransitionFromLeft = "fromLeft";
+const char * const kCATransitionFromTop = "fromTop";
+const char * const kCATransitionFromBottom = "fromBottom";
+
+const char * const kCAScrollNone = "none";
+const char * const kCAScrollVertically = "vertically";
+const char * const kCAScrollHorizontally = "horizontally";
+const char * const kCAScrollBoth = "both";
+
+const char * const kCAValueFunctionTranslate = "translate";
+const char * const kCAValueFunctionTranslateX = "translateX";
+const char * const kCAValueFunctionTranslateY = "translateY";
+const char * const kCAValueFunctionTranslateZ = "translateZ";
+const char * const kCAValueFunctionScale = "scale";
+const char * const kCAValueFunctionScaleX = "scaleX";
+const char * const kCAValueFunctionScaleY = "scaleY";
+const char * const kCAValueFunctionScaleZ = "scaleZ";
+const char * const kCAValueFunctionRotateX = "rotateX";
+const char * const kCAValueFunctionRotateY = "rotateY";
+const char * const kCAValueFunctionRotateZ = "rotateZ";
+
+const char * const kCAEmitterLayerPoint = "point";
+const char * const kCAEmitterLayerLine = "line";
+const char * const kCAEmitterLayerRectangle = "rectangle";
+const char * const kCAEmitterLayerAdditive = "additive";
+const char * const kCAEmitterLayerUnordered = "unordered";
