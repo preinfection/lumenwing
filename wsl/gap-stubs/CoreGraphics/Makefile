@@ -28,7 +28,7 @@ $(LIB_SO): $(SHARED_SO)
 $(LIB_DYLIB): $(SHARED_SO)
 	cp -f $(SHARED_SO) $@
 
-$(TEST_BIN): test_additions.c CoreGraphics_additions.h $(SHARED_SO)
+$(TEST_BIN): test_additions.c CoreGraphics_additions.h cg_expected_symbols.inc $(SHARED_SO)
 	$(CC) $(CFLAGS) test_additions.c ./$(SHARED_SO) $(LDFLAGS_TEST) -o $@
 
 test check: all

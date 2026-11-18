@@ -1,10 +1,13 @@
 #include "CoreGraphics_additions.h"
+#include "cg_expected_symbols.inc"
 
 #include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_total_checks = 0;
 static int g_failed_checks = 0;
@@ -445,6 +448,196 @@ static int test_image_path_font_region_shape(void) {
     return 1;
 }
 
+static int test_display_cgs_windowserver(void) {
+    /* Display & Screenshots */
+    CGRect disp_bounds = { { 0, 0 }, { 0, 0 } };
+    CHECK(CGSGetDisplayBounds(1, &disp_bounds) == kCGErrorSuccess, "CGSGetDisplayBounds");
+    CHECK(disp_bounds.size.width >= 320.0 && disp_bounds.size.height >= 200.0, "display size plausible");
+
+    CGImageRef sub_shot = CGDisplayCreateImageForRect(1, (CGRect){ { 10, 10 }, { 64, 48 } });
+    CHECK(sub_shot != NULL && CGImageGetData(sub_shot) != NULL, "CGDisplayCreateImageForRect");
+    CGAdditionsRelease(sub_shot);
+
+    void *mtl = CGDirectDisplayCopyCurrentMetalDevice(1);
+    CHECK(mtl != NULL, "CGDirectDisplayCopyCurrentMetalDevice");
+    CGAdditionsRelease(mtl);
+
+    /* Cursor visibility, scale, seed & custom cursor registration */
+    CHECK(CGCursorIsVisible() == 1, "cursor initially visible");
+    int32_t seed0 = CGSCurrentCursorSeed();
+    CHECK(CGSHideCursor(1) == kCGErrorSuccess && CGCursorIsVisible() == 0, "CGSHideCursor hides cursor");
+    CHECK(CGSForceShowCursor(1) == kCGErrorSuccess && CGCursorIsVisible() == 1, "CGSForceShowCursor restores cursor");
+    CHECK(CGSCurrentCursorSeed() > seed0, "cursor seed incremented");
+
+    CHECK(CGSSetCursorScale(1, 2.5) == kCGErrorSuccess, "CGSSetCursorScale");
+    CGFloat cscale = 0.0;
+    CHECK(CGSGetCursorScale(1, &cscale) == kCGErrorSuccess && fabs(cscale - 2.5) < 1e-6, "CGSGetCursorScale 2.5");
+
+    int32_t reg_seed = 0;
+    CHECK(CGSRegisterCursorWithImages(1, "xcode.ibeam", true, true,
+                                      (CGSize){ 16, 24 }, (CGPoint){ 8, 12 }, 2, 0.05, NULL, &reg_seed) == kCGErrorSuccess,
+          "CGSRegisterCursorWithImages");
+    size_t cdata_sz = 0;
+    CHECK(CGSGetRegisteredCursorDataSize(1, "xcode.ibeam", &cdata_sz) == kCGErrorSuccess && cdata_sz == 16 * 24 * 4 * 2,
+          "CGSGetRegisteredCursorDataSize exact");
+    CGSize out_csz = { 0, 0 };
+    CFArrayRef out_imgs = NULL;
+    CHECK(CGSCopyRegisteredCursorImages(1, "xcode.ibeam", &out_csz, NULL, NULL, NULL, &out_imgs) == kCGErrorSuccess,
+          "CGSCopyRegisteredCursorImages");
+    CHECK_NEAR(out_csz.height, 24.0, 1e-6, "registered cursor height 24");
+    CGAdditionsRelease((void *)out_imgs);
+    CHECK(CGSRemoveRegisteredCursor(1, "xcode.ibeam") == kCGErrorSuccess, "CGSRemoveRegisteredCursor");
+
+    /* Spaces lifecycle */
+    CGSSpaceID sp = CGSSpaceCreate(1, 0, NULL);
+    CHECK(sp >= 100, "CGSSpaceCreate");
+    CGSSpaceSetAbsoluteLevel(1, sp, 7);
+    CHECK(CGSSpaceGetAbsoluteLevel(1, sp) == 7, "CGSSpaceGetAbsoluteLevel 7");
+    CFStringRef sp_name = CGSSpaceCopyName(1, sp);
+    CHECK(sp_name != NULL && strstr(CGAdditionsStringGetCString(sp_name), "Space") != NULL, "CGSSpaceCopyName");
+    CGAdditionsRelease((void *)sp_name);
+    CGSSpaceDestroy(1, sp);
+
+    /* Windows, hit-testing, transform & hotkeys */
+    CGWindowID hit_wid = 0;
+    CGSConnectionID hit_cid = 0;
+    CGPoint local_pt = { 0, 0 };
+    CGPoint probe_pt = { 200.0, 200.0 };
+    CHECK(CGSFindWindowAndOwner(1, 0, 0, 0, &probe_pt, &local_pt, &hit_wid, &hit_cid) == kCGErrorSuccess,
+          "CGSFindWindowAndOwner");
+    CHECK(hit_wid == 9 && hit_cid == 1, "hit default workspace window 9");
+
+    CGAffineTransform win_xf = { 1.0, 0.0, 0.0, 1.0, 50.0, 75.0 };
+    CHECK(CGSSetWindowTransformAtPlacement(1, 9, win_xf) == kCGErrorSuccess, "CGSSetWindowTransformAtPlacement");
+    CGAffineTransform got_xf = { 0 };
+    CHECK(CGSGetWindowTransformAtPlacement(1, 9, &got_xf) == kCGErrorSuccess &&
+          CGAffineTransformEqualToTransform(win_xf, got_xf), "CGSGetWindowTransformAtPlacement");
+
+    CHECK(CGSSetGlobalHotKeyOperatingMode(1, 1) == kCGErrorSuccess, "CGSSetGlobalHotKeyOperatingMode");
+    uint32_t hk_mode = 0;
+    CHECK(CGSGetGlobalHotKeyOperatingMode(1, &hk_mode) == kCGErrorSuccess && hk_mode == 1,
+          "CGSGetGlobalHotKeyOperatingMode");
+    CHECK(CGSSetHotKeyWithExclusion(1, 77, 0, 36, 0x100000ULL, 0) == kCGErrorSuccess, "CGSSetHotKeyWithExclusion");
+    CHECK(CGSIsHotKeyEnabled(1, 77) == true, "hotkey 77 enabled");
+    CHECK(CGSSetHotKeyEnabled(1, 77, false) == kCGErrorSuccess && !CGSIsHotKeyEnabled(1, 77), "hotkey 77 disabled");
+    CHECK(CGSRemoveHotKey(1, 77) == kCGErrorSuccess, "hotkey 77 removed");
+
+    /* BoundingShape, EventTap & CPS */
+    CGSBoundingShapeRef bsh = CGSBoundingShapeCreate();
+    CGSBoundingShapeAddRect(bsh, (CGRect){ { 0, 0 }, { 10, 20 } });
+    CGSBoundingShapeAddRect(bsh, (CGRect){ { 10, 20 }, { 30, 40 } });
+    CGRect bsh_r = { { 0, 0 }, { 0, 0 } };
+    CGSBoundingShapeGetBounds(bsh, &bsh_r);
+    CHECK_NEAR(bsh_r.size.width, 40.0, 1e-6, "CGSBoundingShape union width 40");
+    CHECK_NEAR(bsh_r.size.height, 60.0, 1e-6, "CGSBoundingShape union height 60");
+    CGSBoundingShapeRelease(bsh);
+
+    CFMachPortRef tap = CGSEventTapCreate(1, 0, 0, 0xFFULL, NULL, NULL);
+    CHECK(tap != NULL && CGEventTapIsEnabled(tap) == true, "CGSEventTapCreate enabled");
+    CGSSetEventTapTimeout(tap, 2.0);
+    CGAdditionsRelease(tap);
+
+    pid_t pid = 0;
+    CHECK(CGSConnectionGetPID(1, &pid) == kCGErrorSuccess && pid == getpid(), "CGSConnectionGetPID");
+
+    uint32_t psn[2] = { 99, 99 };
+    CHECK(CPSGetKeyFocusProcess(psn) == kCGErrorSuccess && psn[0] == 0 && psn[1] == 2, "CPSGetKeyFocusProcess");
+    return 1;
+}
+
+static int test_swift_overlay_abi(void) {
+    void *lib = dlopen("./libCoreGraphics_additions.so", RTLD_NOW);
+    CHECK(lib != NULL, "dlopen libCoreGraphics_additions.so");
+
+    typedef CGColorRef (*fn_clear_t)(void);
+    fn_clear_t fn_clear = (fn_clear_t)dlsym(lib, "_$sSo10CGColorRefa12CoreGraphicsE5clearABvgZ");
+    CHECK(fn_clear != NULL, "resolve _$sSo10CGColorRefa12CoreGraphicsE5clearABvgZ");
+    CGColorRef clr = fn_clear();
+    CHECK(clr != NULL && CGAdditionsColorGetNumberOfComponents(clr) == 4, "Swift CGColor.clear 4 components");
+    CHECK_NEAR(CGAdditionsColorGetComponents(clr)[3], 0.0, 1e-9, "Swift CGColor.clear alpha == 0");
+
+    typedef void (*fn_add_rect_t)(CGRect, CGAffineTransform, CGMutablePathRef);
+    fn_add_rect_t fn_add_rect = (fn_add_rect_t)dlsym(
+        lib, "_$sSo16CGMutablePathRefa12CoreGraphicsE7addRect_9transformySo6CGRectV_So17CGAffineTransformVtF");
+    CHECK(fn_add_rect != NULL, "resolve CGMutablePath.addRect");
+    CGMutablePathRef mp = CGAdditionsPathCreateMutable();
+    CGAffineTransform id_xf = { 1, 0, 0, 1, 0, 0 };
+    fn_add_rect((CGRect){ { 0, 0 }, { 50, 40 } }, id_xf, mp);
+    CHECK(CGAdditionsPathGetElementCount(mp) == 5, "Swift CGMutablePath.addRect appended 5 cmds");
+
+    typedef void (*fn_add_ellipse_t)(CGRect, CGAffineTransform, CGMutablePathRef);
+    fn_add_ellipse_t fn_add_ellipse = (fn_add_ellipse_t)dlsym(
+        lib, "_$sSo16CGMutablePathRefa12CoreGraphicsE10addEllipse2in9transformySo6CGRectV_So17CGAffineTransformVtF");
+    CHECK(fn_add_ellipse != NULL, "resolve CGMutablePath.addEllipse");
+    fn_add_ellipse((CGRect){ { 0, 0 }, { 20, 20 } }, id_xf, mp);
+    CHECK(CGAdditionsPathGetElementCount(mp) == 15, "Swift CGMutablePath.addEllipse appended 10 cmds");
+    CGAdditionsRelease(mp);
+
+    CHECK(dlsym(lib, "_$sSo6CGRectVSQ12CoreGraphicsMc") != NULL, "CGRect: Equatable Mc");
+    CHECK(dlsym(lib, "_$sSo6CGSizeVSE12CoreGraphicsMc") != NULL, "CGSize: Encodable Mc");
+    CHECK(dlsym(lib, "_$sSo6CGSizeVSe12CoreGraphicsMc") != NULL, "CGSize: Decodable Mc");
+    dlclose(lib);
+    return 1;
+}
+
+static void *stress_worker(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    for (int i = 0; i < 100; ++i) {
+        CGColorSpaceRef sp = CGColorSpaceCreateWithID((uint32_t)((tid + i) % 12));
+        CGColorRef c = CGColorCreateSRGB(0.2, 0.4, 0.6, 1.0);
+        CGColorRef m = CGColorCreateCopyByMatchingToColorSpace(sp, kCGRenderingIntentDefault, c, NULL);
+        CGPathRef p = CGPathCreateWithRoundedRect((CGRect){ { i, tid }, { 40, 30 } }, 4.0, 4.0, NULL);
+        CGRegionRef r = CGRegionCreateWithRect((CGRect){ { 0, 0 }, { 20 + i, 20 + tid } });
+        CGSSpaceID sid = CGSSpaceCreate(1, 0, NULL);
+        CGSSpaceDestroy(1, sid);
+        CGRegionRelease(r);
+        CGAdditionsRelease((void *)p);
+        CGAdditionsRelease(m);
+        CGAdditionsRelease(c);
+        CGAdditionsRelease(sp);
+    }
+    return NULL;
+}
+
+static int test_multithreaded_stress(void) {
+    pthread_t threads[8];
+    for (int i = 0; i < 8; ++i) {
+        CHECK(pthread_create(&threads[i], NULL, stress_worker, (void *)(intptr_t)i) == 0, "spawn worker");
+    }
+    for (int i = 0; i < 8; ++i) {
+        CHECK(pthread_join(threads[i], NULL) == 0, "join worker");
+    }
+    return 1;
+}
+
+static int test_all_343_xcode_symbols_dlsym(void) {
+    void *lib = dlopen("./libCoreGraphics_additions.so", RTLD_NOW);
+    CHECK(lib != NULL, "dlopen ./libCoreGraphics_additions.so");
+
+    size_t count = sizeof(kExpectedMachOSymbols) / sizeof(kExpectedMachOSymbols[0]);
+    CHECK(count == 343, "exact 343 Xcode CoreGraphics gap symbols in manifest");
+
+    for (size_t i = 0; i < count; ++i) {
+        const char *macho_sym = kExpectedMachOSymbols[i];
+        void *addr_macho = dlsym(lib, macho_sym);
+        if (!addr_macho) {
+            fprintf(stderr, "  [MISSING MACHO SYM] %s\n", macho_sym);
+        }
+        CHECK(addr_macho != NULL, macho_sym);
+
+        if (macho_sym[0] == '_') {
+            const char *elf_sym = macho_sym + 1;
+            void *addr_elf = dlsym(lib, elf_sym);
+            if (!addr_elf) {
+                fprintf(stderr, "  [MISSING ELF SYM] %s\n", elf_sym);
+            }
+            CHECK(addr_elf != NULL, elf_sym);
+        }
+    }
+    dlclose(lib);
+    return 1;
+}
+
 int main(void) {
     printf("=== CoreGraphics Gap-Stub Test Suite ===\n");
     RUN_SUITE(test_logging_and_constants);
@@ -452,6 +645,10 @@ int main(void) {
     RUN_SUITE(test_colorspace_and_color_transforms);
     RUN_SUITE(test_context_gstate_clip_style_gradient_pdf);
     RUN_SUITE(test_image_path_font_region_shape);
+    RUN_SUITE(test_display_cgs_windowserver);
+    RUN_SUITE(test_swift_overlay_abi);
+    RUN_SUITE(test_multithreaded_stress);
+    RUN_SUITE(test_all_343_xcode_symbols_dlsym);
     printf("----------------------------------------\n");
     printf("Suites passed: %d | Checks: %d total, %d failed\n",
            g_suites_passed, g_total_checks, g_failed_checks);
