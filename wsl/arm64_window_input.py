@@ -7,6 +7,7 @@ import os
 import pathlib
 import time
 from arm64_source_identity import source_token
+from arm64_window_input_fast import is_inotify_available, poll_input_fast
 
 MOUSE_TYPES = {'left-down': 1, 'left-up': 2, 'right-down': 3, 'right-up': 4, 'mouse-moved': 5, 'left-dragged': 6}
 KEY_TYPES = {'key-down': 10, 'key-up': 11}  # kCGEventKeyDown, kCGEventKeyUp
@@ -27,10 +28,14 @@ LOG_NAME = 'input-log.jsonl'  # Not *.json, so the mailbox never reads it as inp
 
 def log_input(kernel, folder, **fields):
     """Record what happened to one viewer input, in the trace and in a file readable while the run stays alive. A trace is only written when a run ends."""
+    now = time.time()
+    queued_at = fields.get('queued_at')
+    if queued_at is not None and 'latency_ms' not in fields:
+        fields['latency_ms'] = round(max(0.0, (now - queued_at) * 1000.0), 3)
     entry = dict(kind='input', **fields)
     kernel.record(entry)
     with open(os.path.join(folder, LOG_NAME), 'a') as log:
-        log.write(json.dumps(dict(entry, at=time.time())) + '\n')
+        log.write(json.dumps(dict(entry, at=now)) + '\n')
 
 
 TRACED_METHODS = ('-[NSApplication(NSEventRouting) sendEvent:]', '-[NSWindow(NSEventRouting) sendEvent:]', '-[NSWindow(NSEventRouting) _reallySendEvent:isDelayedEvent:]',
@@ -131,8 +136,87 @@ def dump_threads(kernel, folder):
         (pathlib.Path(folder).parent / 'threads-dump.json').write_text(_json.dumps(dict(error=repr(problem), partial=out), default=str))
 
 
-def poll_input(kernel):
-    """Deliver any clicks waiting in MACRUN_INPUT_DIR, oldest first. Returns how many were delivered."""
+def _handle_requests_fast(kernel, folder, watcher):
+    flags = watcher.request_flags
+    if 'threads-dump-request' in flags:
+        dump_threads(kernel, folder)
+    if 'trace-on' in flags and not getattr(kernel, 'input_trace_installed', False):
+        poll_input_trace(kernel, folder)
+    if getattr(kernel, 'guest_watch', None) is not None or 'watch-on' in flags:
+        import arm64_guest_watch
+        arm64_guest_watch.poll(kernel, folder)
+
+
+def _deliver_paths(kernel, folder, names):
+    delivered = 0
+    for number, path in enumerate(names):
+        try:
+            click = json.loads(path.read_text())
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        # A slow guest need not replay every position a pointer passed through: only the last of a run of moves matters, as on a real Mac.
+        if click.get('event') == 'mouse-moved' and number + 1 < len(names):
+            try:
+                if json.loads(names[number + 1].read_text()).get('event') == 'mouse-moved':
+                    continue
+            except FileNotFoundError:
+                pass
+        event = MOUSE_TYPES.get(click.get('event'))
+        key = KEY_TYPES.get(click.get('event'))
+        wheel = click.get('event') == 'scroll-wheel'
+        if event is None and key is None and not wheel:
+            raise ValueError(f'Viewer input has an unknown event: {click}')
+        queued_at = click['at']
+        if time.time() - queued_at > STALE_SECONDS:  # Older than any busy spell here: not a click the user still means.
+            log_input(kernel, folder, action='dropped stale click', event=click['event'], queued_at=queued_at)
+            continue
+        token = click.get('source_token')
+        expected = source_token(kernel)
+        # A replacement Xcode can reuse window1. An input from an old frame
+        # must not become that new app's click (especially the licence button).
+        strict = str(getattr(kernel, 'main_path', '') or '').rsplit('/', 1)[-1] == 'Xcode' or os.environ.get('MACRUN_REQUIRE_INPUT_TOKEN') == '1'
+        epoch = click.get('source_epoch')
+        if token is not None and token != expected or epoch is not None and epoch != os.getpid() or strict and (token is None or expected is None or epoch is None):
+            log_input(kernel, folder, action='dropped input: source token mismatch or missing', window=click['window'], queued_at=queued_at)
+            continue
+        server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
+        window = server.windows.get(click['window']) if server is not None else None
+        if window is None:
+            log_input(kernel, folder, action='dropped click: no such window yet', window=click['window'], queued_at=queued_at)
+            continue
+        owner = next((name for name, connection in server.connections.items() if window['endpoint'] in connection['endpoints']), None)
+        if owner is None:
+            raise ValueError(f"Viewer click for window {click['window']} with no connection")
+        if wheel:
+            lines = click.get('lines')
+            if type(lines) is not int or lines == 0 or abs(lines) > 1000:
+                raise ValueError(f'Viewer input has an impossible wheel value: {click}')
+            server.post_scroll_event(owner, click['window'], click['x'], click['y'], lines)
+            log_input(kernel, folder, action='delivered', event='scroll-wheel', x=click['x'], y=click['y'], window=click['window'], lines=lines, queued_at=queued_at)
+        elif key is not None:
+            code = MAC_KEYCODES.get(click.get('vk'))
+            if code is None:
+                log_input(kernel, folder, action='dropped key: no Mac key code for Windows key', vk=click.get('vk'), queued_at=queued_at)
+                continue
+            server.post_key_event(owner, key, code, click.get('chars', ''), click['window'], flags=click.get('flags', 0))
+            log_input(kernel, folder, action='delivered', event=click['event'], code=code, window=click['window'], queued_at=queued_at)
+        else:
+            extra = {}
+            if event == 5:
+                extra['click_state'] = 0  # No button is down. Inferred from the public field's meaning; a move is no click.
+            elif click.get('clicks') is not None:
+                if click['clicks'] not in (1, 2, 3):
+                    raise ValueError(f'Viewer input has an impossible click count: {click}')
+                extra['click_state'] = click['clicks']
+            number = server.post_mouse_event(owner, event, click['x'], click['y'], click['window'], **extra)
+            log_input(kernel, folder, action='delivered', event=click['event'], x=click['x'], y=click['y'], window=click['window'], owner=owner, event_number=number, queued_at=queued_at, **extra)
+        delivered += 1
+    return delivered
+
+
+def _poll_input_legacy(kernel):
+    """Fallback polling loop used only when Linux inotify is unavailable."""
     folder = os.environ.get('MACRUN_INPUT_DIR')
     if not folder:
         return 0
@@ -140,9 +224,6 @@ def poll_input(kernel):
     if now < getattr(kernel, 'input_next_poll', 0):
         return 0
     kernel.input_next_poll = now + 0.05
-    # Measured, py-spy on r81 with the folder on /mnt/c: these lookups were 27% of the run's samples at idle and about 8% under clicks, each a
-    # round trip to Windows. The three request files below are asked for by a person or a tool, never by a click, so they are looked for once
-    # a second, and at every poll while a watch is on, since a watch reads its request files as it goes. Input is one listing.
     if now >= getattr(kernel, 'input_next_request_poll', 0) or getattr(kernel, 'guest_watch', None) is not None:
         kernel.input_next_request_poll = now + 1.0
         dump_threads(kernel, folder)
@@ -153,59 +234,10 @@ def poll_input(kernel):
         names = sorted(pathlib.Path(folder) / name for name in os.listdir(folder) if name.endswith('.json') and not name.startswith('.'))
     except OSError:
         return 0
-    delivered = 0
-    for number, path in enumerate(names):
-        click = json.loads(path.read_text())
-        path.unlink()
-        # A slow guest need not replay every position a pointer passed through: only the last of a run of moves matters, as on a real Mac.
-        if click.get('event') == 'mouse-moved' and number + 1 < len(names) and json.loads(names[number + 1].read_text()).get('event') == 'mouse-moved':
-            continue
-        event = MOUSE_TYPES.get(click.get('event'))
-        key = KEY_TYPES.get(click.get('event'))
-        wheel = click.get('event') == 'scroll-wheel'
-        if event is None and key is None and not wheel:
-            raise ValueError(f'Viewer input has an unknown event: {click}')
-        if time.time() - click['at'] > STALE_SECONDS:  # Older than any busy spell here: not a click the user still means.
-            log_input(kernel, folder, action='dropped stale click', event=click['event'])
-            continue
-        token=click.get('source_token');expected=source_token(kernel)
-        # A replacement Xcode can reuse window1. An input from an old frame
-        # must not become that new app's click (especially the licence button).
-        strict=str(getattr(kernel,'main_path','') or '').rsplit('/',1)[-1]=='Xcode' or os.environ.get('MACRUN_REQUIRE_INPUT_TOKEN')=='1'
-        epoch=click.get('source_epoch')
-        if token is not None and token!=expected or epoch is not None and epoch!=os.getpid() or strict and (token is None or expected is None or epoch is None):
-            log_input(kernel, folder, action='dropped input: source token mismatch or missing', window=click['window'])
-            continue
-        server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
-        window = server.windows.get(click['window']) if server is not None else None
-        if window is None:
-            log_input(kernel, folder, action='dropped click: no such window yet', window=click['window'])
-            continue
-        owner = next((name for name, connection in server.connections.items() if window['endpoint'] in connection['endpoints']), None)
-        if owner is None:
-            raise ValueError(f"Viewer click for window {click['window']} with no connection")
-        if wheel:
-            lines = click.get('lines')
-            if type(lines) is not int or lines == 0 or abs(lines) > 1000:
-                raise ValueError(f'Viewer input has an impossible wheel value: {click}')
-            server.post_scroll_event(owner, click['window'], click['x'], click['y'], lines)
-            log_input(kernel, folder, action='delivered', event='scroll-wheel', x=click['x'], y=click['y'], window=click['window'], lines=lines)
-        elif key is not None:
-            code = MAC_KEYCODES.get(click.get('vk'))
-            if code is None:
-                log_input(kernel, folder, action='dropped key: no Mac key code for Windows key', vk=click.get('vk'))
-                continue
-            server.post_key_event(owner, key, code, click.get('chars', ''), click['window'],flags=click.get('flags',0))
-            log_input(kernel, folder, action='delivered', event=click['event'], code=code, window=click['window'])
-        else:
-            extra = {}
-            if event == 5:
-                extra['click_state'] = 0  # No button is down. Inferred from the public field's meaning; a move is no click.
-            elif click.get('clicks') is not None:
-                if click['clicks'] not in (1, 2, 3):
-                    raise ValueError(f'Viewer input has an impossible click count: {click}')
-                extra['click_state'] = click['clicks']
-            number = server.post_mouse_event(owner, event, click['x'], click['y'], click['window'], **extra)
-            log_input(kernel, folder, action='delivered', event=click['event'], x=click['x'], y=click['y'], window=click['window'], owner=owner, event_number=number, **extra)
-        delivered += 1
-    return delivered
+    return _deliver_paths(kernel, folder, names)
+
+
+def poll_input(kernel):
+    """Deliver any clicks waiting in MACRUN_INPUT_DIR, oldest first. Returns how many were delivered."""
+    if not is_inotify_available(): return _poll_input_legacy(kernel)
+    return poll_input_fast(kernel, _deliver_paths, _handle_requests_fast)
