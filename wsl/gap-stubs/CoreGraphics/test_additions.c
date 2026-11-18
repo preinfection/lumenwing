@@ -167,11 +167,139 @@ static int test_colorspace_and_color_transforms(void) {
     return 1;
 }
 
+typedef struct TestBlockLiteral {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(const void *blk, CGFloat loc, const CGFloat *comps, bool *stop);
+    void *descriptor;
+    int count;
+    CGFloat sum_locs;
+} TestBlockLiteral;
+
+static void grad_block_invoke(const void *blk_raw, CGFloat loc, const CGFloat *comps, bool *stop) {
+    TestBlockLiteral *b = (TestBlockLiteral *)blk_raw;
+    (void)comps;
+    (void)stop;
+    b->count++;
+    b->sum_locs += loc;
+}
+
+static int test_context_gstate_clip_style_gradient_pdf(void) {
+    CGContextRef ctx = CGAdditionsBitmapContextCreate(320, 240, NULL);
+    CHECK(ctx != NULL, "bitmap context created");
+    CHECK(CGContextGetType(ctx) == 4, "bitmap context type == 4");
+
+    CGAffineTransform custom_ctm = { 2.0, 0.0, 0.0, -2.0, 0.0, 480.0 };
+    CGContextSetBaseCTM(ctx, custom_ctm);
+    CHECK(CGAffineTransformEqualToTransform(CGContextGetBaseCTM(ctx), custom_ctm), "BaseCTM round-trip");
+
+    /* Verify foreign-pointer shadow table round-tripping without dereferencing foreign ptr */
+    CGContextRef foreign_ctx = (CGContextRef)(uintptr_t)0xDEADBEEF12340000ULL;
+    CGContextSetFontSmoothingStyle(foreign_ctx, 24U);
+    CGContextSetFontRenderingStyle(foreign_ctx, 7U);
+    CHECK(CGContextGetFontSmoothingStyle(foreign_ctx) == 24U, "foreign ctx smoothing style");
+    CHECK(CGContextGetFontRenderingStyle(foreign_ctx) == 7U, "foreign ctx rendering style");
+
+    CGColorRef bg = CGColorCreateSRGB(0.1, 0.2, 0.3, 1.0);
+    CGContextSetFontSmoothingBackgroundColor(ctx, bg);
+    CHECK(CGContextGetFontSmoothingBackgroundColor(ctx) == bg, "font smoothing bg color");
+
+    CGContextSetCompositeOperation(ctx, 5);
+    CGContextSetLineWidthThreshold(ctx, 0.25);
+    CGContextSetStrokeAdjust(ctx, 0.5);
+
+    CGStyleRef focus = CGStyleCreateFocusRing(1, 2, 4.0, -1.0);
+    CHECK(focus != NULL && CGStyleGetType(focus) == 2 && CGStyleGetData(focus) != NULL, "focus ring style");
+    CGContextSetStyle(ctx, focus);
+
+    CGFloat mask_bg[4] = { 0.0, 0.0, 0.0, 1.0 };
+    CGSoftMaskRef smask = CGSoftMaskCreate(
+        (CGRect){ { 0, 0 }, { 100, 80 } }, custom_ctm, mask_bg, NULL, NULL);
+    CHECK(smask != NULL && CGSoftMaskGetIdentifier(smask) > 0, "soft mask created");
+    CHECK_NEAR(CGSoftMaskGetBounds(smask).size.width, 100.0, 1e-6, "soft mask bounds");
+    CGContextSetSoftMask(ctx, smask);
+
+    CGGStateRef gs = CGContextGetGState(ctx);
+    CGRenderingStateRef rs = CGContextGetRenderingState(ctx);
+    CHECK(gs != NULL && rs != NULL, "GState & RenderingState");
+    CHECK(CGGStateGetCompositeOperation(gs) == 5, "GState composite op");
+    CHECK_NEAR(CGGStateGetLineWidthThreshold(gs), 0.25, 1e-6, "GState line width threshold");
+    CHECK_NEAR(CGGStateGetStrokeAdjust(gs), 0.5, 1e-6, "GState stroke adjust");
+    CHECK(CGGStateGetStyle(gs) == focus, "GState style");
+    CHECK(CGGStateGetSoftMask(gs) == smask, "GState soft mask");
+    CHECK(CGGStateGetShouldAntialias(gs) == true, "GState should antialias");
+    CHECK(CGAffineTransformEqualToTransform(CGRenderingStateGetBaseCTM(rs), custom_ctm), "RenderingState BaseCTM");
+
+    CGClipStackRef cs = CGGStateGetClipStack(gs);
+    CHECK(cs != NULL && !CGClipStackIsInfinite(cs), "clip stack finite");
+    CHECK(CGClipStackGetCount(cs) == 1, "clip stack count == 1");
+    CGClipRef clip0 = CGClipStackGetClipAtIndex(cs, 0);
+    CHECK(clip0 != NULL && CGClipGetType(clip0) == 0, "rect clip");
+    CHECK_NEAR(CGClipGetRect(clip0).size.width, 320.0, 1e-6, "clip rect width");
+    CGClipStackRef cs_copy = CGClipStackCreateMutableCopy(cs);
+    CHECK(cs_copy != NULL && CGClipStackGetCount(cs_copy) == 1, "clip stack copy");
+    CGClipStackRelease(cs_copy);
+
+    /* Gradient + Apple ABI Block */
+    CGFloat g_comps[12] = { 1,0,0,1,  0,1,0,1,  0,0,1,1 };
+    CGFloat g_locs[3] = { 0.0, 0.5, 1.0 };
+    CGGradientRef grad = CGGradientCreateWithColorComponentsAndOptions(NULL, g_comps, g_locs, 3, (CFDictionaryRef)1);
+    CHECK(grad != NULL && CGGradientGetLocationCount(grad) == 3, "gradient count 3");
+    CHECK(CGGradientUsesPremultipliedInterpolation(grad) == true, "gradient premultiplied");
+
+    TestBlockLiteral blk = { NULL, 0, 0, grad_block_invoke, NULL, 0, 0.0 };
+    CGGradientApplyWithBlock(grad, &blk);
+    CHECK(blk.count == 3, "gradient block invoked 3 times");
+    CHECK_NEAR(blk.sum_locs, 1.5, 1e-6, "gradient locations 0 + 0.5 + 1.0 = 1.5");
+    CGContextDrawConicGradient(ctx, grad, (CGPoint){ 160, 120 }, 0.0);
+
+    /* Pattern & PDF & Metal/IOSurface contexts */
+    CGImageRef pat_img = CGAdditionsImageCreate(16, 16, 1, NULL);
+    CGPatternRef pat = CGPatternCreateWithImage2(pat_img, custom_ctm, 1);
+    CHECK(pat != NULL && CGPatternGetType(pat) == 1 && CGPatternGetShading(pat) != NULL, "pattern with image2");
+    CHECK_NEAR(CGPatternGetStep(pat).width, 16.0, 1e-6, "pattern step 16");
+    CGContextDrawPatternCell(ctx, pat, (CGSize){ 4.0, 8.0 });
+    CHECK_NEAR(CGGStateGetPatternPhase(gs).height, 8.0, 1e-6, "pattern phase updated");
+
+    CGRect pdf_box = { { 0, 0 }, { 612, 792 } };
+    CGContextRef pdf = CGPDFContextCreateWithURL(NULL, &pdf_box, NULL);
+    CHECK(pdf != NULL && CGContextGetType(pdf) == 5, "PDF context type == 5");
+    CGPDFContextBeginPage(pdf, NULL);
+    CGPDFContextAddDestinationAtPoint(pdf, kCGPDFContextCreator, (CGPoint){ 72, 720 });
+    CGPDFContextEndPage(pdf);
+
+    CGContextRef mtl_ctx = CGMetalContextCreate((void *)0x1, 64, 64, NULL, 1);
+    CGContextRef ios_ctx = CGIOSurfaceContextCreate((void *)0x2, 64, 64, 8, 32, NULL, 1);
+    CHECK(mtl_ctx != NULL && CGContextGetType(mtl_ctx) == 8, "Metal context");
+    CHECK(ios_ctx != NULL && CGContextGetType(ios_ctx) == 9, "IOSurface context");
+
+    CGContextDelegateRef del = CGContextDelegateCreate((void *)0xCAFEBABEULL);
+    CHECK(CGContextDelegateGetInfo(del) == (void *)0xCAFEBABEULL, "delegate info");
+    CGContextRef del_ctx = CGContextCreateWithDelegate(del, 10, rs, gs);
+    CHECK(CGContextGetDelegate(del_ctx) == del, "context delegate round-trip");
+
+    CGAdditionsRelease(del_ctx);
+    CGContextDelegateRelease(del);
+    CGAdditionsRelease(mtl_ctx);
+    CGAdditionsRelease(ios_ctx);
+    CGAdditionsRelease(pdf);
+    CGAdditionsRelease(pat);
+    CGAdditionsRelease(pat_img);
+    CGAdditionsRelease(grad);
+    CGSoftMaskRelease(smask);
+    CGStyleRelease(focus);
+    CGAdditionsRelease(bg);
+    CGAdditionsRelease(ctx);
+    return 1;
+}
+
 int main(void) {
     printf("=== CoreGraphics Gap-Stub Test Suite ===\n");
     RUN_SUITE(test_logging_and_constants);
     RUN_SUITE(test_geometry_and_alignment);
     RUN_SUITE(test_colorspace_and_color_transforms);
+    RUN_SUITE(test_context_gstate_clip_style_gradient_pdf);
     printf("----------------------------------------\n");
     printf("Suites passed: %d | Checks: %d total, %d failed\n",
            g_suites_passed, g_total_checks, g_failed_checks);

@@ -1378,3 +1378,97 @@ bool CGFunctionIsIdentity(CGFunctionRef fn) {
 }
 CG_EXPORT(CGFunctionIsIdentity);
 
+/* ============================================================================
+ * 8. Shared Path & Image Core Allocators (Used Across Subsystems)
+ * ============================================================================ */
+
+static void cg_path_dtor(void *p) {
+    CGPathImpl *path = (CGPathImpl *)p;
+    free(path->cmds);
+}
+
+CGMutablePathRef cg_path_create_empty(void) {
+    return (CGMutablePathRef)cg_obj_alloc(sizeof(CGPathImpl), CG_OBJ_PATH, cg_path_dtor);
+}
+
+CGMutablePathRef CGAdditionsPathCreateMutable(void) {
+    return cg_path_create_empty();
+}
+
+size_t CGAdditionsPathGetElementCount(CGPathRef path) {
+    if (cg_obj_is_kind(path, CG_OBJ_PATH)) {
+        return ((const CGPathImpl *)path)->count;
+    }
+    return 0;
+}
+
+void cg_path_append_cmd(CGPathImpl *p, CGPathElementType type, const CGPoint *pts, size_t npts) {
+    if (!p) return;
+    if (p->count >= p->capacity) {
+        size_t new_cap = p->capacity ? p->capacity * 2 : 16;
+        CGPathCmd *nc = (CGPathCmd *)realloc(p->cmds, new_cap * sizeof(CGPathCmd));
+        if (!nc) return;
+        p->cmds = nc;
+        p->capacity = new_cap;
+    }
+    CGPathCmd *cmd = &p->cmds[p->count++];
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->type = type;
+    for (size_t i = 0; i < npts && i < 3; ++i) {
+        cmd->pts[i] = pts[i];
+    }
+    if (npts > 0) {
+        p->current_pt = pts[npts - 1];
+        p->has_current = true;
+    }
+}
+
+CGPathImpl *cg_path_get_or_wrap(CGPathRef path) {
+    if (cg_obj_is_kind(path, CG_OBJ_PATH)) {
+        return (CGPathImpl *)path;
+    }
+    return NULL;
+}
+
+static void cg_image_dtor(void *p) {
+    CGImageImpl *im = (CGImageImpl *)p;
+    if (im->owns_pixels) free(im->pixels);
+    if (im->space) cg_obj_release(im->space);
+    if (im->mask_image) cg_obj_release(im->mask_image);
+    if (im->provider) cg_obj_release(im->provider);
+    for (size_t i = 0; i < im->prop_count; ++i) {
+        if (im->prop_vals[i]) cg_obj_release((void *)im->prop_vals[i]);
+    }
+}
+
+CGImageRef cg_image_create_rgba8(size_t width, size_t height, CGColorSpaceRef space) {
+    if (width == 0) width = 1;
+    if (height == 0) height = 1;
+    CGImageImpl *im = (CGImageImpl *)cg_obj_alloc(sizeof(CGImageImpl), CG_OBJ_IMAGE, cg_image_dtor);
+    if (!im) return NULL;
+    im->width = width;
+    im->height = height;
+    im->bpc = 8;
+    im->bpp = 32;
+    im->bpr = CGBitmapGetAlignedBytesPerRow(width * 4);
+    im->bitmap_info = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | (CGBitmapInfo)kCGBitmapByteOrder32Big;
+    im->space = space ? (CGColorSpaceRef)cg_obj_retain(space) : cg_colorspace_srgb_singleton();
+    im->pixels = (uint8_t *)calloc(height, im->bpr);
+    im->owns_pixels = true;
+    snprintf(im->ut_type, sizeof(im->ut_type), "public.png");
+    return (CGImageRef)im;
+}
+
+CGImageRef CGAdditionsImageCreate(size_t width, size_t height, CGBitmapInfo bitmapInfo, CGColorSpaceRef space) {
+    CGImageRef ref = cg_image_create_rgba8(width, height, space);
+    if (ref) ((CGImageImpl *)ref)->bitmap_info = bitmapInfo;
+    return ref;
+}
+
+CGImageImpl *cg_image_get_or_wrap(CGImageRef image) {
+    if (cg_obj_is_kind(image, CG_OBJ_IMAGE)) {
+        return (CGImageImpl *)image;
+    }
+    return NULL;
+}
+
