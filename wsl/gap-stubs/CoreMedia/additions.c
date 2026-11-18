@@ -1181,16 +1181,20 @@ static CMAttEntry *cm_att_find_or_create_locked(const void *bearer, bool create)
 }
 
 static void cm_attachments_remove_bearer(const void *target) {
+    CFMutableDictionaryRef prop = NULL;
+    CFMutableDictionaryRef nonprop = NULL;
     pthread_mutex_lock(&g_att_lock);
     for (size_t i = 0; i < g_att_count; i++) {
         if (g_att_entries[i].bearer == target) {
-            cm_obj_release(g_att_entries[i].prop);
-            cm_obj_release(g_att_entries[i].nonprop);
+            prop = g_att_entries[i].prop;
+            nonprop = g_att_entries[i].nonprop;
             g_att_entries[i] = g_att_entries[--g_att_count];
             break;
         }
     }
     pthread_mutex_unlock(&g_att_lock);
+    cm_obj_release(prop);
+    cm_obj_release(nonprop);
 }
 
 void CMSetAttachment(CMAttachmentBearerRef target, CFStringRef key, CFTypeRef value, CMAttachmentMode attachmentMode) {
