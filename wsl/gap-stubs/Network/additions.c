@@ -2098,3 +2098,1497 @@ NW_EXPORT void nw_browser_cancel(nw_browser_t browser) {
     }
 }
 
+
+/* =========================================================================
+ * Section 10: Swift Network.framework Resilient ABI & Overlay
+ *
+ * Implements all 175 Swift symbols imported by Xcode 27.2 across:
+ *   - Nominal Type Descriptors (...Mn), Protocol Conformances (...Mc),
+ *     Protocol Witness Tables (...WP), Resilient Enum Case Tags (...FWC),
+ *     Async Function Pointers (...Tu)
+ *   - Full Value Witness Tables (at Metadata[-1]) & Class Metadata
+ *   - Stateful IPv4Address, IPv6Address, NWInterface, NWEndpoint (Host/Port),
+ *     NWPath (Status), NWPathMonitor, NWError, NWParameters, NWProtocolTCP,
+ *     NWProtocolTLS, NWConnection, NWListener, TCP, NetworkChannel/Listener
+ * ========================================================================= */
+
+#define NW_SWIFT_VALID_MAGIC        0x4E5756414C000001ULL
+#define NW_SWIFT_IMMORTAL_RC        0x80000000FFFFFFFFULL
+#define NW_SWIFT_LIVE_PINNED_RC     0x1FFFFFFE00000003ULL
+
+#define NW_SWIFT_DESC_CLASS         0x00000050u
+#define NW_SWIFT_DESC_STRUCT        0x00000051u
+#define NW_SWIFT_DESC_ENUM          0x00000052u
+
+#define NW_SWIFT_META_KIND_STRUCT   0x200u
+#define NW_SWIFT_META_KIND_ENUM     0x201u
+
+typedef struct nw_swift_val {
+    uint64_t valid_tag;      /* +0x00: NW_SWIFT_VALID_MAGIC when valid, 0 when Optional.none */
+    uint32_t enum_tag;       /* +0x08: enum case tag matching const uint32_t ...FWC */
+    uint16_t port_or_u16;    /* +0x0C: NWEndpoint.Port rawValue (host order) */
+    uint16_t iface_type;     /* +0x0E: NWInterface type */
+    uint8_t  addr_bytes[16]; /* +0x10: IPv4 (4 bytes) or IPv6 (16 bytes) */
+    void    *c_handle;       /* +0x20: backing C nw_* object (retained when valid) */
+    int64_t  err_code;       /* +0x28: error code / auxiliary payload */
+    char     str_buf[16];    /* +0x30: short hostname / service / unix path */
+} nw_swift_val_t;
+
+typedef struct nw_swift_data_storage {
+    const void *isa;            /* +0x00 */
+    uint64_t    refCounts;      /* +0x08 */
+    void       *bytes;          /* +0x10 (_bytes) */
+    intptr_t    length;         /* +0x18 (_length) */
+    intptr_t    capacity;       /* +0x20 (_capacity) */
+    intptr_t    offset;         /* +0x28 (_offset) */
+    uint8_t     inline_buf[32]; /* +0x30 */
+} nw_swift_data_storage_t;
+
+typedef struct nw_swift_full_class_metadata {
+    void                         (*destroy_obj)(void *);
+    const nw_swift_enum_vwt_t     *vwt;
+    const void                    *isa;
+    const void                    *superclass;
+    uint64_t                       cache_buckets;
+    uint64_t                       cache_mask_occupied;
+    uintptr_t                      rodata_bits;
+    uint32_t                       flags;
+    uint32_t                       instanceAddressPoint;
+    uint32_t                       instanceSize;
+    uint16_t                       instanceAlignMask;
+    uint16_t                       reserved;
+    uint32_t                       classSize;
+    uint32_t                       classAddressPoint;
+    const nw_swift_nominal_desc_t *description;
+    void                          *ivarDestroyer;
+} nw_swift_full_class_metadata_t;
+
+typedef struct nw_swift_heap_obj {
+    const void     *metadata;
+    uint64_t        refCounts;
+    void           *nw_handle;
+    void           *aux_obj;
+    void           *state_cb_fn;
+    void           *state_cb_ctx;
+    void           *path_cb_fn;
+    void           *path_cb_ctx;
+    void           *conn_cb_fn;
+    void           *conn_cb_ctx;
+    void           *better_cb_fn;
+    void           *better_cb_ctx;
+    uint32_t        swift_state_tag;
+    uint16_t        bound_port;
+    uint16_t        flags;
+    nw_swift_val_t  embedded_val;
+} nw_swift_heap_obj_t;
+
+typedef struct nw_swift_conformance_desc {
+    int32_t  protocol_desc_off;
+    int32_t  nominal_type_off;
+    int32_t  witness_table_off;
+    uint32_t conformance_flags;
+} nw_swift_conformance_desc_t;
+
+typedef struct nw_swift_async_func_ptr {
+    int32_t  relative_func_off;
+    uint32_t context_size;
+} nw_swift_async_func_ptr_t;
+
+/* --- Value Witness Table Implementations for 64-byte Resilient Values --- */
+
+static void nw_vwt_destroy(void *object, const nw_swift_metadata_t *self) {
+    (void)self;
+    if (!object) return;
+    nw_swift_val_t *v = (nw_swift_val_t *)object;
+    if (v->valid_tag == NW_SWIFT_VALID_MAGIC && nw_obj_is_valid(v->c_handle, 0)) {
+        nw_release(v->c_handle);
+    }
+    v->c_handle  = NULL;
+    v->valid_tag = 0;
+}
+
+static void *nw_vwt_init_with_copy(void *dest, void *src, const nw_swift_metadata_t *self) {
+    (void)self;
+    if (!dest || !src) return dest;
+    nw_memcpy(dest, src, sizeof(nw_swift_val_t));
+    nw_swift_val_t *d = (nw_swift_val_t *)dest;
+    if (d->valid_tag == NW_SWIFT_VALID_MAGIC && nw_obj_is_valid(d->c_handle, 0)) {
+        nw_retain(d->c_handle);
+    }
+    return dest;
+}
+
+static void *nw_vwt_assign_with_copy(void *dest, void *src, const nw_swift_metadata_t *self) {
+    if (dest == src) return dest;
+    nw_vwt_destroy(dest, self);
+    return nw_vwt_init_with_copy(dest, src, self);
+}
+
+static void *nw_vwt_init_with_take(void *dest, void *src, const nw_swift_metadata_t *self) {
+    (void)self;
+    if (!dest || !src) return dest;
+    nw_memcpy(dest, src, sizeof(nw_swift_val_t));
+    ((nw_swift_val_t *)src)->c_handle  = NULL;
+    ((nw_swift_val_t *)src)->valid_tag = 0;
+    return dest;
+}
+
+static void *nw_vwt_assign_with_take(void *dest, void *src, const nw_swift_metadata_t *self) {
+    if (dest == src) return dest;
+    nw_vwt_destroy(dest, self);
+    return nw_vwt_init_with_take(dest, src, self);
+}
+
+static void *nw_vwt_init_buf_with_copy(void *dest, void *src, const nw_swift_metadata_t *self) {
+    (void)self;
+    if (!dest || !src) return dest;
+    void *src_ptr = *(void **)src;
+    void * copy   = nw_zalloc(sizeof(nw_swift_val_t));
+    if (copy && src_ptr) {
+        nw_vwt_init_with_copy(copy, src_ptr, self);
+    }
+    *(void **)dest = copy;
+    return copy;
+}
+
+static uint32_t nw_vwt_get_enum_tag_single(const void *enumAddr, uint32_t emptyCases, const nw_swift_metadata_t *self) {
+    (void)self;
+    if (!enumAddr || emptyCases == 0) return 0u;
+    const nw_swift_val_t *v = (const nw_swift_val_t *)enumAddr;
+    if (v->valid_tag == NW_SWIFT_VALID_MAGIC) return 0u;
+    if (v->valid_tag == 0) return 1u;
+    if (v->valid_tag <= (uint64_t)emptyCases) return (uint32_t)v->valid_tag;
+    return 0u;
+}
+
+static void nw_vwt_store_enum_tag_single(void *enumAddr, uint32_t whichCase, uint32_t emptyCases, const nw_swift_metadata_t *self) {
+    (void)emptyCases;
+    (void)self;
+    if (!enumAddr) return;
+    nw_swift_val_t *v = (nw_swift_val_t *)enumAddr;
+    if (whichCase == 0u) {
+        v->valid_tag = NW_SWIFT_VALID_MAGIC;
+    } else if (whichCase == 1u) {
+        v->valid_tag = 0ULL;
+    } else {
+        v->valid_tag = (uint64_t)whichCase;
+    }
+}
+
+static uint32_t nw_vwt_get_enum_tag(const void *src, const nw_swift_metadata_t *self) {
+    (void)self;
+    if (!src) return 0u;
+    return ((const nw_swift_val_t *)src)->enum_tag;
+}
+
+static void nw_vwt_project_enum_data(void *src, const nw_swift_metadata_t *self) {
+    (void)src;
+    (void)self;
+}
+
+static void nw_vwt_inject_enum_tag(void *src, uint32_t tag, const nw_swift_metadata_t *self) {
+    (void)self;
+    if (!src) return;
+    nw_swift_val_t *v = (nw_swift_val_t *)src;
+    v->valid_tag = NW_SWIFT_VALID_MAGIC;
+    v->enum_tag  = tag;
+}
+
+static const nw_swift_enum_vwt_t g_nw_struct_vwt = {
+    .initializeBufferWithCopyOfBuffer = nw_vwt_init_buf_with_copy,
+    .destroy                          = nw_vwt_destroy,
+    .initializeWithCopy               = nw_vwt_init_with_copy,
+    .assignWithCopy                   = nw_vwt_assign_with_copy,
+    .initializeWithTake               = nw_vwt_init_with_take,
+    .assignWithTake                   = nw_vwt_assign_with_take,
+    .getEnumTagSinglePayload          = nw_vwt_get_enum_tag_single,
+    .storeEnumTagSinglePayload        = nw_vwt_store_enum_tag_single,
+    .size                             = sizeof(nw_swift_val_t),
+    .stride                           = sizeof(nw_swift_val_t),
+    .flags                            = 0x00000007u,
+    .extraInhabitantCount             = 0x7fffffffu,
+    .getEnumTag                       = nw_vwt_get_enum_tag,
+    .destructiveProjectEnumData       = nw_vwt_project_enum_data,
+    .destructiveInjectEnumTag         = nw_vwt_inject_enum_tag,
+};
+
+static const nw_swift_enum_vwt_t g_nw_enum_vwt = {
+    .initializeBufferWithCopyOfBuffer = nw_vwt_init_buf_with_copy,
+    .destroy                          = nw_vwt_destroy,
+    .initializeWithCopy               = nw_vwt_init_with_copy,
+    .assignWithCopy                   = nw_vwt_assign_with_copy,
+    .initializeWithTake               = nw_vwt_init_with_take,
+    .assignWithTake                   = nw_vwt_assign_with_take,
+    .getEnumTagSinglePayload          = nw_vwt_get_enum_tag_single,
+    .storeEnumTagSinglePayload        = nw_vwt_store_enum_tag_single,
+    .size                             = sizeof(nw_swift_val_t),
+    .stride                           = sizeof(nw_swift_val_t),
+    .flags                            = 0x00020007u, /* HasEnumWitnesses | Align8 */
+    .extraInhabitantCount             = 0x7fffffffu,
+    .getEnumTag                       = nw_vwt_get_enum_tag,
+    .destructiveProjectEnumData       = nw_vwt_project_enum_data,
+    .destructiveInjectEnumTag         = nw_vwt_inject_enum_tag,
+};
+
+/* Class reference Value Witness Table (8-byte pointer size) */
+static void nw_cls_vwt_destroy(void *obj, const nw_swift_metadata_t *self) { (void)obj; (void)self; }
+static void *nw_cls_vwt_copy(void *dest, void *src, const nw_swift_metadata_t *self) {
+    (void)self;
+    if (dest && src) *(void **)dest = *(void **)src;
+    return dest;
+}
+static uint32_t nw_cls_vwt_get_single(const void *addr, uint32_t empty, const nw_swift_metadata_t *self) {
+    (void)self;
+    if (!addr || empty == 0) return 0u;
+    uintptr_t p = *(const uintptr_t *)addr;
+    if (p == 0) return 1u;
+    if (p < (uintptr_t)empty) return (uint32_t)p + 1u;
+    return 0u;
+}
+static void nw_cls_vwt_store_single(void *addr, uint32_t which, uint32_t empty, const nw_swift_metadata_t *self) {
+    (void)empty; (void)self;
+    if (!addr) return;
+    if (which == 1u) *(uintptr_t *)addr = 0u;
+    else if (which > 1u) *(uintptr_t *)addr = (uintptr_t)(which - 1u);
+}
+
+static const nw_swift_enum_vwt_t g_nw_class_vwt = {
+    .initializeBufferWithCopyOfBuffer = nw_cls_vwt_copy,
+    .destroy                          = nw_cls_vwt_destroy,
+    .initializeWithCopy               = nw_cls_vwt_copy,
+    .assignWithCopy                   = nw_cls_vwt_copy,
+    .initializeWithTake               = nw_cls_vwt_copy,
+    .assignWithTake                   = nw_cls_vwt_copy,
+    .getEnumTagSinglePayload          = nw_cls_vwt_get_single,
+    .storeEnumTagSinglePayload        = nw_cls_vwt_store_single,
+    .size                             = sizeof(void *),
+    .stride                           = sizeof(void *),
+    .flags                            = 0x00010007u,
+    .extraInhabitantCount             = 0x7fffffffu,
+    .getEnumTag                       = NULL,
+    .destructiveProjectEnumData       = NULL,
+    .destructiveInjectEnumTag         = NULL,
+};
+
+static void nw_swift_noop_dtor(void *p) { (void)p; }
+
+static nw_swift_heap_obj_t *nw_swift_alloc_instance(const nw_swift_full_class_metadata_t *cls, void *c_handle) {
+    nw_swift_heap_obj_t *obj = (nw_swift_heap_obj_t *)nw_zalloc(sizeof(nw_swift_heap_obj_t));
+    if (!obj) return NULL;
+    obj->metadata  = &cls->isa;
+    obj->refCounts = NW_SWIFT_LIVE_PINNED_RC;
+    obj->nw_handle = c_handle;
+    return obj;
+}
+
+/* --- Swift String & Foundation.Data Helpers --- */
+
+static nw_swift_string_t nw_swift_make_small_string(const char *cstr) {
+    nw_swift_string_t s = { 0ULL, 0xE000000000000000ULL };
+    if (!cstr) return s;
+    size_t len = nw_strlen(cstr);
+    if (len > 15u) len = 15u;
+    uint8_t raw[16];
+    nw_memset(raw, 0, sizeof(raw));
+    for (size_t i = 0; i < len; i++) {
+        raw[i] = (uint8_t)cstr[i];
+    }
+    raw[15] = (uint8_t)(0xE0u | (len & 0x0Fu));
+    nw_memcpy(&s.word0, raw, 8);
+    nw_memcpy(&s.word1, raw + 8, 8);
+    return s;
+}
+
+static void nw_swift_extract_string(nw_swift_string_t s, char *out_buf, size_t cap) {
+    if (!out_buf || cap == 0) return;
+    out_buf[0] = '\0';
+    uint8_t top = (uint8_t)(s.word1 >> 56);
+    if ((top & 0xA0u) == 0xA0u) {
+        /* Swift 64-bit SmallString */
+        size_t len = (size_t)(top & 0x0Fu);
+        uint8_t raw[16];
+        nw_memcpy(raw, &s.word0, 8);
+        nw_memcpy(raw + 8, &s.word1, 8);
+        if (len + 1 > cap) len = cap - 1;
+        nw_memcpy(out_buf, raw, len);
+        out_buf[len] = '\0';
+        return;
+    }
+    /* Large / immortal UTF-8 string: count in low 48 bits of word0, pointer in word1 + 32 */
+    size_t len = (size_t)(s.word0 & 0x0000FFFFFFFFFFFFULL);
+    uintptr_t bridge = (uintptr_t)(s.word1 & 0x0FFFFFFFFFFFFFFFULL);
+    if (bridge > 0x1000u && len > 0 && len < 4096u) {
+        const char *utf8 = (const char *)(bridge + 32u);
+        if (len + 1 > cap) len = cap - 1;
+        nw_memcpy(out_buf, utf8, len);
+        out_buf[len] = '\0';
+    }
+}
+
+static nw_swift_data_t nw_swift_make_data(const uint8_t *bytes, size_t len) {
+    nw_swift_data_t d = { 0ULL, 0ULL };
+    if (!bytes || len == 0) {
+        return d; /* InlineData length 0 */
+    }
+    if (len <= 14u) {
+        uint8_t raw[16];
+        nw_memset(raw, 0, sizeof(raw));
+        nw_memcpy(raw, bytes, len);
+        raw[14] = (uint8_t)len; /* bits 55..48 of word1, top 2 bits = 00 (InlineData) */
+        nw_memcpy(&d.word0, raw, 8);
+        nw_memcpy(&d.word1, raw + 8, 8);
+        return d;
+    }
+    /* Allocate __DataStorage compatible with Foundation.__DataStorage (+0x10 _bytes, +0x18 _length, +0x28 _offset) */
+    nw_swift_data_storage_t *st = (nw_swift_data_storage_t *)nw_zalloc(sizeof(nw_swift_data_storage_t) + len);
+    if (!st) return d;
+    st->isa       = NULL;
+    st->refCounts = NW_SWIFT_IMMORTAL_RC;
+    uint8_t *dst  = (len <= sizeof(st->inline_buf)) ? st->inline_buf : (uint8_t *)(st + 1);
+    nw_memcpy(dst, bytes, len);
+    st->bytes    = dst;
+    st->length   = (intptr_t)len;
+    st->capacity = (intptr_t)len;
+    st->offset   = 0;
+    /* InlineSlice representation: word0 = (upper << 32) | lower, word1 = (1 << 62) | storage */
+    d.word0 = ((uint64_t)(uint32_t)len << 32) | 0ULL;
+    d.word1 = (1ULL << 62) | ((uint64_t)(uintptr_t)st & 0x3FFFFFFFFFFFFFFFULL);
+    return d;
+}
+
+static size_t nw_swift_extract_data(nw_swift_data_t d, uint8_t *out_bytes, size_t max_len) {
+    uint64_t rep = (d.word1 >> 62) & 3ULL;
+    if (rep == 0ULL) {
+        /* InlineData */
+        size_t len = (size_t)((d.word1 >> 48) & 0xFFULL);
+        if (len > 14u) return 0u;
+        uint8_t raw[16];
+        nw_memcpy(raw, &d.word0, 8);
+        nw_memcpy(raw + 8, &d.word1, 8);
+        size_t n = len < max_len ? len : max_len;
+        if (out_bytes && n > 0) nw_memcpy(out_bytes, raw, n);
+        return len;
+    }
+    if (rep == 1ULL) {
+        /* InlineSlice */
+        int32_t lower = (int32_t)(d.word0 & 0xFFFFFFFFu);
+        int32_t upper = (int32_t)(d.word0 >> 32);
+        if (upper < lower) return 0u;
+        size_t len = (size_t)(upper - lower);
+        const nw_swift_data_storage_t *st =
+            (const nw_swift_data_storage_t *)(uintptr_t)(d.word1 & 0x3FFFFFFFFFFFFFFFULL);
+        if (!st || !st->bytes) return 0u;
+        intptr_t rel = (intptr_t)lower - st->offset;
+        if (rel < 0 || rel + (intptr_t)len > st->length) return 0u;
+        size_t n = len < max_len ? len : max_len;
+        if (out_bytes && n > 0) nw_memcpy(out_bytes, (const uint8_t *)st->bytes + rel, n);
+        return len;
+    }
+    if (rep == 2ULL) {
+        /* LargeSlice */
+        const int64_t *range_obj = (const int64_t *)(uintptr_t)d.word0;
+        const nw_swift_data_storage_t *st =
+            (const nw_swift_data_storage_t *)(uintptr_t)(d.word1 & 0x3FFFFFFFFFFFFFFFULL);
+        if (!range_obj || !st || !st->bytes) return 0u;
+        int64_t lower = range_obj[2];
+        int64_t upper = range_obj[3];
+        if (upper < lower) return 0u;
+        size_t len = (size_t)(upper - lower);
+        size_t n   = len < max_len ? len : max_len;
+        if (out_bytes && n > 0) nw_memcpy(out_bytes, (const uint8_t *)st->bytes + (lower - st->offset), n);
+        return len;
+    }
+    return 0u; /* Empty (rep == 3) */
+}
+
+/* --- Category A: Nominal Type Descriptors (...Mn) --- */
+
+#define NW_DEF_NOMINAL_DESC(sym, kind_flags) \
+    NW_EXPORT const nw_swift_nominal_desc_t sym = { (kind_flags), 0, 0, 0, 0, 0, 0, 0 }
+
+NW_DEF_NOMINAL_DESC($s7Network0A10ConnectionCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network0A8ListenerCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network10NWEndpointO4HostOMn, NW_SWIFT_DESC_ENUM);
+NW_DEF_NOMINAL_DESC($s7Network10NWEndpointO4PortVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network10NWEndpointOMn, NW_SWIFT_DESC_ENUM);
+NW_DEF_NOMINAL_DESC($s7Network10NWListenerC7ServiceVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network10NWListenerCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network11IPv4AddressVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network11IPv6AddressVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network11NWInterfaceVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network12NWConnectionC19EstablishmentReportVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network12NWConnectionC25PendingDataTransferReportCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network12NWConnectionCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network13NWPathMonitorCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network13NWProtocolTCPC7OptionsCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network13NWProtocolTLSC7OptionsCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network18NWProtocolMetadataCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network19NWParametersBuilderVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network20NWProtocolDefinitionCMn, NW_SWIFT_DESC_CLASS);
+NW_DEF_NOMINAL_DESC($s7Network3TCPV8MetadataVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network3TCPVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network6NWPathVMn, NW_SWIFT_DESC_STRUCT);
+NW_DEF_NOMINAL_DESC($s7Network7NWErrorOMn, NW_SWIFT_DESC_ENUM);
+
+/* Internal descriptors for types that only export ...Ma */
+static const nw_swift_nominal_desc_t g_desc_listener_state    = { NW_SWIFT_DESC_ENUM, 0, 0, 0, 0, 0, 0, 0 };
+static const nw_swift_nominal_desc_t g_desc_conn_state        = { NW_SWIFT_DESC_ENUM, 0, 0, 0, 0, 0, 0, 0 };
+static const nw_swift_nominal_desc_t g_desc_send_completion   = { NW_SWIFT_DESC_ENUM, 0, 0, 0, 0, 0, 0, 0 };
+static const nw_swift_nominal_desc_t g_desc_path_status       = { NW_SWIFT_DESC_ENUM, 0, 0, 0, 0, 0, 0, 0 };
+static const nw_swift_nominal_desc_t g_desc_content_context   = { NW_SWIFT_DESC_CLASS, 0, 0, 0, 0, 0, 0, 0 };
+static const nw_swift_nominal_desc_t g_desc_parameters        = { NW_SWIFT_DESC_CLASS, 0, 0, 0, 0, 0, 0, 0 };
+static const nw_swift_nominal_desc_t g_desc_proto_tls         = { NW_SWIFT_DESC_CLASS, 0, 0, 0, 0, 0, 0, 0 };
+static const nw_swift_nominal_desc_t g_desc_proto_tls_meta    = { NW_SWIFT_DESC_CLASS, 0, 0, 0, 0, 0, 0, 0 };
+
+/* --- Category B: Resilient Enum Case Tag Constants (...FWC) --- */
+
+NW_EXPORT const uint32_t $s7Network10NWEndpointO8hostPortyA2C4HostO_AC0D0VtcACmFWC = 0u;
+NW_EXPORT const uint32_t $s7Network10NWEndpointO7serviceyACSS_S2SAA11NWInterfaceVSgtcACmFWC = 1u;
+NW_EXPORT const uint32_t $s7Network10NWEndpointO4unixyACSS_tcACmFWC = 2u;
+
+NW_EXPORT const uint32_t $s7Network10NWEndpointO4HostO4ipv4yAeA11IPv4AddressVcAEmFWC = 1u;
+NW_EXPORT const uint32_t $s7Network10NWEndpointO4HostO4ipv6yAeA11IPv6AddressVcAEmFWC = 2u;
+
+NW_EXPORT const uint32_t $s7Network10NWListenerC5StateO5setupyA2EmFWC     = 0u;
+NW_EXPORT const uint32_t $s7Network10NWListenerC5StateO7waitingyAeA7NWErrorOcAEmFWC = 1u;
+NW_EXPORT const uint32_t $s7Network10NWListenerC5StateO5readyyA2EmFWC     = 2u;
+NW_EXPORT const uint32_t $s7Network10NWListenerC5StateO6failedyAeA7NWErrorOcAEmFWC  = 3u;
+NW_EXPORT const uint32_t $s7Network10NWListenerC5StateO9cancelledyA2EmFWC = 4u;
+
+NW_EXPORT const uint32_t $s7Network12NWConnectionC5StateO5setupyA2EmFWC     = 0u;
+NW_EXPORT const uint32_t $s7Network12NWConnectionC5StateO7waitingyAeA7NWErrorOcAEmFWC   = 1u;
+NW_EXPORT const uint32_t $s7Network12NWConnectionC5StateO9preparingyA2EmFWC = 2u;
+NW_EXPORT const uint32_t $s7Network12NWConnectionC5StateO5readyyA2EmFWC     = 3u;
+NW_EXPORT const uint32_t $s7Network12NWConnectionC5StateO6failedyAeA7NWErrorOcAEmFWC    = 4u;
+NW_EXPORT const uint32_t $s7Network12NWConnectionC5StateO9cancelledyA2EmFWC = 5u;
+
+NW_EXPORT const uint32_t $s7Network12NWConnectionC14SendCompletionO16contentProcessedyAEyAA7NWErrorOSgccAEmFWC = 1u;
+
+NW_EXPORT const uint32_t $s7Network6NWPathV6StatusO9satisfiedyA2EmFWC          = 1u;
+NW_EXPORT const uint32_t $s7Network6NWPathV6StatusO11unsatisfiedyA2EmFWC       = 2u;
+NW_EXPORT const uint32_t $s7Network6NWPathV6StatusO18requiresConnectionyA2EmFWC = 3u;
+
+NW_EXPORT const uint32_t $s7Network7NWErrorO5posixyAC6Darwin14POSIXErrorCodeOcACmFWC = 1u;
+NW_EXPORT const uint32_t $s7Network7NWErrorO3tlsyACs5Int32VcACmFWC                   = 3u;
+
+/* --- Category C: Conformances (...Mc), Witness Tables (...WP) & Async Ptrs (...Tu) --- */
+
+NW_EXPORT const nw_swift_conformance_desc_t $s7Network19NWParametersBuilderVyxq_q_Qp_QPGAA0B8ProviderAAMc = { 0, 0, 0, 0 };
+NW_EXPORT const nw_swift_conformance_desc_t $s7Network7NWErrorOSQAAMc      = { 0, 0, 0, 0 };
+NW_EXPORT const nw_swift_conformance_desc_t $s7Network7NWErrorOs5ErrorAAMc = { 0, 0, 0, 0 };
+
+static const nw_swift_conformance_desc_t g_tcp_one_to_one_mc = { 0, 0, 0, 0 };
+static const nw_swift_conformance_desc_t g_tcp_proto_opts_mc = { 0, 0, 0, 0 };
+static const nw_swift_conformance_desc_t g_tcp_stream_mc     = { 0, 0, 0, 0 };
+
+NW_EXPORT const void * const $s7Network3TCPVAA05OneToC8ProtocolAAWP[4]  = { &g_tcp_one_to_one_mc, NULL, NULL, NULL };
+NW_EXPORT const void * const $s7Network3TCPVAA0A15ProtocolOptionsAAWP[4] = { &g_tcp_proto_opts_mc, NULL, NULL, NULL };
+NW_EXPORT const void * const $s7Network3TCPVAA14StreamProtocolAAWP[4]   = { &g_tcp_stream_mc, NULL, NULL, NULL };
+
+NW_EXPORT const nw_swift_async_func_ptr_t $s7Network0A7ChannelCA2A14StreamProtocolRzrlE4send_05endOfC08metadatayqd___SbSayAA18NWProtocolMetadataCGyXEtYaK10Foundation04DataD0Rd__lFTu = { 0, 64u };
+NW_EXPORT const nw_swift_async_func_ptr_t $s7Network0A7ChannelCA2A14StreamProtocolRzrlE7receive7atLeast0F4Most10Foundation4DataV7content_8MetadataQz8metadatatSi_SitYaKFTu = { 0, 64u };
+NW_EXPORT const nw_swift_async_func_ptr_t $s7Network0A8ListenerCA2A05OneToC8ProtocolRzrlE3runyyyAA0A10ConnectionCyxGYaYbKYAcYaKFTu = { 0, 64u };
+
+/* --- Category D: Full Metadata Instances & Metadata Accessors (...Ma) --- */
+
+#define NW_DEF_VALUE_META(var_name, vwt_ptr, meta_kind, desc_ptr, ma_sym) \
+    static const nw_swift_full_value_metadata_t var_name = { (vwt_ptr), { (meta_kind), (desc_ptr) } }; \
+    NW_EXPORT NW_SWIFTCALL nw_swift_metadata_response_t ma_sym(uintptr_t req) { \
+        (void)req; \
+        nw_swift_metadata_response_t r = { &var_name.meta, 0u }; \
+        return r; \
+    }
+
+#define NW_DEF_CLASS_META_NO_MA(var_name, desc_ptr) \
+    static const nw_swift_full_class_metadata_t var_name = { \
+        nw_swift_noop_dtor, &g_nw_class_vwt, NULL, NULL, 0ULL, 0ULL, \
+        2u, 2u, 0u, (uint32_t)sizeof(nw_swift_heap_obj_t), 7u, 0u, \
+        (uint32_t)sizeof(nw_swift_full_class_metadata_t), 16u, (desc_ptr), NULL \
+    }
+
+#define NW_DEF_CLASS_META(var_name, desc_ptr, ma_sym) \
+    NW_DEF_CLASS_META_NO_MA(var_name, desc_ptr); \
+    NW_EXPORT NW_SWIFTCALL nw_swift_metadata_response_t ma_sym(uintptr_t req) { \
+        (void)req; \
+        nw_swift_metadata_response_t r = { (const nw_swift_metadata_t *)&var_name.isa, 0u }; \
+        return r; \
+    }
+
+NW_DEF_VALUE_META(g_meta_endpoint,       &g_nw_enum_vwt,   NW_SWIFT_META_KIND_ENUM,   &$s7Network10NWEndpointOMn, $s7Network10NWEndpointOMa)
+NW_DEF_VALUE_META(g_meta_endpoint_host,  &g_nw_enum_vwt,   NW_SWIFT_META_KIND_ENUM,   &$s7Network10NWEndpointO4HostOMn, $s7Network10NWEndpointO4HostOMa)
+NW_DEF_VALUE_META(g_meta_endpoint_port,  &g_nw_struct_vwt, NW_SWIFT_META_KIND_STRUCT, &$s7Network10NWEndpointO4PortVMn, $s7Network10NWEndpointO4PortVMa)
+NW_DEF_VALUE_META(g_meta_listener_state, &g_nw_enum_vwt,   NW_SWIFT_META_KIND_ENUM,   &g_desc_listener_state, $s7Network10NWListenerC5StateOMa)
+NW_DEF_VALUE_META(g_meta_listener_svc,   &g_nw_struct_vwt, NW_SWIFT_META_KIND_STRUCT, &$s7Network10NWListenerC7ServiceVMn, $s7Network10NWListenerC7ServiceVMa)
+NW_DEF_VALUE_META(g_meta_ipv4,           &g_nw_struct_vwt, NW_SWIFT_META_KIND_STRUCT, &$s7Network11IPv4AddressVMn, $s7Network11IPv4AddressVMa)
+NW_DEF_VALUE_META(g_meta_ipv6,           &g_nw_struct_vwt, NW_SWIFT_META_KIND_STRUCT, &$s7Network11IPv6AddressVMn, $s7Network11IPv6AddressVMa)
+NW_DEF_VALUE_META(g_meta_interface,      &g_nw_struct_vwt, NW_SWIFT_META_KIND_STRUCT, &$s7Network11NWInterfaceVMn, $s7Network11NWInterfaceVMa)
+NW_DEF_VALUE_META(g_meta_send_comp,      &g_nw_enum_vwt,   NW_SWIFT_META_KIND_ENUM,   &g_desc_send_completion, $s7Network12NWConnectionC14SendCompletionOMa)
+NW_DEF_VALUE_META(g_meta_est_report,     &g_nw_struct_vwt, NW_SWIFT_META_KIND_STRUCT, &$s7Network12NWConnectionC19EstablishmentReportVMn, $s7Network12NWConnectionC19EstablishmentReportVMa)
+NW_DEF_VALUE_META(g_meta_conn_state,     &g_nw_enum_vwt,   NW_SWIFT_META_KIND_ENUM,   &g_desc_conn_state, $s7Network12NWConnectionC5StateOMa)
+NW_DEF_VALUE_META(g_meta_tcp_struct,     &g_nw_struct_vwt, NW_SWIFT_META_KIND_STRUCT, &$s7Network3TCPVMn, $s7Network3TCPVMa)
+NW_DEF_VALUE_META(g_meta_tcp_meta,       &g_nw_struct_vwt, NW_SWIFT_META_KIND_STRUCT, &$s7Network3TCPV8MetadataVMn, $s7Network3TCPV8MetadataVMa)
+NW_DEF_VALUE_META(g_meta_path,           &g_nw_struct_vwt, NW_SWIFT_META_KIND_STRUCT, &$s7Network6NWPathVMn, $s7Network6NWPathVMa)
+NW_DEF_VALUE_META(g_meta_path_status,    &g_nw_enum_vwt,   NW_SWIFT_META_KIND_ENUM,   &g_desc_path_status, $s7Network6NWPathV6StatusOMa)
+NW_DEF_VALUE_META(g_meta_nwerror,        &g_nw_enum_vwt,   NW_SWIFT_META_KIND_ENUM,   &$s7Network7NWErrorOMn, $s7Network7NWErrorOMa)
+
+NW_DEF_CLASS_META(g_cls_listener,         &$s7Network10NWListenerCMn, $s7Network10NWListenerCMa)
+NW_DEF_CLASS_META(g_cls_content_ctx,      &g_desc_content_context, $s7Network12NWConnectionC14ContentContextCMa)
+NW_DEF_CLASS_META(g_cls_pending_dtr,      &$s7Network12NWConnectionC25PendingDataTransferReportCMn, $s7Network12NWConnectionC25PendingDataTransferReportCMa)
+NW_DEF_CLASS_META(g_cls_connection,       &$s7Network12NWConnectionCMn, $s7Network12NWConnectionCMa)
+NW_DEF_CLASS_META(g_cls_parameters,       &g_desc_parameters, $s7Network12NWParametersCMa)
+NW_DEF_CLASS_META(g_cls_path_monitor,     &$s7Network13NWPathMonitorCMn, $s7Network13NWPathMonitorCMa)
+NW_DEF_CLASS_META(g_cls_tcp_options,      &$s7Network13NWProtocolTCPC7OptionsCMn, $s7Network13NWProtocolTCPC7OptionsCMa)
+NW_DEF_CLASS_META(g_cls_tls_options,      &$s7Network13NWProtocolTLSC7OptionsCMn, $s7Network13NWProtocolTLSC7OptionsCMa)
+NW_DEF_CLASS_META(g_cls_tls_metadata,     &g_desc_proto_tls_meta, $s7Network13NWProtocolTLSC8MetadataCMa)
+NW_DEF_CLASS_META(g_cls_proto_tls,        &g_desc_proto_tls, $s7Network13NWProtocolTLSCMa)
+NW_DEF_CLASS_META(g_cls_proto_def,        &$s7Network20NWProtocolDefinitionCMn, $s7Network20NWProtocolDefinitionCMa)
+NW_DEF_CLASS_META_NO_MA(g_cls_proto_meta, &$s7Network18NWProtocolMetadataCMn);
+NW_DEF_CLASS_META_NO_MA(g_cls_net_listener, &$s7Network0A8ListenerCMn);
+
+/* --- Category E.1: IPv4Address & IPv6Address --- */
+
+NW_EXPORT NW_SWIFTCALL void $s7Network11IPv4AddressVyACSg10Foundation4DataV_AA11NWInterfaceVSgtcfC(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    uint64_t data_w0,
+    uint64_t data_w1,
+    const nw_swift_val_t *iface_opt)
+{
+    nw_log_msg("Swift.IPv4Address.init", "");
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    nw_swift_data_t d = { data_w0, data_w1 };
+    uint8_t ipv4[8];
+    size_t len = nw_swift_extract_data(d, ipv4, sizeof(ipv4));
+    if (len != 4u) {
+        out->valid_tag = 0ULL; /* Optional.none */
+        return;
+    }
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    out->enum_tag  = 1u;
+    nw_memcpy(out->addr_bytes, ipv4, 4u);
+    if (iface_opt && iface_opt->valid_tag == NW_SWIFT_VALID_MAGIC) {
+        out->iface_type = iface_opt->iface_type;
+    }
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_data_t $s7Network11IPv4AddressV8rawValue10Foundation4DataVvg(
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    static const uint8_t loopback4[4] = { 127, 0, 0, 1 };
+    const uint8_t *src = (self && self->valid_tag == NW_SWIFT_VALID_MAGIC) ? self->addr_bytes : loopback4;
+    return nw_swift_make_data(src, 4u);
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_string_t $s7Network11IPv4AddressV16debugDescriptionSSvg(
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    char buf[32];
+    const uint8_t *b = (self && self->valid_tag == NW_SWIFT_VALID_MAGIC)
+                           ? self->addr_bytes
+                           : (const uint8_t *)"\x7f\x00\x00\x01";
+    size_t pos = 0;
+    for (int i = 0; i < 4; i++) {
+        if (i > 0) buf[pos++] = '.';
+        pos += nw_u32_to_dec(b[i], buf + pos, sizeof(buf) - pos);
+    }
+    buf[pos] = '\0';
+    return nw_swift_make_small_string(buf);
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network11IPv6AddressVyACSg10Foundation4DataV_AA11NWInterfaceVSgtcfC(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    uint64_t data_w0,
+    uint64_t data_w1,
+    const nw_swift_val_t *iface_opt)
+{
+    nw_log_msg("Swift.IPv6Address.init", "");
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    nw_swift_data_t d = { data_w0, data_w1 };
+    uint8_t ipv6[20];
+    size_t len = nw_swift_extract_data(d, ipv6, sizeof(ipv6));
+    if (len != 16u) {
+        out->valid_tag = 0ULL; /* Optional.none */
+        return;
+    }
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    out->enum_tag  = 2u;
+    nw_memcpy(out->addr_bytes, ipv6, 16u);
+    if (iface_opt && iface_opt->valid_tag == NW_SWIFT_VALID_MAGIC) {
+        out->iface_type = iface_opt->iface_type;
+    }
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_data_t $s7Network11IPv6AddressV8rawValue10Foundation4DataVvg(
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    static const uint8_t loopback6[16] = { 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1 };
+    const uint8_t *src = (self && self->valid_tag == NW_SWIFT_VALID_MAGIC) ? self->addr_bytes : loopback6;
+    return nw_swift_make_data(src, 16u);
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_string_t $s7Network11IPv6AddressV16debugDescriptionSSvg(
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    if (!self || self->valid_tag != NW_SWIFT_VALID_MAGIC) {
+        return nw_swift_make_small_string("::1");
+    }
+    const uint8_t *b = self->addr_bytes;
+    bool prefix_zero = true;
+    for (int i = 0; i < 15; i++) {
+        if (b[i] != 0) { prefix_zero = false; break; }
+    }
+    if (prefix_zero && b[15] == 0) return nw_swift_make_small_string("::");
+    if (prefix_zero && b[15] == 1) return nw_swift_make_small_string("::1");
+    /* Format compact hex head::tail within 15-byte Swift SmallString */
+    static const char hex[] = "0123456789abcdef";
+    char buf[16];
+    uint16_t w0 = ((uint16_t)b[0] << 8) | b[1];
+    uint16_t w7 = ((uint16_t)b[14] << 8) | b[15];
+    size_t pos = 0;
+    buf[pos++] = hex[(w0 >> 12) & 0xFu];
+    buf[pos++] = hex[(w0 >> 8) & 0xFu];
+    buf[pos++] = hex[(w0 >> 4) & 0xFu];
+    buf[pos++] = hex[w0 & 0xFu];
+    buf[pos++] = ':';
+    buf[pos++] = ':';
+    buf[pos++] = hex[(w7 >> 12) & 0xFu];
+    buf[pos++] = hex[(w7 >> 8) & 0xFu];
+    buf[pos++] = hex[(w7 >> 4) & 0xFu];
+    buf[pos++] = hex[w7 & 0xFu];
+    buf[pos]   = '\0';
+    return nw_swift_make_small_string(buf);
+}
+
+/* --- Category E.2: NWEndpoint, Host & Port --- */
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWEndpointO4PortV3anyAEvgZ(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    out->valid_tag   = NW_SWIFT_VALID_MAGIC;
+    out->port_or_u16 = 0u;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWEndpointO4PortV8rawValueAESgs6UInt16V_tcfC(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    uint16_t raw_value)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    if (raw_value == 0u) {
+        out->valid_tag = 0ULL; /* NWEndpoint.Port(rawValue: 0) == nil */
+        return;
+    }
+    out->valid_tag   = NW_SWIFT_VALID_MAGIC;
+    out->port_or_u16 = raw_value;
+}
+
+NW_EXPORT NW_SWIFTCALL uint16_t $s7Network10NWEndpointO4PortV8rawValues6UInt16Vvg(
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    return (self && self->valid_tag == NW_SWIFT_VALID_MAGIC) ? self->port_or_u16 : 0u;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWEndpointO4HostO13stringLiteralAESS_tcfC(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    uint64_t str_w0,
+    uint64_t str_w1)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    out->enum_tag  = 0u; /* .name */
+    nw_swift_string_t s = { str_w0, str_w1 };
+    nw_swift_extract_string(s, out->str_buf, sizeof(out->str_buf));
+    if (out->str_buf[0] == '\0') {
+        nw_strlcpy(out->str_buf, "localhost", sizeof(out->str_buf));
+    }
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWEndpointO4HostOyAESScfC(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    uint64_t str_w0,
+    uint64_t str_w1)
+{
+    $s7Network10NWEndpointO4HostO13stringLiteralAESS_tcfC(out, str_w0, str_w1);
+}
+
+NW_EXPORT NW_SWIFTCALL bool $s7Network10NWEndpointO4HostO2eeoiySbAE_AEtFZ(
+    const nw_swift_val_t *lhs,
+    const nw_swift_val_t *rhs)
+{
+    if (lhs == rhs) return true;
+    if (!lhs || !rhs) return false;
+    if (lhs->enum_tag != rhs->enum_tag) return false;
+    if (lhs->enum_tag == 1u) {
+        for (int i = 0; i < 4; i++) if (lhs->addr_bytes[i] != rhs->addr_bytes[i]) return false;
+        return true;
+    }
+    if (lhs->enum_tag == 2u) {
+        for (int i = 0; i < 16; i++) if (lhs->addr_bytes[i] != rhs->addr_bytes[i]) return false;
+        return true;
+    }
+    return nw_strcmp(lhs->str_buf, rhs->str_buf) == 0;
+}
+
+NW_EXPORT NW_SWIFTCALL bool $s7Network10NWEndpointO2eeoiySbAC_ACtFZ(
+    const nw_swift_val_t *lhs,
+    const nw_swift_val_t *rhs)
+{
+    if (lhs == rhs) return true;
+    if (!lhs || !rhs) return false;
+    return lhs->enum_tag == rhs->enum_tag &&
+           lhs->port_or_u16 == rhs->port_or_u16 &&
+           nw_strcmp(lhs->str_buf, rhs->str_buf) == 0;
+}
+
+/* --- Category E.3: NWPath, NWPath.Status, NWError & NWPathMonitor --- */
+
+NW_EXPORT NW_SWIFTCALL bool $s7Network6NWPathV6StatusO2eeoiySbAE_AEtFZ(
+    const nw_swift_val_t *lhs,
+    const nw_swift_val_t *rhs)
+{
+    if (lhs == rhs) return true;
+    if (!lhs || !rhs) return false;
+    return lhs->enum_tag == rhs->enum_tag;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network6NWPathV6statusAC6StatusOvg(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    nw_path_t p = (self && nw_obj_is_valid(self->c_handle, NW_KIND_PATH)) ? (nw_path_t)self->c_handle : NULL;
+    out->enum_tag = p ? (uint32_t)nw_path_get_status(p) : (uint32_t)nw_path_status_satisfied;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network6NWPathV13localEndpointAA10NWEndpointOSgvg(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    nw_path_t p = (self && nw_obj_is_valid(self->c_handle, NW_KIND_PATH)) ? (nw_path_t)self->c_handle : NULL;
+    nw_endpoint_t ep = p ? nw_path_copy_effective_local_endpoint(p) : NULL;
+    if (!ep) {
+        out->valid_tag = 0ULL;
+        return;
+    }
+    out->valid_tag   = NW_SWIFT_VALID_MAGIC;
+    out->enum_tag    = 0u; /* .hostPort */
+    out->port_or_u16 = nw_endpoint_get_port(ep);
+    nw_strlcpy(out->str_buf, nw_endpoint_get_hostname(ep), sizeof(out->str_buf));
+    out->c_handle    = ep; /* transfer +1 ref */
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network6NWPathV14remoteEndpointAA10NWEndpointOSgvg(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    nw_path_t p = (self && nw_obj_is_valid(self->c_handle, NW_KIND_PATH)) ? (nw_path_t)self->c_handle : NULL;
+    nw_endpoint_t ep = p ? nw_path_copy_effective_remote_endpoint(p) : NULL;
+    if (!ep) {
+        out->valid_tag = 0ULL;
+        return;
+    }
+    out->valid_tag   = NW_SWIFT_VALID_MAGIC;
+    out->enum_tag    = 0u;
+    out->port_or_u16 = nw_endpoint_get_port(ep);
+    nw_strlcpy(out->str_buf, nw_endpoint_get_hostname(ep), sizeof(out->str_buf));
+    out->c_handle    = ep;
+}
+
+NW_EXPORT NW_SWIFTCALL bool $s7Network6NWPathV2eeoiySbAC_ACtFZ(
+    const nw_swift_val_t *lhs,
+    const nw_swift_val_t *rhs)
+{
+    if (lhs == rhs) return true;
+    if (!lhs || !rhs) return false;
+    return lhs->c_handle == rhs->c_handle && lhs->enum_tag == rhs->enum_tag;
+}
+
+NW_EXPORT NW_SWIFTCALL bool $s7Network7NWErrorO2eeoiySbAC_ACtFZ(
+    const nw_swift_val_t *lhs,
+    const nw_swift_val_t *rhs)
+{
+    if (lhs == rhs) return true;
+    if (!lhs || !rhs) return false;
+    return lhs->enum_tag == rhs->enum_tag && lhs->err_code == rhs->err_code;
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network13NWPathMonitorCACycfc(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWPathMonitor.init", "");
+    nw_path_monitor_t mon = nw_path_monitor_create();
+    if (!self) {
+        return nw_swift_alloc_instance(&g_cls_path_monitor, mon);
+    }
+    self->nw_handle = mon;
+    return self;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network13NWPathMonitorC17pathUpdateHandleryAA0B0VcSgvs(
+    void *fn_ptr,
+    void *ctx_ptr,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!self) return;
+    self->path_cb_fn  = fn_ptr;
+    self->path_cb_ctx = ctx_ptr;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network13NWPathMonitorC5start5queueySo012OS_dispatch_E0C_tF(
+    dispatch_queue_t queue,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWPathMonitor.start", "");
+    if (!self) return;
+    nw_path_monitor_t mon = (nw_path_monitor_t)self->nw_handle;
+    if (mon) {
+        nw_path_monitor_set_queue(mon, queue);
+        nw_path_monitor_start(mon);
+    }
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network13NWPathMonitorC6cancelyyF(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWPathMonitor.cancel", "");
+    if (self && self->nw_handle) {
+        nw_path_monitor_cancel((nw_path_monitor_t)self->nw_handle);
+    }
+}
+
+/* --- Category E.4: NWProtocolDefinition, NWProtocolTCP, NWProtocolTLS & NWParameters --- */
+
+static nw_swift_heap_obj_t g_swift_tls_def_singleton = {
+    .metadata  = &g_cls_proto_def.isa,
+    .refCounts = NW_SWIFT_IMMORTAL_RC,
+    .nw_handle = &g_proto_def_tls,
+};
+
+static nw_swift_heap_obj_t g_swift_ctx_default_msg = {
+    .metadata  = &g_cls_content_ctx.isa,
+    .refCounts = NW_SWIFT_IMMORTAL_RC,
+    .nw_handle = &g_ctx_default_message,
+};
+
+static nw_swift_heap_obj_t g_swift_ctx_final_msg = {
+    .metadata  = &g_cls_content_ctx.isa,
+    .refCounts = NW_SWIFT_IMMORTAL_RC,
+    .nw_handle = &g_ctx_final_send,
+};
+
+NW_EXPORT NW_SWIFTCALL bool $s7Network20NWProtocolDefinitionC2eeoiySbAC_ACtFZ(
+    const nw_swift_heap_obj_t *lhs,
+    const nw_swift_heap_obj_t *rhs)
+{
+    if (lhs == rhs) return true;
+    if (!lhs || !rhs) return false;
+    return nw_protocol_definition_is_equal(
+        (nw_protocol_definition_t)lhs->nw_handle,
+        (nw_protocol_definition_t)rhs->nw_handle);
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network13NWProtocolTLSC10definitionAA0B10DefinitionCvgZ(void) {
+    return &g_swift_tls_def_singleton;
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network13NWProtocolTLSC7OptionsCAEycfc(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_protocol_options_t opts = nw_tls_create_options();
+    if (!self) return nw_swift_alloc_instance(&g_cls_tls_options, opts);
+    self->nw_handle = opts;
+    return self;
+}
+
+NW_EXPORT NW_SWIFTCALL void *$s7Network13NWProtocolTLSC7OptionsC016securityProtocolD0So23OS_sec_protocol_options_pvgTj(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    return self && self->nw_handle ? self->nw_handle : self;
+}
+
+NW_EXPORT NW_SWIFTCALL void *$s7Network13NWProtocolTLSC8MetadataC016securityProtocolD0So24OS_sec_protocol_metadata_pvgTj(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    return self && self->nw_handle ? self->nw_handle : self;
+}
+
+static nw_protocol_options_t nw_swift_ensure_tcp_opts(nw_swift_heap_obj_t *self) {
+    if (!self) return NULL;
+    if (!nw_obj_is_valid(self->nw_handle, NW_KIND_PROTOCOL_OPTS)) {
+        self->nw_handle = nw_tcp_create_options();
+    }
+    return (nw_protocol_options_t)self->nw_handle;
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network13NWProtocolTCPC7OptionsCAEycfc(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_protocol_options_t opts = nw_tcp_create_options();
+    if (!self) return nw_swift_alloc_instance(&g_cls_tcp_options, opts);
+    self->nw_handle = opts;
+    return self;
+}
+
+#define NW_DEF_TCP_OPT_BOOL(get_sym, set_sym, field) \
+    NW_EXPORT NW_SWIFTCALL bool get_sym(NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self) { \
+        nw_protocol_options_t o = nw_swift_ensure_tcp_opts(self); \
+        return o ? o->field : false; \
+    } \
+    NW_EXPORT NW_SWIFTCALL void set_sym(bool val, NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self) { \
+        nw_protocol_options_t o = nw_swift_ensure_tcp_opts(self); \
+        if (o) o->field = val; \
+    }
+
+#define NW_DEF_TCP_OPT_INT(get_sym, set_sym, field) \
+    NW_EXPORT NW_SWIFTCALL intptr_t get_sym(NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self) { \
+        nw_protocol_options_t o = nw_swift_ensure_tcp_opts(self); \
+        return o ? (intptr_t)o->field : 0; \
+    } \
+    NW_EXPORT NW_SWIFTCALL void set_sym(intptr_t val, NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self) { \
+        nw_protocol_options_t o = nw_swift_ensure_tcp_opts(self); \
+        if (o) o->field = (uint32_t)val; \
+    }
+
+NW_DEF_TCP_OPT_BOOL($s7Network13NWProtocolTCPC7OptionsC02noD0SbvgTj,
+                    $s7Network13NWProtocolTCPC7OptionsC02noD0SbvsTj, no_options)
+NW_DEF_TCP_OPT_BOOL($s7Network13NWProtocolTCPC7OptionsC15enableKeepaliveSbvgTj,
+                    $s7Network13NWProtocolTCPC7OptionsC15enableKeepaliveSbvsTj, enable_keepalive)
+NW_DEF_TCP_OPT_BOOL($s7Network13NWProtocolTCPC7OptionsC17retransmitFinDropSbvgTj,
+                    $s7Network13NWProtocolTCPC7OptionsC17retransmitFinDropSbvsTj, retransmit_fin_drop)
+NW_DEF_TCP_OPT_BOOL($s7Network13NWProtocolTCPC7OptionsC20disableAckStretchingSbvgTj,
+                    $s7Network13NWProtocolTCPC7OptionsC20disableAckStretchingSbvsTj, disable_ack_stretching)
+NW_DEF_TCP_OPT_BOOL($s7Network13NWProtocolTCPC7OptionsC6noPushSbvgTj,
+                    $s7Network13NWProtocolTCPC7OptionsC6noPushSbvsTj, no_push)
+NW_DEF_TCP_OPT_BOOL($s7Network13NWProtocolTCPC7OptionsC7noDelaySbvgTj,
+                    $s7Network13NWProtocolTCPC7OptionsC7noDelaySbvsTj, no_delay)
+
+NW_DEF_TCP_OPT_INT($s7Network13NWProtocolTCPC7OptionsC13keepaliveIdleSivgTj,
+                   $s7Network13NWProtocolTCPC7OptionsC13keepaliveIdleSivsTj, keepalive_idle_time)
+NW_DEF_TCP_OPT_INT($s7Network13NWProtocolTCPC7OptionsC14keepaliveCountSivgTj,
+                   $s7Network13NWProtocolTCPC7OptionsC14keepaliveCountSivsTj, keepalive_count)
+NW_DEF_TCP_OPT_INT($s7Network13NWProtocolTCPC7OptionsC17connectionTimeoutSivgTj,
+                   $s7Network13NWProtocolTCPC7OptionsC17connectionTimeoutSivsTj, connection_timeout)
+NW_DEF_TCP_OPT_INT($s7Network13NWProtocolTCPC7OptionsC17keepaliveIntervalSivgTj,
+                   $s7Network13NWProtocolTCPC7OptionsC17keepaliveIntervalSivsTj, keepalive_interval)
+NW_DEF_TCP_OPT_INT($s7Network13NWProtocolTCPC7OptionsC18connectionDropTimeSivgTj,
+                   $s7Network13NWProtocolTCPC7OptionsC18connectionDropTimeSivsTj, connection_drop_time)
+NW_DEF_TCP_OPT_INT($s7Network13NWProtocolTCPC7OptionsC18maximumSegmentSizeSivgTj,
+                   $s7Network13NWProtocolTCPC7OptionsC18maximumSegmentSizeSivsTj, maximum_segment_size)
+
+static nw_parameters_t nw_swift_ensure_params(nw_swift_heap_obj_t *self) {
+    if (!self) return NULL;
+    if (!nw_obj_is_valid(self->nw_handle, NW_KIND_PARAMETERS)) {
+        self->nw_handle = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL,
+                                                          NW_PARAMETERS_DEFAULT_CONFIGURATION);
+    }
+    return (nw_parameters_t)self->nw_handle;
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network12NWParametersC3tcpACvgZ(void) {
+    nw_parameters_t p = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL,
+                                                        NW_PARAMETERS_DEFAULT_CONFIGURATION);
+    return nw_swift_alloc_instance(&g_cls_parameters, p);
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network12NWParametersC3tls3tcpAcA13NWProtocolTLSC7OptionsCSg_AA0E3TCPCAHCtcfC(
+    nw_swift_heap_obj_t *tls_opts,
+    nw_swift_heap_obj_t *tcp_opts,
+    NW_SWIFT_CONTEXT void *cls_meta)
+{
+    (void)cls_meta;
+    nw_parameters_t p = nw_parameters_create();
+    if (p) {
+        if (tcp_opts && nw_obj_is_valid(tcp_opts->nw_handle, NW_KIND_PROTOCOL_OPTS)) {
+            nw_protocol_stack_set_transport_protocol(p->default_stack, (nw_protocol_options_t)tcp_opts->nw_handle);
+        }
+        if (tls_opts && nw_obj_is_valid(tls_opts->nw_handle, NW_KIND_PROTOCOL_OPTS)) {
+            nw_protocol_stack_prepend_application_protocol(p->default_stack, (nw_protocol_options_t)tls_opts->nw_handle);
+            p->tls_enabled = true;
+        }
+    }
+    return nw_swift_alloc_instance(&g_cls_parameters, p);
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWParametersC013includePeerToD0Sbvs(
+    bool val,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_parameters_set_include_peer_to_peer(nw_swift_ensure_params(self), val);
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWParametersC23allowLocalEndpointReuseSbvs(
+    bool val,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_parameters_set_reuse_local_address(nw_swift_ensure_params(self), val);
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWParametersC17requiredInterfaceAA11NWInterfaceVSgvs(
+    const nw_swift_val_t *iface_opt,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_parameters_t p = nw_swift_ensure_params(self);
+    if (!p) return;
+    if (iface_opt && iface_opt->valid_tag == NW_SWIFT_VALID_MAGIC) {
+        nw_interface_t iface = nw_interface_create_with_name("en0", (nw_interface_type_t)iface_opt->iface_type, 1u);
+        nw_parameters_require_interface(p, iface);
+        nw_release(iface);
+    } else {
+        nw_parameters_require_interface(p, NULL);
+    }
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWParametersC21requiredLocalEndpointAA10NWEndpointOSgvg(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    nw_parameters_t p = nw_swift_ensure_params(self);
+    nw_endpoint_t ep = p ? nw_parameters_copy_local_endpoint(p) : NULL;
+    if (!ep) {
+        out->valid_tag = 0ULL;
+        return;
+    }
+    out->valid_tag   = NW_SWIFT_VALID_MAGIC;
+    out->enum_tag    = 0u;
+    out->port_or_u16 = nw_endpoint_get_port(ep);
+    nw_strlcpy(out->str_buf, nw_endpoint_get_hostname(ep), sizeof(out->str_buf));
+    out->c_handle    = ep;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWParametersC21requiredLocalEndpointAA10NWEndpointOSgvs(
+    const nw_swift_val_t *ep_opt,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_parameters_t p = nw_swift_ensure_params(self);
+    if (!p) return;
+    if (ep_opt && ep_opt->valid_tag == NW_SWIFT_VALID_MAGIC) {
+        nw_endpoint_t ep = nw_obj_is_valid(ep_opt->c_handle, NW_KIND_ENDPOINT)
+                               ? (nw_endpoint_t)nw_retain(ep_opt->c_handle)
+                               : nw_endpoint_create_host_with_numeric_port(
+                                     ep_opt->str_buf[0] ? ep_opt->str_buf : "127.0.0.1",
+                                     ep_opt->port_or_u16);
+        nw_parameters_set_local_endpoint(p, ep);
+        nw_release(ep);
+    } else {
+        nw_parameters_set_local_endpoint(p, NULL);
+    }
+}
+
+/* --- Category E.5: NWConnection & Nested Types --- */
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network12NWConnectionC14ContentContextC14defaultMessageAEvgZ(void) {
+    return &g_swift_ctx_default_msg;
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network12NWConnectionC14ContentContextC12finalMessageAEvgZ(void) {
+    return &g_swift_ctx_final_msg;
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network12NWConnectionC2to5usingAcA10NWEndpointO_AA12NWParametersCtcfc(
+    const nw_swift_val_t *endpoint_val,
+    nw_swift_heap_obj_t *params_obj,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWConnection.init", "");
+    const char *host = (endpoint_val && endpoint_val->str_buf[0]) ? endpoint_val->str_buf : "127.0.0.1";
+    uint16_t port    = endpoint_val ? endpoint_val->port_or_u16 : 80u;
+    nw_endpoint_t ep = (endpoint_val && nw_obj_is_valid(endpoint_val->c_handle, NW_KIND_ENDPOINT))
+                           ? (nw_endpoint_t)nw_retain(endpoint_val->c_handle)
+                           : nw_endpoint_create_host_with_numeric_port(host, port);
+    nw_parameters_t params = params_obj ? nw_swift_ensure_params(params_obj) : NULL;
+    nw_connection_t conn   = nw_connection_create(ep, params);
+    nw_release(ep);
+    if (!self) {
+        self = nw_swift_alloc_instance(&g_cls_connection, conn);
+    } else {
+        self->nw_handle = conn;
+    }
+    if (self) {
+        self->aux_obj         = params_obj;
+        self->swift_state_tag = 0u; /* .setup */
+    }
+    return self;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC18stateUpdateHandleryAC5StateOcSgvs(
+    void *fn_ptr,
+    void *ctx_ptr,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!self) return;
+    self->state_cb_fn  = fn_ptr;
+    self->state_cb_ctx = ctx_ptr;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC17pathUpdateHandleryAA6NWPathVcSgvs(
+    void *fn_ptr,
+    void *ctx_ptr,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!self) return;
+    self->path_cb_fn  = fn_ptr;
+    self->path_cb_ctx = ctx_ptr;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC23betterPathUpdateHandlerySbcSgvs(
+    void *fn_ptr,
+    void *ctx_ptr,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!self) return;
+    self->better_cb_fn  = fn_ptr;
+    self->better_cb_ctx = ctx_ptr;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC5start5queueySo012OS_dispatch_D0C_tF(
+    dispatch_queue_t queue,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWConnection.start", "");
+    if (!self) return;
+    nw_connection_t c = (nw_connection_t)self->nw_handle;
+    if (c) {
+        nw_connection_set_queue(c, queue);
+        nw_connection_start(c);
+    }
+    self->swift_state_tag = 3u; /* .ready */
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC6cancelyyF(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWConnection.cancel", "");
+    if (!self) return;
+    if (self->nw_handle) {
+        nw_connection_cancel((nw_connection_t)self->nw_handle);
+    }
+    self->swift_state_tag = 5u; /* .cancelled */
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC5stateAC5StateOvg(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    out->enum_tag  = self ? self->swift_state_tag : 0u;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC11currentPathAA6NWPathVSgvg(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    nw_connection_t c = (self && nw_obj_is_valid(self->nw_handle, NW_KIND_CONNECTION))
+                            ? (nw_connection_t)self->nw_handle
+                            : NULL;
+    nw_path_t p = c ? nw_connection_copy_current_path(c) : nw_path_create_default();
+    if (!p) {
+        out->valid_tag = 0ULL;
+        return;
+    }
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    out->enum_tag  = (uint32_t)nw_path_get_status(p);
+    out->c_handle  = p;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC5batchyyyyXEF(
+    void *closure_fn,
+    void *closure_ctx,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    (void)self;
+    if (closure_fn) {
+        NW_SWIFTCALL void (*fn)(NW_SWIFT_CONTEXT void *) =
+            (NW_SWIFTCALL void (*)(NW_SWIFT_CONTEXT void *))closure_fn;
+        fn(closure_ctx);
+    }
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC4send7content0D7Context10isComplete10completiony10Foundation4DataVSg_AC07ContentE0CSbAC14SendCompletionOtF(
+    uint64_t data_w0,
+    uint64_t data_w1,
+    nw_swift_heap_obj_t *ctx_obj,
+    bool is_complete,
+    const nw_swift_val_t *send_completion,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWConnection.send", "");
+    (void)send_completion;
+    if (!self || !nw_obj_is_valid(self->nw_handle, NW_KIND_CONNECTION)) return;
+    nw_connection_t c = (nw_connection_t)self->nw_handle;
+    nw_content_context_t ctx = (ctx_obj && nw_obj_is_valid(ctx_obj->nw_handle, NW_KIND_CONTENT_CONTEXT))
+                                   ? (nw_content_context_t)ctx_obj->nw_handle
+                                   : NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT;
+    /* Optional<Data> sets word1 == 0xFFFFFFFFFFFFFFFF for .none on 64-bit Swift */
+    if (data_w1 != 0xFFFFFFFFFFFFFFFFULL) {
+        uint8_t tmp[512];
+        nw_swift_data_t d = { data_w0, data_w1 };
+        size_t n = nw_swift_extract_data(d, tmp, sizeof(tmp));
+        nw_connection_send_bytes(c, tmp, n < sizeof(tmp) ? n : sizeof(tmp), ctx, is_complete);
+    } else {
+        nw_connection_send_bytes(c, NULL, 0u, ctx, is_complete);
+    }
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC7receive23minimumIncompleteLength07maximumF010completionySi_Siy10Foundation4DataVSg_AC14ContentContextCSgSbAA7NWErrorOSgtctF(
+    intptr_t min_len,
+    intptr_t max_len,
+    void *comp_fn,
+    void *comp_ctx,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWConnection.receive", "");
+    (void)min_len;
+    (void)max_len;
+    (void)comp_fn;
+    (void)comp_ctx;
+    (void)self;
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network12NWConnectionC8metadata10definitionAA18NWProtocolMetadataCSgAA0E10DefinitionC_tF(
+    nw_swift_heap_obj_t *def_obj,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    (void)self;
+    nw_protocol_definition_t def = (def_obj && nw_obj_is_valid(def_obj->nw_handle, NW_KIND_PROTOCOL_DEF))
+                                       ? (nw_protocol_definition_t)def_obj->nw_handle
+                                       : &g_proto_def_tcp;
+    nw_protocol_metadata_t meta = nw_protocol_metadata_create_internal(def, false);
+    return nw_swift_alloc_instance(&g_cls_proto_meta, meta);
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network12NWConnectionC23startDataTransferReportAC07PendingdeF0CyF(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_connection_t c = self ? (nw_connection_t)self->nw_handle : NULL;
+    nw_data_transfer_report_t r = nw_connection_create_new_data_transfer_report(c);
+    return nw_swift_alloc_instance(&g_cls_pending_dtr, r);
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network12NWConnectionC26requestEstablishmentReport5queue10completionySo012OS_dispatch_F0C_yAC0dE0VSgctF(
+    dispatch_queue_t queue,
+    void *comp_fn,
+    void *comp_ctx,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    (void)queue;
+    (void)comp_fn;
+    (void)comp_ctx;
+    (void)self;
+}
+
+/* --- Category E.6: NWListener & Nested Types --- */
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network10NWListenerC5using2onAcA12NWParametersC_AA10NWEndpointO4PortVtKcfc(
+    nw_swift_heap_obj_t *params_obj,
+    const nw_swift_val_t *port_val,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self,
+    NW_SWIFT_ERROR void **swift_err)
+{
+    nw_log_msg("Swift.NWListener.init", "");
+    if (swift_err) *swift_err = NULL;
+    nw_parameters_t params = params_obj ? nw_swift_ensure_params(params_obj) : nw_parameters_create();
+    char port_buf[16];
+    uint16_t port = (port_val && port_val->valid_tag == NW_SWIFT_VALID_MAGIC) ? port_val->port_or_u16 : 0u;
+    nw_u32_to_dec(port, port_buf, sizeof(port_buf));
+    nw_listener_t listener = nw_listener_create_with_port(port ? port_buf : NULL, params);
+    if (!params_obj) nw_release(params);
+    if (!self) {
+        self = nw_swift_alloc_instance(&g_cls_listener, listener);
+    } else {
+        self->nw_handle = listener;
+    }
+    if (self) {
+        self->aux_obj         = params_obj ? params_obj : $s7Network12NWParametersC3tcpACvgZ();
+        self->swift_state_tag = 0u; /* .setup */
+        self->bound_port      = port;
+    }
+    return self;
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network10NWListenerC10parametersAA12NWParametersCvg(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (self && self->aux_obj) return (nw_swift_heap_obj_t *)self->aux_obj;
+    return $s7Network12NWParametersC3tcpACvgZ();
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWListenerC18stateUpdateHandleryAC5StateOcSgvs(
+    void *fn_ptr,
+    void *ctx_ptr,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!self) return;
+    self->state_cb_fn  = fn_ptr;
+    self->state_cb_ctx = ctx_ptr;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWListenerC20newConnectionHandleryAA12NWConnectionCcSgvs(
+    void *fn_ptr,
+    void *ctx_ptr,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!self) return;
+    self->conn_cb_fn  = fn_ptr;
+    self->conn_cb_ctx = ctx_ptr;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWListenerC4portAA10NWEndpointO4PortVSgvg(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    uint16_t p = 0u;
+    if (self && nw_obj_is_valid(self->nw_handle, NW_KIND_LISTENER)) {
+        p = nw_listener_get_port((nw_listener_t)self->nw_handle);
+    }
+    if (p == 0u && self) p = self->bound_port;
+    if (p == 0u) {
+        out->valid_tag = 0ULL;
+        return;
+    }
+    out->valid_tag   = NW_SWIFT_VALID_MAGIC;
+    out->port_or_u16 = p;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWListenerC5start5queueySo012OS_dispatch_D0C_tF(
+    dispatch_queue_t queue,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWListener.start", "");
+    if (!self) return;
+    nw_listener_t l = (nw_listener_t)self->nw_handle;
+    if (l) {
+        nw_listener_set_queue(l, queue);
+        nw_listener_start(l);
+        self->bound_port = nw_listener_get_port(l);
+    }
+    self->swift_state_tag = 2u; /* .ready */
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWListenerC6cancelyyF(
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    nw_log_msg("Swift.NWListener.cancel", "");
+    if (!self) return;
+    if (self->nw_handle) {
+        nw_listener_cancel((nw_listener_t)self->nw_handle);
+    }
+    self->swift_state_tag = 4u; /* .cancelled */
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWListenerC7ServiceV4name4type6domain9txtRecordAESSSg_SSAJ10Foundation4DataVSgtcfC(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    uint64_t name_w0,
+    uint64_t name_w1,
+    uint64_t type_w0,
+    uint64_t type_w1)
+{
+    (void)name_w0; (void)name_w1;
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    nw_swift_string_t ts = { type_w0, type_w1 };
+    nw_swift_extract_string(ts, out->str_buf, sizeof(out->str_buf));
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network10NWListenerC7serviceAC7ServiceVSgvs(
+    const nw_swift_val_t *svc_opt,
+    NW_SWIFT_CONTEXT nw_swift_heap_obj_t *self)
+{
+    if (self && svc_opt) {
+        nw_memcpy(&self->embedded_val, svc_opt, sizeof(nw_swift_val_t));
+    }
+}
+
+/* --- Category E.7: Swift 6 Structured Network Types (TCP, Builders, Channel, Listener) --- */
+
+NW_EXPORT NW_SWIFTCALL void $s7Network3TCPVACycfC(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    out->c_handle  = nw_tcp_create_options();
+}
+
+NW_EXPORT NW_SWIFTCALL bool $s7Network3TCPV8MetadataV11endOfStreamSbvg(
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    return (self && self->err_code != 0);
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network20ProtocolStackBuilderV10buildBlockyx_q_q_Qptx_q_q_QptFZ(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network19NWParametersBuilderV10parametersyACyxq_q_Qp_QPGx_q_q_QptyXEFZ(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out)
+{
+    if (!out) return;
+    nw_memset(out, 0, sizeof(*out));
+    out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    out->c_handle  = nw_parameters_create();
+}
+
+NW_EXPORT NW_SWIFTCALL void $s7Network20NWParametersProviderPAAE13localEndpointyxAA10NWEndpointOSgF(
+    NW_SWIFT_INDIRECT nw_swift_val_t *out,
+    const nw_swift_val_t *ep_opt,
+    NW_SWIFT_CONTEXT const nw_swift_val_t *self)
+{
+    if (!out) return;
+    if (self) {
+        nw_vwt_init_with_copy(out, (void *)self, NULL);
+    } else {
+        nw_memset(out, 0, sizeof(*out));
+        out->valid_tag = NW_SWIFT_VALID_MAGIC;
+    }
+    (void)ep_opt;
+}
+
+NW_EXPORT NW_SWIFTCALL nw_swift_heap_obj_t *$s7Network0A8ListenerC3for5usingACyxGAA0B8Provider_pSg_AA19NWParametersBuilderVyxyQPGtKcfC(
+    void *provider_ptr,
+    void *builder_ptr,
+    NW_SWIFT_CONTEXT void *cls_meta,
+    NW_SWIFT_ERROR void **swift_err)
+{
+    (void)provider_ptr;
+    (void)builder_ptr;
+    (void)cls_meta;
+    if (swift_err) *swift_err = NULL;
+    nw_listener_t l = nw_listener_create(NULL);
+    return nw_swift_alloc_instance(&g_cls_net_listener, l);
+}
+
+/* Swift async entry points imported by IDEIntelligenceAgents */
+NW_EXPORT void $s7Network0A7ChannelCA2A14StreamProtocolRzrlE4send_05endOfC08metadatayqd___SbSayAA18NWProtocolMetadataCGyXEtYaK10Foundation04DataD0Rd__lF(void) {
+    nw_log_msg("Swift.NetworkChannel.send", "");
+}
+
+NW_EXPORT void $s7Network0A7ChannelCA2A14StreamProtocolRzrlE7receive7atLeast0F4Most10Foundation4DataV7content_8MetadataQz8metadatatSi_SitYaKF(void) {
+    nw_log_msg("Swift.NetworkChannel.receive", "");
+}
+
+NW_EXPORT void $s7Network0A8ListenerCA2A05OneToC8ProtocolRzrlE3runyyyAA0A10ConnectionCyxGYaYbKYAcYaKF(void) {
+    nw_log_msg("Swift.NetworkListener.run", "");
+}
