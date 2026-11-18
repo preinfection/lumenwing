@@ -20,6 +20,8 @@ audit=importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
 PAGE=4096; MAX_MEMORY=256*1024*1024
 # Separate from dyld handles, bundled image slides, stack and Mach bootstrap data.
 GUEST_HEAP=0x540000000000
+WARM_FRAMEWORKS=os.environ.setdefault('MACRUN_WARM_FRAMEWORKS','1') not in ('0','false','False','')
+if WARM_FRAMEWORKS: import framework_warm_load; framework_warm_load.ensure_started()
 
 class ExecutionBlocked(ValueError):
     def __init__(self,message,result):

@@ -17,7 +17,14 @@ ADD="${MACRUN_DARLING_ADD:-/root/macrun-darling-additions}"
 WIN="${MACRUN_DARLING_WIN:-/mnt/c/Users/ekfb2/projects/macrun/wsl/darling-additions}"
 
 NOBUILD=
-[ "$1" = "--no-build" ] && { NOBUILD=1; shift; }
+MANIFEST_ONLY=
+while [[ "$1" == --* ]]; do
+  case "$1" in
+    --no-build) NOBUILD=1; shift ;;
+    --manifest-only) MANIFEST_ONLY=1; NOBUILD=1; shift ;;
+    *) break ;;
+  esac
+done
 COMPONENTS=("$@")
 [ ${#COMPONENTS[@]} -eq 0 ] && COMPONENTS=(AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit)
 
@@ -26,6 +33,113 @@ rm -rf "$ADD"; mkdir -p "$ADD"
 (cd "$WIN" && find . -type f) | while read -r f; do
   mkdir -p "$ADD/$(dirname "$f")"; sed 's/\r$//' "$WIN/$f" > "$ADD/$f"
 done
+
+emit_manifest() {
+  python3 - "$ADD" "$INST" "$WIN" "${COMPONENTS[@]}" <<'PY'
+import json, os, re, sys, time
+from pathlib import Path
+
+add_dir = Path(sys.argv[1])
+inst_dir = Path(sys.argv[2])
+win_dir = Path(sys.argv[3])
+components = sys.argv[4:]
+
+TARGETS = {
+    'AE': ('src/frameworks/CoreServices/src/AE/AE', None, '/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/AE.framework/Versions/A/AE'),
+    'libcompression': ('src/libcompression/libcompression.dylib', 'usr/lib/libcompression.dylib', '/usr/lib/libcompression.dylib'),
+    'libtrace': ('src/external/libtrace/libsystem_trace.dylib', 'usr/lib/system/libsystem_trace.dylib', '/usr/lib/system/libsystem_trace.dylib'),
+    'AppKit': ('src/external/cocotron/AppKit/AppKit', None, '/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit'),
+    'Onyx2D': ('src/external/cocotron/Onyx2D/Onyx2D', None, '/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics'),
+    'CarbonCore': ('src/frameworks/CoreServices/src/CarbonCore/CarbonCore', None, '/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/CarbonCore'),
+    'CoreGraphics': ('src/external/cocotron/CoreGraphics/CoreGraphics', None, '/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics'),
+    'QuartzCore': ('src/external/cocotron/QuartzCore/QuartzCore', None, '/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore'),
+    'CoreFoundation': ('src/external/corefoundation/CoreFoundation', None, '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'),
+    'HIToolbox': ('src/frameworks/Carbon/HIToolbox/HIToolbox', None, '/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox'),
+    'HIServices': ('src/frameworks/ApplicationServices/HIServices/HIServices', None, '/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices'),
+    'ServiceManagement': ('src/frameworks/ServiceManagement/ServiceManagement', None, '/System/Library/Frameworks/ServiceManagement.framework/Versions/A/ServiceManagement'),
+    'Foundation': ('src/external/foundation/Foundation', None, '/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation'),
+    'CFNetwork': ('src/external/cfnetwork/src/CFNetwork', None, '/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork'),
+    'xar': ('src/external/xar/libxar.1.dylib', None, '/usr/lib/libxar.1.dylib'),
+    'corecrypto': ('src/external/corecrypto/libcorecrypto.dylib', None, '/usr/lib/system/libcorecrypto.dylib'),
+    'CloudKit': ('src/frameworks/CloudKit/CloudKit', None, '/System/Library/Frameworks/CloudKit.framework/Versions/A/CloudKit'),
+}
+
+C_FUNC_RE = re.compile(r'^(?:extern\s+(?:"C"\s+)?)?(?:[A-Za-z_][A-Za-z0-9_\s\*]*?\s+)\*?([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{', re.M)
+OBJC_IMPL_RE = re.compile(r'^@implementation\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([A-Za-z_][A-Za-z0-9_]*)\))?', re.M)
+CONST_RE = re.compile(r'^(?:const\s+)?(?:NSString|CFStringRef|CATransform3D)[A-Za-z0-9_\s\*]*\b([A-Za-z_][A-Za-z0-9_]*)\s*=', re.M)
+SKIP_NAMES = {'if', 'while', 'for', 'switch', 'sizeof', 'return', 'static'}
+
+
+def find_installed(name, explicit_rel):
+    if explicit_rel:
+        cand = inst_dir / explicit_rel
+        return str(cand) if cand.is_file() else None
+    if not inst_dir.is_dir():
+        return None
+    for root, dirs, files in os.walk(inst_dir):
+        if '/Headers' in root:
+            continue
+        if name in files:
+            cand = Path(root) / name
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
+stubs = []
+for comp in components:
+    comp_dir = add_dir / comp
+    files = sorted(str(p.relative_to(add_dir)).replace('\\', '/') for p in comp_dir.rglob('*') if p.is_file()) if comp_dir.is_dir() else []
+    syms = set()
+    for rel in files:
+        p = add_dir / rel
+        if p.suffix not in ('.c', '.cpp', '.m', '.mm'):
+            continue
+        text = p.read_text(encoding='utf-8', errors='replace')
+        for m in C_FUNC_RE.finditer(text):
+            line_start = text.rfind('\n', 0, m.start()) + 1
+            prefix = text[line_start:m.start()]
+            fn = m.group(1)
+            if fn not in SKIP_NAMES and 'static ' not in prefix:
+                syms.add('_' + fn)
+        for m in OBJC_IMPL_RE.finditer(text):
+            cls, cat = m.group(1), m.group(2)
+            if not cat:
+                syms.add(f'_OBJC_CLASS_$_{cls}')
+                syms.add(f'_OBJC_METACLASS_$_{cls}')
+        for m in CONST_RE.finditer(text):
+            line_start = text.rfind('\n', 0, m.start()) + 1
+            if 'static ' not in text[line_start:m.start()]:
+                syms.add('_' + m.group(1))
+    build_out, explicit_rel, macos_name = TARGETS.get(comp, ('', None, ''))
+    leaf = os.path.basename(build_out) if build_out else comp
+    installed = find_installed(leaf, explicit_rel)
+    stubs.append(dict(
+        component=comp,
+        files=files,
+        build_output=build_out,
+        install_path=installed,
+        macos_install_name=macos_name,
+        symbols=sorted(syms),
+    ))
+
+manifest = dict(
+    version=1,
+    generated_at=time.time(),
+    additions_dir=str(add_dir),
+    source_dir=str(win_dir),
+    install_root=str(inst_dir),
+    components=components,
+    stubs=stubs,
+)
+(add_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+PY
+}
+
+if [ -n "$MANIFEST_ONLY" ]; then
+  emit_manifest
+  exit 0
+fi
 
 backup() { [ -e "$1.macrun-orig" ] || cp -a "$1" "$1.macrun-orig"; }
 # put file $1 into directory $2
@@ -253,6 +367,7 @@ PY
 done
 
 echo "patched: ${COMPONENTS[*]}"
+emit_manifest
 [ -n "$NOBUILD" ] && exit 0
 
 cd $BUILD
@@ -268,3 +383,4 @@ for o in "${OUTPUTS[@]}"; do
   cp "$BUILD/$o" "$dest"
   echo "installed $name -> $dest"
 done
+emit_manifest
