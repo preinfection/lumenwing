@@ -219,7 +219,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,461,462,463,464,465,466,467,468,470,472,475,483,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,461,462,463,464,465,466,467,468,470,472,475,483,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -1270,6 +1270,28 @@ class MachVM:
             return descriptor,0
     def file_call_rest(self,number,args,event):
         if number in (154,415,201,95,408,131,124,139,15,138,123,16):return self.writable_call(number,args)
+        if number in (242,245,249): # fsctl(path,cmd,data,options), ffsctl(fd,cmd,data,options), fsctlat(dirfd,path,cmd,data,options), xnu vfs_syscalls.c fsctl_internal.
+            base=1 if number==249 else 0
+            cmd,udata,options=args[base+1]&0xffffffff,args[base+2],args[base+3]&0xffffffff
+            event.update(command=hex(cmd),options=hex(options))
+            if number==245:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                if entry.get('pipe') or entry.get('kqueue'):return 0,25 # ENOTTY
+            else:
+                if cmd==0x80046820:return 0,22 # FSIOC_FD_ONLY_OPEN_ONCE via path is EINVAL.
+                raw_path=self.c_string(args[base])
+                path,error=self.at_path(args[0]&0xffffffff,raw_path) if number==249 else (raw_path,0)
+                if error:return 0,error
+                event.update(path=path)
+                if self.host_path(path) is None and (not (options&1) or self.link_at(path) is None):return 0,2
+            size=(cmd>>16)&0x1fff
+            if size>8192:return 0,22 # IOCPARM_MAX
+            if (cmd&0x80000000) and size:
+                try:bytes(self.read(udata,size))
+                except (ValueError,UcError):return 0,14
+            if cmd==0x80044101:return 0,0 # FSIOC_SYNC_VOLUME
+            return 0,25 # ENOTTY: err_ioctl on a non-APFS/HFS volume.
         if number in (221,229,524): # setattrlist(path,alist,buf,size,options), fsetattrlist(fd,...), setattrlistat(dirfd,path,alist,buf,size,options), xnu vfs_attrlist.c.
             base=1 if number==524 else 0
             alist_ptr,buf_ptr,buf_size,options=args[base+1],args[base+2],args[base+3],args[base+4]&0xffffffff
