@@ -572,10 +572,10 @@ class TestAIRTranslateE2E(unittest.TestCase):
             print(line)
 
         self.assertEqual(libs_non_empty, 29)
-        self.assertGreaterEqual(libs_with_any_pass, 28)
-        self.assertGreaterEqual(libs_first_entry_pass, 20)
-        self.assertGreaterEqual(sampled_passed, 310)
-        self.assertGreaterEqual(shader_pct, 55.0)
+        self.assertEqual(libs_with_any_pass, 29)
+        self.assertGreaterEqual(libs_first_entry_pass, 26)
+        self.assertGreaterEqual(sampled_passed, 470)
+        self.assertGreaterEqual(shader_pct, 84.0)
 
     def test_real_xcode_27_2_shaders_translate_and_validate_if_readable(self) -> None:
         xcode_lib = Path(
