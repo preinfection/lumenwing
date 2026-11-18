@@ -339,3 +339,22 @@ EOF
 gcc -Wno-deprecated -O1 -I"$TMP/inc" "$TMP/stubs_test.c" -lm -lpthread -o "$TMP/stubs_test"
 "$TMP/stubs_test"
 echo "STEP4_OK"
+
+# Standalone ELF gap libraries must not replace Darling's Mach-O libraries.
+# The no-build option must also skip their Makefiles entirely.
+GAP="$TMP/gaps/CoreFoundation"
+mkdir -p "$GAP"
+cat > "$GAP/Makefile" <<'EOF'
+all:
+	printf 'standalone fixture' > libcf_additions.so
+EOF
+SENTINEL="$INST/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+mkdir -p "$(dirname "$SENTINEL")"
+printf 'existing Darling framework' > "$SENTINEL"
+MACRUN_GAP_STUBS="$TMP/gaps" bash "$REPO/wsl/apply-darling-additions.sh" --no-build gap:CoreFoundation
+[ ! -f "$GAP/libcf_additions.so" ]
+[ "$(cat "$SENTINEL")" = 'existing Darling framework' ]
+MACRUN_GAP_STUBS="$TMP/gaps" bash "$REPO/wsl/apply-darling-additions.sh" gap:CoreFoundation
+[ "$(cat "$ADD/gap-stubs/CoreFoundation/libcf_additions.so")" = 'standalone fixture' ]
+[ "$(cat "$SENTINEL")" = 'existing Darling framework' ]
+echo "STEP5_OK"

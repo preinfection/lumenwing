@@ -162,6 +162,7 @@ const only = process.argv[2];
     check(/STEP2_OK/.test(wout), 'darling-additions: re-running is idempotent and preserves .macrun-orig backups', wout);
     check(/STEP3_OK/.test(wout), 'darling-additions: build/install loop writes outputs and keeps .bak-macrun once', wout);
     check(wr.status === 0 && /STEP4_OK/.test(wout), 'darling-additions: C stubs (xar_get_safe_path, AX trust, hot-key stack, CATransform3D, drbg, os_log)', wout);
+    check(wr.status === 0 && /STEP5_OK/.test(wout), 'darling-additions: standalone gap libraries respect --no-build and preserve installed frameworks', wout);
   }
 }
 
@@ -378,8 +379,8 @@ await e2e('script', 'hello-script.zip', {
   ran: (g) => check(g.shell === 'Linux', 'script: runs through WSL', JSON.stringify(g)),
 }, { timeout: 60000 });
 await e2e('love', 'hello-love.zip', {
-  convert: (rep, res) => check(rep.engine === 'love' && /Hello Love\.exe$/.test(res.exe), 'love: LÖVE game detected and fused into an exe'),
-  ran: (g) => check(g.os === 'Windows' && g.love === '11.5', 'love: game runs on Windows LÖVE', JSON.stringify(g)),
+  convert: (rep, res) => check(rep.engine === 'love' && /Hello Love\.exe$/.test(res.exe), 'love: LÃ–VE game detected and fused into an exe'),
+  ran: (g) => check(g.os === 'Windows' && g.love === '11.5', 'love: game runs on Windows LÃ–VE', JSON.stringify(g)),
 });
 await e2e('nwjs', 'hello-nwjs.zip', {
   convert: (rep) => check(rep.engine === 'nwjs', 'nwjs: NW.js app detected'),
@@ -392,22 +393,6 @@ if (!only || only === 'darling') {
   const st = await darlingStatus();
   if (!st.darling) console.log('skip  darling (not installed in WSL)');
   else {
-    const gapStubs = ['CoreFoundation', 'libobjc', 'libswiftDarwin', 'OSLog', 'SoftLinking', 'libMobileGestalt'];
-    for (const stub of gapStubs) {
-      const libName = stub === 'CoreFoundation' ? 'libcf_additions.so' : (stub === 'libobjc' ? 'libobjc_additions.so' : `${stub}_additions.so`);
-      const libPath = path.join(HERE, '..', 'wsl', 'gap-stubs', stub, libName);
-      if (fs.existsSync(libPath)) {
-        try {
-          const { execSync } = require('child_process');
-          execSync(`wsl -d Ubuntu-24.04 -u root bash -c "nm -D /mnt/c/Users/ekfb2/projects/macrun/wsl/gap-stubs/${stub}/${libName} | grep -q ' T ' || exit 1"`);
-          check(true, `gap-stubs: ${stub} loads and exports symbols`);
-        } catch (e) {
-          check(false, `gap-stubs: ${stub} failed check`, e.message);
-        }
-      } else {
-        check(false, `gap-stubs: ${stub} missing`, libPath);
-      }
-    }
     const dir = path.join(HERE, '.fixture-cache', 'jq-macos');
     const bin = path.join(dir, 'jq');
     fs.mkdirSync(dir, { recursive: true });

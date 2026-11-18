@@ -8,8 +8,9 @@
 #   components: AE AppKit CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox
 #               HIServices
 #               ServiceManagement Foundation CFNetwork xar corecrypto CloudKit
-#               CoreFoundation libobjc libswiftDarwin SoftLinking libMobileGestalt OSLog
-#               (default: all)
+#               (default: all existing Darling source additions)
+#   gap:<component> builds a standalone experimental gap library in the staging
+#   directory; it never replaces an installed Darling framework.
 set -e
 SRC="${MACRUN_DARLING_SRC:-/root/darling/src}"
 BUILD="${MACRUN_DARLING_BUILD:-/root/darling/build}"
@@ -28,7 +29,7 @@ while [[ "$1" == --* ]]; do
   esac
 done
 COMPONENTS=("$@")
-[ ${#COMPONENTS[@]} -eq 0 ] && COMPONENTS=(AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit libobjc libswiftDarwin SoftLinking libMobileGestalt OSLog)
+[ ${#COMPONENTS[@]} -eq 0 ] && COMPONENTS=(AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit)
 
 # fresh LF copy of the additions
 rm -rf "$ADD"; mkdir -p "$ADD"
@@ -364,36 +365,22 @@ PY
     include_once $d/CloudKit.m '#include "macrun-constants.m"'
     grep -rq 'CKCurrentUserDefaultName' $d/*.m || include_once $d/macrun-constants.m 'NSString* const CKCurrentUserDefaultName = @"__defaultOwner__";'
     want src/frameworks/CloudKit/CloudKit ;;
-  libobjc|CoreFoundation|libswiftDarwin|SoftLinking|libMobileGestalt|OSLog)
-    # The gap-stubs/ components are self-contained dylibs built from C/ObjC stubs.
-    # We build them via the Makefile in each subdir and install directly.
-    d="$GAP_STUBS/$c"
-    want_name="lib${c}_additions.so"
-    # Need to handle special names
-    [[ "$c" == "CoreFoundation" ]] && want_name="libcf_additions.so"
-    [[ "$c" == "libobjc" ]] && want_name="libobjc_additions.so"
-    [[ "$c" == "libMobileGestalt" ]] && want_name="libMobileGestalt_additions.so"
-    [[ "$c" == "OSLog" ]] && want_name="OSLog_additions.so"
-    [[ "$c" == "SoftLinking" ]] && want_name="SoftLinking_additions.so"
-
-    # Build it in-place using its Makefile
-    (cd "$d" && make -f Makefile)
-    
-    # Define install destination
-    case $c in
-        CoreFoundation) dest="$INST/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" ;;
-        libobjc) dest="$INST/usr/lib/libobjc.A.dylib" ;;
-        libswiftDarwin) dest="$INST/usr/lib/swift/libswiftDarwin.dylib" ;;
-        SoftLinking) dest="$INST/System/Library/PrivateFrameworks/SoftLinking.framework/Versions/A/SoftLinking" ;;
-        libMobileGestalt) dest="$INST/usr/lib/libMobileGestalt.dylib" ;;
-        OSLog) dest="$INST/usr/lib/system/libsystem_trace.dylib" ;;
-    esac
-    
-    [ -z "$dest" ] && { echo "!! unknown gap-stub $c"; exit 1; }
-    backup "$dest"
-    cp "$d/$want_name" "$dest"
-    echo "installed $want_name -> $dest"
-    # No build/ninja for these - they are already built
+  gap:*|libobjc|libswiftDarwin|SoftLinking|libMobileGestalt|OSLog)
+    gap_component="${c#gap:}"
+    [[ "$gap_component" =~ ^[A-Za-z0-9_]+$ ]] || { echo "invalid gap component $c"; exit 1; }
+    d="$GAP_STUBS/$gap_component"
+    [ -f "$d/Makefile" ] || { echo "unknown gap component $gap_component"; exit 1; }
+    if [ -n "$NOBUILD" ]; then
+      echo "skipped standalone gap build: $gap_component (--no-build)"
+      continue
+    fi
+    make -C "$d" all
+    stage="$ADD/gap-stubs/$gap_component"
+    mkdir -p "$stage"
+    while IFS= read -r -d '' library; do
+      cp "$library" "$stage/$(basename "$library")"
+    done < <(find "$d" -maxdepth 2 -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
+    echo "staged standalone gap library: $gap_component -> $stage"
     ;;
   *) echo "unknown component $c"; exit 1 ;;
   esac
@@ -403,8 +390,10 @@ echo "patched: ${COMPONENTS[*]}"
 emit_manifest
 [ -n "$NOBUILD" ] && exit 0
 
-cd $BUILD
-ninja -k 0 -j"${MACRUN_BUILD_JOBS:-2}" "${OUTPUTS[@]}"
+if [ ${#OUTPUTS[@]} -gt 0 ]; then
+  cd "$BUILD"
+  ninja -k 0 -j"${MACRUN_BUILD_JOBS:-2}" "${OUTPUTS[@]}"
+fi
 
 # install each output over the copy Darling uses (backup once)
 for o in "${OUTPUTS[@]}"; do
