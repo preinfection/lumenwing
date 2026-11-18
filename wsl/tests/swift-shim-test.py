@@ -1647,6 +1647,93 @@ int main(void) {
             self.assertEqual(len(outputs['emulated']), 19)
             self.assertEqual(outputs['thunked'], outputs['emulated'])
 
+    def test_19_shim_introspection_arena_pointer_and_header_decode(self):
+        from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_PROT_READ, UC_PROT_WRITE
+        from arm64_swift_shim import install_swift_shim
+        uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        meta_va = 0x7200000000
+        uc.mem_map(meta_va, 0x4000, UC_PROT_READ | UC_PROT_WRITE)
+        shim = install_swift_shim(uc)
+        try:
+            self.assertEqual(shim.intercepted_symbol_count(), 14)
+            self.assertTrue(shim.is_symbol_thunked('swift_allocObject'))
+            self.assertTrue(shim.is_symbol_thunked('_swift_release'))
+            self.assertIsNotNone(shim.lookup_symbol_address('_swift_retain'))
+
+            obj = shim.alloc_object(meta_va + 16, 48, 7)
+            self.assertTrue(shim.is_arena_pointer(obj))
+            self.assertFalse(shim.is_arena_pointer(meta_va))
+
+            hdr = shim.read_heap_object_header(obj)
+            self.assertIsNotNone(hdr)
+            self.assertEqual(hdr.metadata, meta_va + 16)
+            self.assertEqual(hdr.ref_counts.strong_count, 1)
+
+            shim.retain(obj)
+            hdr2 = shim.read_heap_object_header(obj)
+            self.assertEqual(hdr2.ref_counts.strong_count, 2)
+            self.assertEqual(shim.active_arena_stats()['liveObjects'], 1)
+            shim.dealloc_object(obj, 48, 7)
+            self.assertEqual(shim.active_arena_stats()['liveObjects'], 0)
+        finally:
+            shim.close()
+
+    def test_20_oversized_allocation_and_64byte_alignment(self):
+        from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_PROT_READ, UC_PROT_WRITE
+        from arm64_swift_shim import install_swift_shim
+        uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        meta_va = 0x7300000000
+        uc.mem_map(meta_va, 0x4000, UC_PROT_READ | UC_PROT_WRITE)
+        shim = install_swift_shim(uc)
+        try:
+            # >1024B bypasses segregated 16B bins and uses direct aligned bump allocation
+            big = shim.alloc_object(meta_va + 16, 4096, 63)
+            self.assertEqual(big & 63, 0)
+            self.assertTrue(shim.is_arena_pointer(big))
+            shim.dealloc_object(big, 4096, 63)
+            self.assertEqual(shim.active_arena_stats()['liveObjects'], 0)
+        finally:
+            shim.close()
+
+    def test_21_swift_call_abi_pack_call_and_stack_spill(self):
+        from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_PROT_READ, UC_PROT_WRITE
+        from swift_abi import SwiftCallABI
+        uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        stack_base = 0x7400000000
+        uc.mem_map(stack_base, 0x10000, UC_PROT_READ | UC_PROT_WRITE)
+        abi = SwiftCallABI(uc)
+        uc.reg_write(abi.REG_SP, stack_base + 0x8000)
+        args = [10 + i for i in range(10)]
+        abi.pack_call(
+            args,
+            swiftself=0x1111,
+            swifterror=0x2222,
+            swiftasync=0x3333,
+            indirect_result=0x4444,
+        )
+        self.assertEqual(list(abi.read_args(10)), args)
+        self.assertEqual(abi.read_swiftself(), 0x1111)
+        self.assertEqual(abi.read_swifterror(), 0x2222)
+        self.assertEqual(abi.read_swiftasync(), 0x3333)
+        self.assertEqual(abi.read_indirect_result(), 0x4444)
+        abi.write_return_words((0xAA, 0xBB, 0xCC, 0xDD))
+        self.assertEqual(abi.read_return_words(4), (0xAA, 0xBB, 0xCC, 0xDD))
+
+    def test_22_env_disable_flag_skips_registration(self):
+        import arm64_swift_shim
+        old_env = os.environ.get('MACRUN_SWIFT_SHIM')
+        old_flag = arm64_swift_shim._BRIDGE_HOOK_INSTALLED
+        try:
+            os.environ['MACRUN_SWIFT_SHIM'] = '0'
+            arm64_swift_shim._BRIDGE_HOOK_INSTALLED = False
+            self.assertFalse(arm64_swift_shim.register_swift_thunks())
+        finally:
+            arm64_swift_shim._BRIDGE_HOOK_INSTALLED = old_flag
+            if old_env is None:
+                os.environ.pop('MACRUN_SWIFT_SHIM', None)
+            else:
+                os.environ['MACRUN_SWIFT_SHIM'] = old_env
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
