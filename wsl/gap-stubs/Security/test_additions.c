@@ -35,6 +35,11 @@ int main(void) {
     assert(der != NULL && sec_stub_cfdata_length(der) > 40);
     assert(sec_stub_cfdata_bytes(der)[0] == 0x30); /* ASN.1 SEQUENCE */
 
+    SecCertificateRef reimported = SecCertificateCreateWithData(NULL, der);
+    assert(reimported != NULL);
+    sec_stub_cfrelease(reimported);
+    assert(SecCertificateCreateWithData(NULL, NULL) == NULL);
+
     CFDataRef got_serial = SecCertificateCopySerialNumberData(self_cert, NULL);
     assert(sec_stub_cfdata_length(got_serial) == 6);
     assert(memcmp(sec_stub_cfdata_bytes(got_serial), custom_serial, 6) == 0);
@@ -49,11 +54,22 @@ int main(void) {
         issuer, (CFArrayRef)subj, leaf_pub, params, &err);
     assert(leaf_cert != NULL && err == NULL);
 
-    /* 4. External Developer Optional Expiry Policy */
+    /* 4. External Developer Optional Expiry & BasicX509 Policies + SecIdentityCopy* */
     SecPolicyRef pol = SecPolicyCreateAppleExternalDeveloperOptionalExpiry();
     assert(pol != NULL);
     CFDictionaryRef pol_props = SecPolicyCopyProperties(pol);
     assert(pol_props != NULL);
+
+    SecPolicyRef x509_pol = SecPolicyCreateBasicX509();
+    assert(x509_pol != NULL);
+    sec_stub_cfrelease(x509_pol);
+
+    SecCertificateRef id_cert = NULL;
+    SecKeyRef id_key = NULL;
+    assert(SecIdentityCopyCertificate(issuer, &id_cert) == 0 && id_cert != NULL);
+    assert(SecIdentityCopyPrivateKey(issuer, &id_key) == 0 && id_key == key);
+    sec_stub_cfrelease(id_cert);
+    sec_stub_cfrelease(id_key);
 
     /* 5. SecTransform sign + verify round-trip */
     const uint8_t msg[] = "preinfection made THIS.xcodeproj";
