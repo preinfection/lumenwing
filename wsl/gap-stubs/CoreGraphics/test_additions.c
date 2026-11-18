@@ -610,12 +610,12 @@ static int test_multithreaded_stress(void) {
     return 1;
 }
 
-static int test_all_343_xcode_symbols_dlsym(void) {
+static int test_all_348_xcode_symbols_dlsym(void) {
     void *lib = dlopen("./libCoreGraphics_additions.so", RTLD_NOW);
     CHECK(lib != NULL, "dlopen ./libCoreGraphics_additions.so");
 
     size_t count = sizeof(kExpectedMachOSymbols) / sizeof(kExpectedMachOSymbols[0]);
-    CHECK(count == 343, "exact 343 Xcode CoreGraphics gap symbols in manifest");
+    CHECK(count == 348, "exact 348 Xcode + Developer + SystemResources CoreGraphics gap symbols");
 
     for (size_t i = 0; i < count; ++i) {
         const char *macho_sym = kExpectedMachOSymbols[i];
@@ -738,6 +738,156 @@ static int test_stderr_diagnostic_logging(void) {
     return 1;
 }
 
+static int test_colorspace_hdr_linear_and_headroom(void) {
+    CGColorSpaceRef p3 = CGColorSpaceCreateWithID(5);
+    CGColorSpaceRef lin_p3 = CGColorSpaceCreateLinearized(p3);
+    CGColorSpaceRef ext_lin_p3 = CGColorSpaceCreateExtendedLinearized(p3);
+    CGColorSpaceRef hlg_p3 = CGColorSpaceCreateHLGBased(p3);
+    CGColorSpaceRef pq_p3 = CGColorSpaceCreatePQBased(p3);
+    CGColorSpaceRef cloned = CGColorSpaceClone(p3);
+
+    CHECK(lin_p3 != NULL && !CGColorSpaceUsesExtendedRange(lin_p3), "linearized P3");
+    CHECK(ext_lin_p3 != NULL && CGColorSpaceUsesExtendedRange(ext_lin_p3), "extended linearized P3");
+    CHECK(hlg_p3 != NULL && CGColorSpaceIsHLGBased(hlg_p3) && CGColorSpaceUsesITUR_2100TF(hlg_p3), "HLG P3 + 2100TF");
+    CHECK(pq_p3 != NULL && CGColorSpaceIsPQBased(pq_p3) && CGColorSpaceUsesITUR_2100TF(pq_p3), "PQ P3 + 2100TF");
+    CHECK(!CGColorSpaceUsesITUR_2100TF(p3) && !CGColorSpaceIsLabBased(p3), "SDR P3 not 2100TF or Lab");
+    CHECK(cloned != NULL && CGColorSpaceEqualToColorSpace(p3, cloned), "CGColorSpaceClone equal");
+
+    CFDictionaryRef gtc = CGColorSpaceCopyFlexGTCInfo(pq_p3);
+    CHECK(gtc != NULL && CGColorSpaceCopyFlexGTCInfo(p3) == NULL, "FlexGTCInfo only on HDR");
+    CGAdditionsRelease((void *)gtc);
+
+    CGColorRef def_col = CGColorSpaceCopyDefaultColor(p3);
+    CHECK(def_col != NULL && fabs(CGColorGetContentHeadroom(def_col) - 1.0f) < 1e-5, "SDR default color headroom 1.0");
+    CGColorRef hdr_col = CGColorCreateWithContentHeadroom(6.5f, ext_lin_p3, 2.0, 1.5, 0.5, 1.0);
+    CHECK(hdr_col != NULL && fabs(CGColorGetContentHeadroom(hdr_col) - 6.5f) < 1e-5, "HDR content headroom 6.5");
+
+    CGAdditionsRelease(hdr_col);
+    CGAdditionsRelease(def_col);
+    CGAdditionsRelease(cloned);
+    CGAdditionsRelease(pq_p3);
+    CGAdditionsRelease(hlg_p3);
+    CGAdditionsRelease(ext_lin_p3);
+    CGAdditionsRelease(lin_p3);
+    CGAdditionsRelease(p3);
+    return 1;
+}
+
+static int test_context_edr_tonemapping_and_pdf_doc(void) {
+    CGContextRef ctx = CGAdditionsBitmapContextCreate(64, 64, NULL);
+    CHECK_NEAR(CGContextGetEDRTargetHeadroom(ctx), 1.0, 1e-6, "default EDR headroom 1.0");
+    CGContextSetEDRTargetHeadroom(ctx, 2.0f);
+    CHECK_NEAR(CGContextGetEDRTargetHeadroom(ctx), 2.0, 1e-6, "updated EDR headroom 2.0");
+
+    CGImageRef sdr_img = CGAdditionsImageCreate(16, 16, kCGImageAlphaPremultipliedLast, NULL);
+    CGImageRef hdr_img = CGImageCreateWithContentHeadroom(4.0f, sdr_img);
+    CHECK(hdr_img != NULL && fabs(CGImageGetContentHeadroom(hdr_img) - 4.0f) < 1e-5, "HDR image headroom 4.0");
+    CHECK(CGImageShouldToneMap(hdr_img) && !CGImageShouldToneMap(sdr_img), "CGImageShouldToneMap");
+    CHECK(CGImageContainsImageSpecificToneMappingMetadata(hdr_img), "tone mapping metadata flag");
+    CHECK(CGImageGetContentAverageLightLevel(hdr_img) > 100.0f, "average light level");
+    CHECK(CGContextDrawImageApplyingToneMapping(ctx, (CGRect){ { 0, 0 }, { 64, 64 } }, hdr_img, 1, NULL),
+          "CGContextDrawImageApplyingToneMapping");
+
+    CHECK(CGPDFDocumentGetOutline(NULL) == NULL, "PDF outline null safe");
+    CHECK(CGPDFDocumentGetAccessPermissions((CGPDFDocumentRef)0x1) == 0xFFFFFFFFU, "PDF permissions");
+    CHECK(CGPDFDocumentIsLinearized(NULL) == false, "PDF linearized false");
+
+    CGAdditionsRelease(hdr_img);
+    CGAdditionsRelease(sdr_img);
+    CGAdditionsRelease(ctx);
+    return 1;
+}
+
+static int test_image_hdr_and_path_decasteljau_boolean(void) {
+    CGImageRef rgba = CGAdditionsImageCreate(8, 8, kCGImageAlphaPremultipliedLast, NULL);
+    CGImageRef rgbx = CGAdditionsImageCreate(8, 8, kCGImageAlphaNoneSkipLast, NULL);
+    CHECK(CGImageHasAlpha(rgba) == true && CGImageHasAlpha(rgbx) == false, "CGImageHasAlpha");
+    CHECK(CGImageBackedByIOSurface(rgba) == false, "CGImageBackedByIOSurface default false");
+    CFStringRef ut = CGImageGetUtType(rgba);
+    CHECK(ut != NULL, "CGImageGetUtType");
+    CGAdditionsRelease((void *)ut);
+    CGAdditionsRelease(rgbx);
+    CGAdditionsRelease(rgba);
+
+    /* Rounded rect has 4 cubic Bezier corners -> De Casteljau flattening converts curves into >10 line segments */
+    CGPathRef rrect = CGPathCreateWithRoundedRect((CGRect){ { 0, 0 }, { 100, 80 } }, 20.0, 20.0, NULL);
+    CGPathRef flat = CGPathCreateCopyByFlattening(rrect, 0.25);
+    CHECK(flat != NULL && CGAdditionsPathGetElementCount(flat) > 20, "De Casteljau flattening subdivided curves");
+
+    CGPathRef rrect2 = CGPathCreateWithRoundedRect((CGRect){ { 200, 200 }, { 40, 40 } }, 0.0, 0.0, NULL);
+    CGPathRef united = CGPathCreateCopyByUnioningPath(rrect, rrect2, false);
+    CHECK(united != NULL && CGAdditionsPathGetElementCount(united) == 15, "unioned 2 subpaths (10 + 5)");
+
+    CFArrayRef comps = CGPathCreateSeparateComponents(united, false);
+    CHECK(comps != NULL, "CGPathCreateSeparateComponents");
+
+    CGMutablePathRef arc_p = CGAdditionsPathCreateMutable();
+    CGPathAddRelativeArc(arc_p, NULL, 50.0, 50.0, 25.0, 0.0, 3.14159265);
+    CHECK(CGAdditionsPathGetElementCount(arc_p) >= 5, "CGPathAddRelativeArc segments");
+
+    CGAdditionsRelease(arc_p);
+    CGAdditionsRelease((void *)comps);
+    CGAdditionsRelease((void *)united);
+    CGAdditionsRelease((void *)rrect2);
+    CGAdditionsRelease((void *)flat);
+    CGAdditionsRelease((void *)rrect);
+    return 1;
+}
+
+static int test_coredevice_displaymode_uuid_and_scroll(void) {
+    CHECK(kCGDisplayShowDuplicateLowResolutionModes != NULL, "kCGDisplayShowDuplicateLowResolutionModes");
+    CHECK(CGDisplayIsAsleep(1) == 0, "CGDisplayIsAsleep == 0");
+    CHECK(CGDisplayModeGetTypeID() != 0, "CGDisplayModeGetTypeID");
+
+    CGDisplayModeRef mode = CGAdditionsDisplayModeCreate(1512, 982, 3024, 1964, 120.0);
+    CHECK(mode != NULL, "CGAdditionsDisplayModeCreate");
+    CHECK(CGDisplayModeGetPixelHeight(mode) == 1964, "CGDisplayModeGetPixelHeight 1964");
+    CHECK(CGDisplayModeGetIOFlags(mode) == 0x07U, "CGDisplayModeGetIOFlags");
+    CHECK(CGDisplayModeGetIODisplayModeID(mode) == 1, "CGDisplayModeGetIODisplayModeID");
+    CHECK(CGDisplayModeIsUsableForDesktopGUI(mode) == true, "CGDisplayModeIsUsableForDesktopGUI");
+    CGAdditionsRelease(mode);
+
+    CFUUIDRef uuid = CGSCopyDisplayUUID(7);
+    CHECK(uuid != NULL && CGDisplayGetDisplayIDFromUUID(uuid) == 7U, "DisplayID <-> UUID lossless round-trip");
+    CGAdditionsRelease((void *)uuid);
+
+    CFDictionaryRef info = CGSCopyDisplayInfoDictionary(1);
+    CHECK(info != NULL, "CGSCopyDisplayInfoDictionary");
+    CGAdditionsRelease((void *)info);
+
+    CGEventRef scroll = CGEventCreateScrollWheelEvent2(NULL, 0, 2, -12, 4, 0);
+    CHECK(scroll != NULL, "CGEventCreateScrollWheelEvent2");
+    CGAdditionsRelease(scroll);
+    return 1;
+}
+
+static int test_cgs_window_levels_alpha_and_onscreen_lists(void) {
+    uint32_t ndisp = 0;
+    CGDirectDisplayID dlist[4] = { 0 };
+    CHECK(CGSGetNumberOfDisplays(&ndisp) == kCGErrorSuccess && ndisp == 1U, "CGSGetNumberOfDisplays == 1");
+    CHECK(CGSGetActiveDisplayList(4, dlist, &ndisp) == kCGErrorSuccess && dlist[0] == 1U, "CGSGetActiveDisplayList");
+
+    CHECK(CGSSetWindowLevel(1, 9, 25) == kCGErrorSuccess, "CGSSetWindowLevel 25");
+    int32_t wlvl = 0;
+    CHECK(CGSGetWindowLevel(1, 9, &wlvl) == kCGErrorSuccess && wlvl == 25, "CGSGetWindowLevel == 25");
+
+    CHECK(CGSSetWindowAlpha(1, 9, 0.75f) == kCGErrorSuccess, "CGSSetWindowAlpha 0.75");
+    float walpha = 0.0f;
+    CHECK(CGSGetWindowAlpha(1, 9, &walpha) == kCGErrorSuccess && fabs(walpha - 0.75f) < 1e-5,
+          "CGSGetWindowAlpha == 0.75");
+    CHECK(CGSSetWindowOpacity(1, 9, false) == kCGErrorSuccess, "CGSSetWindowOpacity");
+    CHECK(CGSFlushWindowContentRegion(1, 9, NULL) == kCGErrorSuccess, "CGSFlushWindowContentRegion");
+
+    int32_t wcnt = 0;
+    CGWindowID wids[16] = { 0 };
+    CHECK(CGSGetOnScreenWindowCount(1, 0, &wcnt) == kCGErrorSuccess && wcnt >= 1, "CGSGetOnScreenWindowCount");
+    CHECK(CGSGetOnScreenWindowList(1, 0, 16, wids, &wcnt) == kCGErrorSuccess && wids[0] == 9U,
+          "CGSGetOnScreenWindowList includes workspace window 9");
+    CHECK(CGSGetWorkspaceWindowList(1, 1, 16, wids, &wcnt) == kCGErrorSuccess && wcnt >= 1,
+          "CGSGetWorkspaceWindowList");
+    return 1;
+}
+
 int main(void) {
     printf("=== CoreGraphics Gap-Stub Test Suite ===\n");
     RUN_SUITE(test_logging_and_constants);
@@ -748,11 +898,16 @@ int main(void) {
     RUN_SUITE(test_display_cgs_windowserver);
     RUN_SUITE(test_swift_overlay_abi);
     RUN_SUITE(test_multithreaded_stress);
-    RUN_SUITE(test_all_343_xcode_symbols_dlsym);
+    RUN_SUITE(test_all_348_xcode_symbols_dlsym);
     RUN_SUITE(test_tcc_permissions_and_window_list);
     RUN_SUITE(test_display_queries_and_colorspace_caps);
     RUN_SUITE(test_pdf_tagged_structure_and_context_reset);
     RUN_SUITE(test_stderr_diagnostic_logging);
+    RUN_SUITE(test_colorspace_hdr_linear_and_headroom);
+    RUN_SUITE(test_context_edr_tonemapping_and_pdf_doc);
+    RUN_SUITE(test_image_hdr_and_path_decasteljau_boolean);
+    RUN_SUITE(test_coredevice_displaymode_uuid_and_scroll);
+    RUN_SUITE(test_cgs_window_levels_alpha_and_onscreen_lists);
     printf("----------------------------------------\n");
     printf("Suites passed: %d | Checks: %d total, %d failed\n",
            g_suites_passed, g_total_checks, g_failed_checks);

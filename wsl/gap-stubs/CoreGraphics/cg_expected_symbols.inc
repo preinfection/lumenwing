@@ -1,4 +1,4 @@
-/* Auto-generated from Xcode 27.2 Mach-O undefined CoreGraphics audit (343 symbols) */
+/* Auto-generated from 1,197 Xcode 27.2 + Developer + SystemResources Mach-Os (348 symbols) */
 static const char * const kExpectedMachOSymbols[] = {
     "_$sSo10CGColorRefa12CoreGraphicsE5clearABvgZ",
     "_$sSo12CGContextRefa12CoreGraphicsE4draw_2in2by7optionsSbSo07CGImageB0a_So6CGRectVSo13CGToneMappingVSo012CFDictionaryB0aSgtF",
@@ -102,6 +102,8 @@ static const char * const kExpectedMachOSymbols[] = {
     "_CGDirectDisplayCopyCurrentMetalDevice",
     "_CGDisplayCreateImage",
     "_CGDisplayCreateImageForRect",
+    "_CGDisplayIsAsleep",
+    "_CGDisplayModeGetPixelHeight",
     "_CGEventCopyIOHIDEvent",
     "_CGEventCreateNextEvent",
     "_CGEventSourceSetLocalEventsFilterDuringSuppressionState",
@@ -227,6 +229,8 @@ static const char * const kExpectedMachOSymbols[] = {
     "_CGSBoundingShapeRelease",
     "_CGSConnectionGetPID",
     "_CGSCopyDisplayColorSpace",
+    "_CGSCopyDisplayInfoDictionary",
+    "_CGSCopyDisplayUUID",
     "_CGSCopyManagedDisplays",
     "_CGSCopyRegisteredCursorImages",
     "_CGSCopySpaces",
@@ -328,6 +332,7 @@ static const char * const kExpectedMachOSymbols[] = {
     "_kCGColorSpaceITUR_709_PQ",
     "_kCGColorSpaceLinearDisplayP3",
     "_kCGColorSpaceLinearITUR_2020",
+    "_kCGDisplayShowDuplicateLowResolutionModes",
     "_kCGGradientInterpolatesPremultiplied",
     "_kCGImageBlockSingletonRequest",
     "_kCGImageWillDeallocate",

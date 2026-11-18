@@ -26,8 +26,10 @@ typedef struct CGSSpaceEntry {
 
 typedef struct CGSWindowEntry {
     bool              active;
+    bool              is_opaque;
     CGWindowID        wid;
     CGSConnectionID   owner_cid;
+    int32_t           level;
     CGRect            bounds;
     CGAffineTransform transform;
     float             alpha;
@@ -99,8 +101,10 @@ static void cg_cgs_ensure_init_locked(void) {
 
     /* Default primary workspace window #9 (1280x776) */
     g_windows[0].active = true;
+    g_windows[0].is_opaque = true;
     g_windows[0].wid = 9;
     g_windows[0].owner_cid = 1;
+    g_windows[0].level = 0;
     g_windows[0].bounds = (CGRect){ { 120.0, 80.0 }, { 1280.0, 776.0 } };
     g_windows[0].transform = cg_affine_identity();
     g_windows[0].alpha = 1.0f;
@@ -116,8 +120,10 @@ static CGSWindowEntry *cg_cgs_get_or_create_window_locked(CGSConnectionID cid, C
     for (size_t i = 0; i < 64; ++i) {
         if (!g_windows[i].active) {
             g_windows[i].active = true;
+            g_windows[i].is_opaque = true;
             g_windows[i].wid = wid;
             g_windows[i].owner_cid = cid ? cid : 1;
+            g_windows[i].level = 0;
             g_windows[i].bounds = (CGRect){ { 0.0, 0.0 }, { 1280.0, 800.0 } };
             g_windows[i].transform = cg_affine_identity();
             g_windows[i].alpha = 1.0f;
@@ -1366,3 +1372,293 @@ int CGDisplayUsesOpenGLAcceleration(CGDirectDisplayID display) {
     return 1;
 }
 CG_EXPORT(CGDisplayUsesOpenGLAcceleration);
+
+/* ============================================================================
+ * 6. Phase 7: CoreDeviceUtilities DisplayMode/UUID, ScrollWheel2 & CGS Windows
+ * ============================================================================ */
+
+typedef struct CGDisplayModeImpl {
+    CGObjectHeader hdr;
+    size_t         width;
+    size_t         height;
+    size_t         pixel_width;
+    size_t         pixel_height;
+    double         refresh_rate;
+    uint32_t       io_flags;
+    int32_t        io_mode_id;
+} CGDisplayModeImpl;
+
+typedef struct CGUUIDImpl {
+    CGObjectHeader    hdr;
+    CGDirectDisplayID display_id;
+    uint8_t           uuid_bytes[16];
+} CGUUIDImpl;
+
+typedef struct CGScrollEventImpl {
+    CGObjectHeader hdr;
+    uint32_t       units;
+    uint32_t       wheel_count;
+    int32_t        wheels[3];
+} CGScrollEventImpl;
+
+CGDisplayModeRef CGAdditionsDisplayModeCreate(
+    size_t width, size_t height, size_t pixelWidth, size_t pixelHeight, double refreshRate)
+{
+    CGDisplayModeImpl *m = (CGDisplayModeImpl *)cg_obj_alloc(
+        sizeof(CGDisplayModeImpl), CG_OBJ_DISPLAY_MODE, NULL);
+    if (!m) return NULL;
+    m->width = width ? width : 1920;
+    m->height = height ? height : 1080;
+    m->pixel_width = pixelWidth ? pixelWidth : (m->width * 2);
+    m->pixel_height = pixelHeight ? pixelHeight : (m->height * 2);
+    m->refresh_rate = refreshRate > 0.0 ? refreshRate : 60.0;
+    m->io_flags = 0x07U; /* kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag */
+    m->io_mode_id = 1;
+    return (CGDisplayModeRef)m;
+}
+
+int CGDisplayIsAsleep(CGDirectDisplayID display) {
+    cg_stub_log("CGDisplayIsAsleep", "display=%u", display);
+    return 0;
+}
+CG_EXPORT(CGDisplayIsAsleep);
+
+CFTypeID CGDisplayModeGetTypeID(void) {
+    cg_stub_log("CGDisplayModeGetTypeID", "");
+    return (CFTypeID)0x4347444DULL; /* 'CGDM' */
+}
+CG_EXPORT(CGDisplayModeGetTypeID);
+
+size_t CGDisplayModeGetPixelHeight(CGDisplayModeRef mode) {
+    cg_stub_log("CGDisplayModeGetPixelHeight", "mode=%p", (void *)mode);
+    if (cg_obj_is_kind(mode, CG_OBJ_DISPLAY_MODE)) {
+        return ((const CGDisplayModeImpl *)mode)->pixel_height;
+    }
+    return mode ? (size_t)lrint(cg_default_display_rect().size.height * 2.0) : 0;
+}
+CG_EXPORT(CGDisplayModeGetPixelHeight);
+
+uint32_t CGDisplayModeGetIOFlags(CGDisplayModeRef mode) {
+    cg_stub_log("CGDisplayModeGetIOFlags", "mode=%p", (void *)mode);
+    if (cg_obj_is_kind(mode, CG_OBJ_DISPLAY_MODE)) {
+        return ((const CGDisplayModeImpl *)mode)->io_flags;
+    }
+    return mode ? 0x07U : 0U;
+}
+CG_EXPORT(CGDisplayModeGetIOFlags);
+
+int32_t CGDisplayModeGetIODisplayModeID(CGDisplayModeRef mode) {
+    cg_stub_log("CGDisplayModeGetIODisplayModeID", "mode=%p", (void *)mode);
+    if (cg_obj_is_kind(mode, CG_OBJ_DISPLAY_MODE)) {
+        return ((const CGDisplayModeImpl *)mode)->io_mode_id;
+    }
+    return mode ? 1 : 0;
+}
+CG_EXPORT(CGDisplayModeGetIODisplayModeID);
+
+bool CGDisplayModeIsUsableForDesktopGUI(CGDisplayModeRef mode) {
+    cg_stub_log("CGDisplayModeIsUsableForDesktopGUI", "mode=%p", (void *)mode);
+    return mode != NULL;
+}
+CG_EXPORT(CGDisplayModeIsUsableForDesktopGUI);
+
+CFUUIDRef CGDisplayCreateUUIDFromDisplayID(CGDirectDisplayID display) {
+    cg_stub_log("CGDisplayCreateUUIDFromDisplayID", "display=%u", display);
+    CGUUIDImpl *u = (CGUUIDImpl *)cg_obj_alloc(sizeof(CGUUIDImpl), CG_OBJ_UUID, NULL);
+    if (!u) return NULL;
+    CGDirectDisplayID did = display ? display : 1U;
+    u->display_id = did;
+    memset(u->uuid_bytes, 0, sizeof(u->uuid_bytes));
+    u->uuid_bytes[6] = 0x40; /* UUID v4 */
+    u->uuid_bytes[8] = 0x80; /* RFC 4122 variant */
+    u->uuid_bytes[12] = (uint8_t)((did >> 24) & 0xFFU);
+    u->uuid_bytes[13] = (uint8_t)((did >> 16) & 0xFFU);
+    u->uuid_bytes[14] = (uint8_t)((did >> 8) & 0xFFU);
+    u->uuid_bytes[15] = (uint8_t)(did & 0xFFU);
+    return (CFUUIDRef)u;
+}
+CG_EXPORT(CGDisplayCreateUUIDFromDisplayID);
+
+CGDirectDisplayID CGDisplayGetDisplayIDFromUUID(CFUUIDRef uuid) {
+    cg_stub_log("CGDisplayGetDisplayIDFromUUID", "uuid=%p", (const void *)uuid);
+    if (!uuid) return 0U;
+    if (cg_obj_is_kind(uuid, CG_OBJ_UUID)) {
+        return ((const CGUUIDImpl *)uuid)->display_id;
+    }
+    return 1U;
+}
+CG_EXPORT(CGDisplayGetDisplayIDFromUUID);
+
+CFUUIDRef CGSCopyDisplayUUID(CGDirectDisplayID display) {
+    cg_stub_log("CGSCopyDisplayUUID", "display=%u", display);
+    return CGDisplayCreateUUIDFromDisplayID(display);
+}
+CG_EXPORT(CGSCopyDisplayUUID);
+
+CFDictionaryRef CGSCopyDisplayInfoDictionary(CGDirectDisplayID display) {
+    cg_stub_log("CGSCopyDisplayInfoDictionary", "display=%u", display);
+    CGRect r = cg_default_display_rect();
+    const char *keys[4] = {
+        "DisplayProductID",
+        "DisplayVendorID",
+        "PixelsWide",
+        "PixelsHigh"
+    };
+    const void *vals[4] = {
+        (const void *)0xA001,
+        (const void *)0x0610, /* Apple */
+        (const void *)(uintptr_t)lrint(r.size.width),
+        (const void *)(uintptr_t)lrint(r.size.height)
+    };
+    return cg_bridge_dict_create_simple(keys, vals, 4);
+}
+CG_EXPORT(CGSCopyDisplayInfoDictionary);
+
+CGEventRef CGEventCreateScrollWheelEvent2(
+    void *source, uint32_t units, uint32_t wheelCount,
+    int32_t wheel1, int32_t wheel2, int32_t wheel3)
+{
+    (void)source;
+    cg_stub_log("CGEventCreateScrollWheelEvent2", "units=%u count=%u w=(%d,%d,%d)",
+                units, wheelCount, wheel1, wheel2, wheel3);
+    if (wheelCount == 0 || wheelCount > 3) return NULL;
+    CGScrollEventImpl *ev = (CGScrollEventImpl *)cg_obj_alloc(
+        sizeof(CGScrollEventImpl), CG_OBJ_EVENT, NULL);
+    if (!ev) return NULL;
+    ev->units = units;
+    ev->wheel_count = wheelCount;
+    ev->wheels[0] = wheel1;
+    ev->wheels[1] = wheel2;
+    ev->wheels[2] = wheel3;
+    return (CGEventRef)ev;
+}
+CG_EXPORT(CGEventCreateScrollWheelEvent2);
+
+CGError CGSGetNumberOfDisplays(uint32_t *outCount) {
+    cg_stub_log("CGSGetNumberOfDisplays", "");
+    if (!outCount) return kCGErrorIllegalArgument;
+    *outCount = 1U;
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSGetNumberOfDisplays);
+
+CGError CGSGetActiveDisplayList(
+    uint32_t maxDisplays, CGDirectDisplayID *outDisplays, uint32_t *outCount)
+{
+    cg_stub_log("CGSGetActiveDisplayList", "max=%u", maxDisplays);
+    if (outCount) *outCount = 1U;
+    if (outDisplays && maxDisplays >= 1U) {
+        outDisplays[0] = 1U;
+    }
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSGetActiveDisplayList);
+
+CGError CGSGetWindowLevel(CGSConnectionID cid, CGWindowID wid, int32_t *outLevel) {
+    cg_stub_log("CGSGetWindowLevel", "cid=%u wid=%u", cid, wid);
+    if (!outLevel) return kCGErrorIllegalArgument;
+    pthread_mutex_lock(&g_cgs_mu);
+    CGSWindowEntry *w = cg_cgs_get_or_create_window_locked(cid, wid);
+    *outLevel = w->level;
+    pthread_mutex_unlock(&g_cgs_mu);
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSGetWindowLevel);
+
+CGError CGSSetWindowLevel(CGSConnectionID cid, CGWindowID wid, int32_t level) {
+    cg_stub_log("CGSSetWindowLevel", "cid=%u wid=%u level=%d", cid, wid, level);
+    pthread_mutex_lock(&g_cgs_mu);
+    CGSWindowEntry *w = cg_cgs_get_or_create_window_locked(cid, wid);
+    w->level = level;
+    pthread_mutex_unlock(&g_cgs_mu);
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSSetWindowLevel);
+
+CGError CGSGetWindowAlpha(CGSConnectionID cid, CGWindowID wid, float *outAlpha) {
+    cg_stub_log("CGSGetWindowAlpha", "cid=%u wid=%u", cid, wid);
+    if (!outAlpha) return kCGErrorIllegalArgument;
+    pthread_mutex_lock(&g_cgs_mu);
+    CGSWindowEntry *w = cg_cgs_get_or_create_window_locked(cid, wid);
+    *outAlpha = w->alpha;
+    pthread_mutex_unlock(&g_cgs_mu);
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSGetWindowAlpha);
+
+CGError CGSSetWindowOpacity(CGSConnectionID cid, CGWindowID wid, bool isOpaque) {
+    cg_stub_log("CGSSetWindowOpacity", "cid=%u wid=%u opaque=%d", cid, wid, (int)isOpaque);
+    pthread_mutex_lock(&g_cgs_mu);
+    CGSWindowEntry *w = cg_cgs_get_or_create_window_locked(cid, wid);
+    w->is_opaque = isOpaque;
+    pthread_mutex_unlock(&g_cgs_mu);
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSSetWindowOpacity);
+
+CGError CGSFlushWindowContentRegion(CGSConnectionID cid, CGWindowID wid, CGRegionRef region) {
+    (void)region;
+    cg_stub_log("CGSFlushWindowContentRegion", "cid=%u wid=%u", cid, wid);
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSFlushWindowContentRegion);
+
+CGError CGSGetOnScreenWindowCount(
+    CGSConnectionID cid, CGSConnectionID targetCid, int32_t *outCount)
+{
+    (void)cid;
+    cg_stub_log("CGSGetOnScreenWindowCount", "targetCid=%u", targetCid);
+    if (!outCount) return kCGErrorIllegalArgument;
+    int32_t n = 0;
+    pthread_mutex_lock(&g_cgs_mu);
+    cg_cgs_ensure_init_locked();
+    for (size_t i = 0; i < 64; ++i) {
+        if (g_windows[i].active && (targetCid == 0 || g_windows[i].owner_cid == targetCid)) {
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_cgs_mu);
+    *outCount = n;
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSGetOnScreenWindowCount);
+
+CGError CGSGetOnScreenWindowList(
+    CGSConnectionID cid, CGSConnectionID targetCid, int32_t maxCount,
+    CGWindowID *outList, int32_t *outCount)
+{
+    (void)cid;
+    cg_stub_log("CGSGetOnScreenWindowList", "targetCid=%u max=%d", targetCid, maxCount);
+    int32_t n = 0;
+    pthread_mutex_lock(&g_cgs_mu);
+    cg_cgs_ensure_init_locked();
+    for (size_t i = 0; i < 64; ++i) {
+        if (g_windows[i].active && (targetCid == 0 || g_windows[i].owner_cid == targetCid)) {
+            if (outList && n < maxCount) {
+                outList[n] = g_windows[i].wid;
+            }
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_cgs_mu);
+    if (outCount) *outCount = (outList && n > maxCount) ? maxCount : n;
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSGetOnScreenWindowList);
+
+CGError CGSGetWorkspaceWindowCount(CGSConnectionID cid, int32_t workspace, int32_t *outCount) {
+    (void)workspace;
+    cg_stub_log("CGSGetWorkspaceWindowCount", "cid=%u ws=%d", cid, workspace);
+    return CGSGetOnScreenWindowCount(cid, 0, outCount);
+}
+CG_EXPORT(CGSGetWorkspaceWindowCount);
+
+CGError CGSGetWorkspaceWindowList(
+    CGSConnectionID cid, int32_t workspace, int32_t maxCount,
+    CGWindowID *outList, int32_t *outCount)
+{
+    (void)workspace;
+    cg_stub_log("CGSGetWorkspaceWindowList", "cid=%u ws=%d max=%d", cid, workspace, maxCount);
+    return CGSGetOnScreenWindowList(cid, 0, maxCount, outList, outCount);
+}
+CG_EXPORT(CGSGetWorkspaceWindowList);
