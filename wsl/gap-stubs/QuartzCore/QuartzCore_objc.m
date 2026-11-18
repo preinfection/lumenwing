@@ -1876,6 +1876,1508 @@ static pthread_mutex_t g_ws_singleton_lock = PTHREAD_MUTEX_INITIALIZER;
 @end
 
 /* ============================================================================
+ * 22. CAMediaTimingFunction (Newton-Raphson + Bisection Cubic Bezier Solver)
+ * ============================================================================ */
+
+@implementation CAMediaTimingFunction
+
++ (CAMediaTimingFunction *)functionWithControlPoints:(float)c1x :(float)c1y :(float)c2x :(float)c2y {
+    return [[self alloc] initWithControlPoints:c1x :c1y :c2x :c2y];
+}
+
++ (CAMediaTimingFunction *)functionWithName:(const char *)name {
+    if (!name) return nil;
+    if (strcmp(name, kCAMediaTimingFunctionLinear) == 0 || strcmp(name, "kCAMediaTimingFunctionLinear") == 0) {
+        return [self functionWithControlPoints:0.0f :0.0f :1.0f :1.0f];
+    }
+    if (strcmp(name, kCAMediaTimingFunctionEaseIn) == 0 || strcmp(name, "kCAMediaTimingFunctionEaseIn") == 0) {
+        return [self functionWithControlPoints:0.42f :0.0f :1.0f :1.0f];
+    }
+    if (strcmp(name, kCAMediaTimingFunctionEaseOut) == 0 || strcmp(name, "kCAMediaTimingFunctionEaseOut") == 0) {
+        return [self functionWithControlPoints:0.0f :0.0f :0.58f :1.0f];
+    }
+    if (strcmp(name, kCAMediaTimingFunctionEaseInEaseOut) == 0 || strcmp(name, "kCAMediaTimingFunctionEaseInEaseOut") == 0) {
+        return [self functionWithControlPoints:0.42f :0.0f :0.58f :1.0f];
+    }
+    if (strcmp(name, kCAMediaTimingFunctionDefault) == 0 || strcmp(name, "kCAMediaTimingFunctionDefault") == 0) {
+        return [self functionWithControlPoints:0.25f :0.1f :0.25f :1.0f];
+    }
+    return nil;
+}
+
+- (id)initWithControlPoints:(float)c1x :(float)c1y :(float)c2x :(float)c2y {
+    self = [super init];
+    if (self) {
+        _c1x = c1x;
+        _c1y = c1y;
+        _c2x = c2x;
+        _c2y = c2y;
+    }
+    return self;
+}
+
+- (void)getControlPointAtIndex:(size_t)idx values:(float[2])outPtr {
+    if (!outPtr) return;
+    switch (idx) {
+    case 0: outPtr[0] = 0.0f; outPtr[1] = 0.0f; break;
+    case 1: outPtr[0] = _c1x; outPtr[1] = _c1y; break;
+    case 2: outPtr[0] = _c2x; outPtr[1] = _c2y; break;
+    default: outPtr[0] = 1.0f; outPtr[1] = 1.0f; break;
+    }
+}
+
+- (double)solveForInput:(double)x {
+    if (x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+
+    const double c1x = (double)_c1x;
+    const double c1y = (double)_c1y;
+    const double c2x = (double)_c2x;
+    const double c2y = (double)_c2y;
+
+    const double cx = 3.0 * c1x;
+    const double bx = 3.0 * (c2x - c1x) - cx;
+    const double ax = 1.0 - cx - bx;
+
+    const double cy = 3.0 * c1y;
+    const double by = 3.0 * (c2y - c1y) - cy;
+    const double ay = 1.0 - cy - by;
+
+    double u = x;
+    for (int i = 0; i < 8; ++i) {
+        double bxVal = ((ax * u + bx) * u + cx) * u - x;
+        if (fabs(bxVal) < 1e-11) break;
+        double dbx = (3.0 * ax * u + 2.0 * bx) * u + cx;
+        if (fabs(dbx) < 1e-7) break;
+        u -= bxVal / dbx;
+        if (u < 0.0) u = 0.0;
+        if (u > 1.0) u = 1.0;
+    }
+
+    double rem = ((ax * u + bx) * u + cx) * u - x;
+    if (fabs(rem) > 1e-8) {
+        double lo = 0.0, hi = 1.0;
+        u = x;
+        for (int i = 0; i < 28; ++i) {
+            double bxVal = ((ax * u + bx) * u + cx) * u;
+            if (fabs(bxVal - x) < 1e-11) break;
+            if (x > bxVal) lo = u;
+            else hi = u;
+            u = 0.5 * (lo + hi);
+        }
+    }
+
+    return ((ay * u + by) * u + cy) * u;
+}
+
+@end
+
+/* ============================================================================
+ * 23. CAValueFunction
+ * ============================================================================ */
+
+@implementation CAValueFunction
+
++ (CAValueFunction *)functionWithName:(const char *)name {
+    if (!name || !*name) return nil;
+    return [[self alloc] initWithName:name];
+}
+
+- (id)initWithName:(const char *)name {
+    self = [super init];
+    if (self) {
+        qc_copy_str(_name, sizeof(_name), name);
+    }
+    return self;
+}
+
+- (const char *)name { return _name; }
+
+- (size_t)inputCount {
+    if (strcmp(_name, kCAValueFunctionTranslate) == 0 ||
+        strcmp(_name, kCAValueFunctionScale) == 0) {
+        return 3U;
+    }
+    return 1U;
+}
+
+- (size_t)outputCount {
+    return 16U;
+}
+
+- (BOOL)applyInputs:(const double *)inputs outTransform:(CATransform3D *)outTransform {
+    if (!inputs || !outTransform) return NO;
+    if (strcmp(_name, kCAValueFunctionTranslate) == 0) {
+        *outTransform = CATransform3DMakeTranslation(inputs[0], inputs[1], inputs[2]);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionTranslateX) == 0) {
+        *outTransform = CATransform3DMakeTranslation(inputs[0], 0.0, 0.0);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionTranslateY) == 0) {
+        *outTransform = CATransform3DMakeTranslation(0.0, inputs[0], 0.0);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionTranslateZ) == 0) {
+        *outTransform = CATransform3DMakeTranslation(0.0, 0.0, inputs[0]);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionScale) == 0) {
+        *outTransform = CATransform3DMakeScale(inputs[0], inputs[1], inputs[2]);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionScaleX) == 0) {
+        *outTransform = CATransform3DMakeScale(inputs[0], 1.0, 1.0);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionScaleY) == 0) {
+        *outTransform = CATransform3DMakeScale(1.0, inputs[0], 1.0);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionScaleZ) == 0) {
+        *outTransform = CATransform3DMakeScale(1.0, 1.0, inputs[0]);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionRotateX) == 0) {
+        *outTransform = CATransform3DMakeRotation(inputs[0], 1.0, 0.0, 0.0);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionRotateY) == 0) {
+        *outTransform = CATransform3DMakeRotation(inputs[0], 0.0, 1.0, 0.0);
+        return YES;
+    }
+    if (strcmp(_name, kCAValueFunctionRotateZ) == 0) {
+        *outTransform = CATransform3DMakeRotation(inputs[0], 0.0, 0.0, 1.0);
+        return YES;
+    }
+    *outTransform = CATransform3DIdentity;
+    return NO;
+}
+
+@end
+
+/* ============================================================================
+ * 24. CAAnimation, 25. CAPropertyAnimation, 26. CABasicAnimation,
+ * 27. CAAnimationGroup, 28. CATransition
+ * ============================================================================ */
+
+@implementation CAAnimation
+
++ (id)defaultValueForKey:(const char *)key {
+    (void)key;
+    return nil;
+}
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _timingFunction = nil;
+        _delegate = nil;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_timingFunction) [_timingFunction release];
+    [super dealloc];
+}
+
+- (CAMediaTimingFunction *)timingFunction { return _timingFunction; }
+- (void)setTimingFunction:(CAMediaTimingFunction *)fn {
+    if (fn) [fn retain];
+    if (_timingFunction) [_timingFunction release];
+    _timingFunction = fn;
+}
+- (id)delegate { return _delegate; }
+- (void)setDelegate:(id)delegate { _delegate = delegate; }
+- (BOOL)shouldArchiveValueForKey:(const char *)key { return (key && *key) ? YES : NO; }
+
+- (double)mappedProgress:(double)rawProgress {
+    if (rawProgress <= 0.0) return 0.0;
+    if (rawProgress >= 1.0) return 1.0;
+    return _timingFunction ? [_timingFunction solveForInput:rawProgress] : rawProgress;
+}
+
+@end
+
+@implementation CAPropertyAnimation
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _additive = NO;
+        _cumulative = NO;
+        _valueFunction = nil;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_valueFunction) [_valueFunction release];
+    [super dealloc];
+}
+
+- (BOOL)isAdditive { return _additive; }
+- (void)setAdditive:(BOOL)additive { _additive = additive; }
+- (BOOL)isCumulative { return _cumulative; }
+- (void)setCumulative:(BOOL)cumulative { _cumulative = cumulative; }
+- (CAValueFunction *)valueFunction { return _valueFunction; }
+- (void)setValueFunction:(CAValueFunction *)fn {
+    if (fn) [fn retain];
+    if (_valueFunction) [_valueFunction release];
+    _valueFunction = fn;
+}
+
+@end
+
+@implementation CABasicAnimation
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _fromValue = nil;
+        _toValue = nil;
+        _byValue = nil;
+        _hasByScalar = NO;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_fromValue) [_fromValue release];
+    if (_toValue) [_toValue release];
+    if (_byValue) [_byValue release];
+    [super dealloc];
+}
+
+- (id)fromValue { return _fromValue; }
+- (void)setFromValue:(id)val {
+    if (val) [val retain];
+    if (_fromValue) [_fromValue release];
+    _fromValue = val;
+}
+- (id)toValue { return _toValue; }
+- (void)setToValue:(id)val {
+    if (val) [val retain];
+    if (_toValue) [_toValue release];
+    _toValue = val;
+}
+- (id)byValue { return _byValue; }
+- (void)setByValue:(id)val {
+    if (val) [val retain];
+    if (_byValue) [_byValue release];
+    _byValue = val;
+}
+- (void)setByScalar:(double)val {
+    [super setByScalar:val];
+    _hasByScalar = YES;
+}
+
+- (double)interpolateAtProgress:(double)progress baseValue:(double)baseValue {
+    double u = [self mappedProgress:progress];
+    double start = _fromScalar;
+    double end = _hasByScalar ? (_fromScalar + _byScalar) : _toScalar;
+    double delta = start + u * (end - start);
+    return _additive ? (baseValue + delta) : delta;
+}
+
+@end
+
+@implementation CAAnimationGroup
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _animCount = 0;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    for (size_t i = 0; i < _animCount; ++i) {
+        [_animations[i] release];
+    }
+    [super dealloc];
+}
+
+- (void)addAnimation:(QCAnimation *)anim {
+    if (!anim || _animCount >= QC_ANIM_GROUP_MAX) return;
+    [anim retain];
+    _animations[_animCount++] = anim;
+}
+
+- (void)setAnimations:(QCAnimation * const *)anims count:(size_t)count {
+    for (size_t i = 0; i < _animCount; ++i) {
+        [_animations[i] release];
+        _animations[i] = nil;
+    }
+    _animCount = 0;
+    if (!anims) return;
+    for (size_t i = 0; i < count && _animCount < QC_ANIM_GROUP_MAX; ++i) {
+        if (anims[i]) {
+            [anims[i] retain];
+            _animations[_animCount++] = anims[i];
+        }
+    }
+}
+
+- (size_t)animationCount { return _animCount; }
+- (QCAnimation *)animationAtIndex:(size_t)idx {
+    return (idx < _animCount) ? _animations[idx] : nil;
+}
+
+- (double)effectiveChildDurationAtIndex:(size_t)idx {
+    if (idx >= _animCount) return 0.0;
+    double grpDur = _duration > 0.0 ? _duration : 0.25;
+    double childDur = [_animations[idx] duration];
+    if (childDur <= 0.0) return grpDur;
+    return childDur < grpDur ? childDur : grpDur;
+}
+
+@end
+
+@implementation CATransition
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        qc_copy_str(_type, sizeof(_type), kCATransitionFade);
+        _subtype[0] = '\0';
+        _startProgress = 0.0f;
+        _endProgress = 1.0f;
+        _filter = nil;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_filter) [_filter release];
+    [super dealloc];
+}
+
+- (const char *)type { return _type; }
+- (void)setType:(const char *)type { qc_copy_str(_type, sizeof(_type), type); }
+- (const char *)subtype { return _subtype; }
+- (void)setSubtype:(const char *)subtype { qc_copy_str(_subtype, sizeof(_subtype), subtype); }
+- (float)startProgress { return _startProgress; }
+- (void)setStartProgress:(float)p {
+    if (p < 0.0f) p = 0.0f;
+    if (p > 1.0f) p = 1.0f;
+    _startProgress = p;
+}
+- (float)endProgress { return _endProgress; }
+- (void)setEndProgress:(float)p {
+    if (p < 0.0f) p = 0.0f;
+    if (p > 1.0f) p = 1.0f;
+    _endProgress = p;
+}
+- (id)filter { return _filter; }
+- (void)setFilter:(id)filter {
+    if (filter) [filter retain];
+    if (_filter) [_filter release];
+    _filter = filter;
+}
+
+- (double)clampedProgressForInput:(double)progress {
+    double u = [self mappedProgress:progress];
+    return (double)_startProgress + u * (double)(_endProgress - _startProgress);
+}
+
+@end
+
+/* ============================================================================
+ * 29. CATransaction (Thread-Safe Nested Stack + Recursive Lock)
+ * ============================================================================ */
+
+#define QC_TXN_MAX_DEPTH 32
+
+typedef struct QCTxnFrame {
+    double duration;
+    BOOL disableActions;
+    CAMediaTimingFunction *timingFunction;
+    QCTxnCompletionCallback completionCb;
+    void *completionCtx;
+} QCTxnFrame;
+
+static QCTxnFrame g_txn_stack[QC_TXN_MAX_DEPTH];
+static size_t g_txn_depth = 0;
+static QCTxnFrame g_txn_implicit = { 0.25, NO, nil, NULL, NULL };
+static pthread_mutex_t g_txn_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_txn_user_lock;
+static pthread_once_t g_txn_lock_once = PTHREAD_ONCE_INIT;
+
+static void qc_init_txn_recursive_lock(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_txn_user_lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+static QCTxnFrame *qc_active_txn(void) {
+    return (g_txn_depth > 0) ? &g_txn_stack[g_txn_depth - 1] : &g_txn_implicit;
+}
+
+@implementation CATransaction
+
++ (void)begin {
+    pthread_mutex_lock(&g_txn_state_lock);
+    if (g_txn_depth < QC_TXN_MAX_DEPTH) {
+        QCTxnFrame *parent = qc_active_txn();
+        QCTxnFrame *cur = &g_txn_stack[g_txn_depth++];
+        cur->duration = parent->duration;
+        cur->disableActions = parent->disableActions;
+        cur->timingFunction = parent->timingFunction ? [parent->timingFunction retain] : nil;
+        cur->completionCb = NULL;
+        cur->completionCtx = NULL;
+    }
+    pthread_mutex_unlock(&g_txn_state_lock);
+}
+
++ (void)commit {
+    QCTxnCompletionCallback cb = NULL;
+    void *ctx = NULL;
+    CAMediaTimingFunction *tfToRelease = nil;
+
+    pthread_mutex_lock(&g_txn_state_lock);
+    if (g_txn_depth > 0) {
+        QCTxnFrame *top = &g_txn_stack[--g_txn_depth];
+        cb = top->completionCb;
+        ctx = top->completionCtx;
+        tfToRelease = top->timingFunction;
+        memset(top, 0, sizeof(*top));
+    } else {
+        cb = g_txn_implicit.completionCb;
+        ctx = g_txn_implicit.completionCtx;
+        tfToRelease = g_txn_implicit.timingFunction;
+        g_txn_implicit.duration = 0.25;
+        g_txn_implicit.disableActions = NO;
+        g_txn_implicit.timingFunction = nil;
+        g_txn_implicit.completionCb = NULL;
+        g_txn_implicit.completionCtx = NULL;
+    }
+    pthread_mutex_unlock(&g_txn_state_lock);
+
+    if (tfToRelease) [tfToRelease release];
+    if (cb) cb(ctx);
+}
+
++ (void)flush {
+    CARenderServerAdvanceFrameCounter(1U);
+}
+
++ (void)lock {
+    pthread_once(&g_txn_lock_once, qc_init_txn_recursive_lock);
+    pthread_mutex_lock(&g_txn_user_lock);
+}
+
++ (void)unlock {
+    pthread_once(&g_txn_lock_once, qc_init_txn_recursive_lock);
+    pthread_mutex_unlock(&g_txn_user_lock);
+}
+
++ (size_t)stackDepth {
+    pthread_mutex_lock(&g_txn_state_lock);
+    size_t d = g_txn_depth;
+    pthread_mutex_unlock(&g_txn_state_lock);
+    return d;
+}
+
++ (double)animationDuration {
+    pthread_mutex_lock(&g_txn_state_lock);
+    double d = qc_active_txn()->duration;
+    pthread_mutex_unlock(&g_txn_state_lock);
+    return d;
+}
+
++ (void)setAnimationDuration:(double)dur {
+    pthread_mutex_lock(&g_txn_state_lock);
+    qc_active_txn()->duration = dur >= 0.0 ? dur : 0.0;
+    pthread_mutex_unlock(&g_txn_state_lock);
+}
+
++ (BOOL)disableActions {
+    pthread_mutex_lock(&g_txn_state_lock);
+    BOOL dis = qc_active_txn()->disableActions;
+    pthread_mutex_unlock(&g_txn_state_lock);
+    return dis;
+}
+
++ (void)setDisableActions:(BOOL)disable {
+    pthread_mutex_lock(&g_txn_state_lock);
+    qc_active_txn()->disableActions = disable;
+    pthread_mutex_unlock(&g_txn_state_lock);
+}
+
++ (CAMediaTimingFunction *)animationTimingFunction {
+    pthread_mutex_lock(&g_txn_state_lock);
+    CAMediaTimingFunction *fn = qc_active_txn()->timingFunction;
+    pthread_mutex_unlock(&g_txn_state_lock);
+    return fn;
+}
+
++ (void)setAnimationTimingFunction:(CAMediaTimingFunction *)fn {
+    if (fn) [fn retain];
+    pthread_mutex_lock(&g_txn_state_lock);
+    QCTxnFrame *cur = qc_active_txn();
+    CAMediaTimingFunction *old = cur->timingFunction;
+    cur->timingFunction = fn;
+    pthread_mutex_unlock(&g_txn_state_lock);
+    if (old) [old release];
+}
+
++ (void)setCompletionCallback:(QCTxnCompletionCallback)cb context:(void *)ctx {
+    pthread_mutex_lock(&g_txn_state_lock);
+    QCTxnFrame *cur = qc_active_txn();
+    cur->completionCb = cb;
+    cur->completionCtx = ctx;
+    pthread_mutex_unlock(&g_txn_state_lock);
+}
+
+@end
+
+/* ============================================================================
+ * 30. CALayer
+ * ============================================================================ */
+
+@implementation CALayer
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        qc_copy_str(_contentsGravity, sizeof(_contentsGravity), kCAGravityResize);
+        _contents = NULL;
+        memset(_bgRGBA, 0, sizeof(_bgRGBA));
+        memset(_borderRGBA, 0, sizeof(_borderRGBA));
+        _borderWidth = 0.0;
+        _shadowOpacity = 0.0f;
+        _shadowRadius = 3.0;
+        _shadowOffset = (QCSize){0.0, -3.0};
+        _doubleSided = YES;
+        _geometryFlipped = NO;
+        _needsDisplay = NO;
+        _needsLayout = NO;
+        _displayCount = 0;
+        _layoutCount = 0;
+        _animCount = 0;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self removeAllAnimations];
+    [super dealloc];
+}
+
+- (const char *)contentsGravity { return _contentsGravity; }
+- (void)setContentsGravity:(const char *)gravity { qc_copy_str(_contentsGravity, sizeof(_contentsGravity), gravity); }
+- (void *)contents { return _contents; }
+- (void)setContents:(void *)contents { _contents = contents; }
+
+- (void)setBackgroundColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    _bgRGBA[0] = r; _bgRGBA[1] = g; _bgRGBA[2] = b; _bgRGBA[3] = a;
+}
+- (void)getBackgroundColorRGBA:(float[4])outRGBA {
+    if (outRGBA) memcpy(outRGBA, _bgRGBA, sizeof(_bgRGBA));
+}
+- (double)borderWidth { return _borderWidth; }
+- (void)setBorderWidth:(double)w { _borderWidth = w >= 0.0 ? w : 0.0; }
+- (void)setBorderColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    _borderRGBA[0] = r; _borderRGBA[1] = g; _borderRGBA[2] = b; _borderRGBA[3] = a;
+}
+- (float)shadowOpacity { return _shadowOpacity; }
+- (void)setShadowOpacity:(float)opacity {
+    if (opacity < 0.0f) opacity = 0.0f;
+    if (opacity > 1.0f) opacity = 1.0f;
+    _shadowOpacity = opacity;
+}
+- (double)shadowRadius { return _shadowRadius; }
+- (void)setShadowRadius:(double)radius { _shadowRadius = radius >= 0.0 ? radius : 0.0; }
+- (QCSize)shadowOffset { return _shadowOffset; }
+- (void)setShadowOffset:(QCSize)offset { _shadowOffset = offset; }
+- (BOOL)isDoubleSided { return _doubleSided; }
+- (void)setDoubleSided:(BOOL)ds { _doubleSided = ds; }
+- (BOOL)isGeometryFlipped { return _geometryFlipped; }
+- (void)setGeometryFlipped:(BOOL)flipped { _geometryFlipped = flipped; }
+
+- (void)setNeedsDisplay { _needsDisplay = YES; }
+- (BOOL)needsDisplay { return _needsDisplay; }
+- (void)displayIfNeeded {
+    if (_needsDisplay) {
+        _needsDisplay = NO;
+        _displayCount++;
+    }
+}
+- (uint32_t)displayPassCount { return _displayCount; }
+
+- (void)setNeedsLayout { _needsLayout = YES; }
+- (BOOL)needsLayout { return _needsLayout; }
+- (void)layoutSublayers { _layoutCount++; }
+- (void)layoutIfNeeded {
+    if (_needsLayout) {
+        _needsLayout = NO;
+        [self layoutSublayers];
+    }
+}
+- (uint32_t)layoutPassCount { return _layoutCount; }
+
+- (void)addAnimation:(QCAnimation *)anim forKey:(const char *)key {
+    if (!anim) return;
+    const char *k = (key && *key) ? key : ([anim keyPath][0] ? [anim keyPath] : "unnamed");
+    for (size_t i = 0; i < _animCount; ++i) {
+        if (strcmp(_animKeys[i], k) == 0) {
+            [anim retain];
+            [_anims[i] release];
+            _anims[i] = anim;
+            return;
+        }
+    }
+    if (_animCount < QC_LAYER_MAX_ANIMS) {
+        qc_copy_str(_animKeys[_animCount], sizeof(_animKeys[0]), k);
+        [anim retain];
+        _anims[_animCount] = anim;
+        _animCount++;
+    }
+}
+
+- (QCAnimation *)animationForKey:(const char *)key {
+    if (!key) return nil;
+    for (size_t i = 0; i < _animCount; ++i) {
+        if (strcmp(_animKeys[i], key) == 0) return _anims[i];
+    }
+    return nil;
+}
+
+- (void)removeAnimationForKey:(const char *)key {
+    if (!key) return;
+    for (size_t i = 0; i < _animCount; ++i) {
+        if (strcmp(_animKeys[i], key) == 0) {
+            [_anims[i] release];
+            for (size_t j = i + 1; j < _animCount; ++j) {
+                qc_copy_str(_animKeys[j - 1], sizeof(_animKeys[0]), _animKeys[j]);
+                _anims[j - 1] = _anims[j];
+            }
+            _animCount--;
+            return;
+        }
+    }
+}
+
+- (void)removeAllAnimations {
+    for (size_t i = 0; i < _animCount; ++i) {
+        [_anims[i] release];
+        _anims[i] = nil;
+    }
+    _animCount = 0;
+}
+
+- (size_t)animationCount { return _animCount; }
+
+@end
+
+/* ============================================================================
+ * 31. CAShapeLayer (Perimeter + Winding-Number & Even-Odd Polygon Fill)
+ * ============================================================================ */
+
+@implementation CAShapeLayer
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _pathPoints = NULL;
+        _pathPointCount = 0;
+        _pathClosed = NO;
+        qc_copy_str(_fillRule, sizeof(_fillRule), kCAFillRuleNonZero);
+        _lineWidth = 1.0;
+        _miterLimit = 10.0;
+        qc_copy_str(_lineCap, sizeof(_lineCap), kCALineCapButt);
+        qc_copy_str(_lineJoin, sizeof(_lineJoin), kCALineJoinMiter);
+        _lineDashPhase = 0.0;
+        _strokeStart = 0.0;
+        _strokeEnd = 1.0;
+        _fillRGBA[0] = 0.0f; _fillRGBA[1] = 0.0f; _fillRGBA[2] = 0.0f; _fillRGBA[3] = 1.0f;
+        memset(_strokeRGBA, 0, sizeof(_strokeRGBA));
+    }
+    return self;
+}
+
+- (void)dealloc {
+    free(_pathPoints);
+    [super dealloc];
+}
+
+- (void)setPathPoints:(const QCPoint *)pts count:(size_t)count closed:(BOOL)closed {
+    free(_pathPoints);
+    _pathPoints = NULL;
+    _pathPointCount = 0;
+    _pathClosed = closed;
+    if (!pts || count == 0) return;
+    _pathPoints = (QCPoint *)malloc(count * sizeof(QCPoint));
+    if (_pathPoints) {
+        memcpy(_pathPoints, pts, count * sizeof(QCPoint));
+        _pathPointCount = count;
+    }
+}
+
+- (size_t)pathPointCount { return _pathPointCount; }
+- (BOOL)isPathClosed { return _pathClosed; }
+- (const char *)fillRule { return _fillRule; }
+- (void)setFillRule:(const char *)rule { qc_copy_str(_fillRule, sizeof(_fillRule), rule); }
+- (double)lineWidth { return _lineWidth; }
+- (void)setLineWidth:(double)w { _lineWidth = w >= 0.0 ? w : 0.0; }
+- (double)miterLimit { return _miterLimit; }
+- (void)setMiterLimit:(double)m { _miterLimit = m; }
+- (const char *)lineCap { return _lineCap; }
+- (void)setLineCap:(const char *)cap { qc_copy_str(_lineCap, sizeof(_lineCap), cap); }
+- (const char *)lineJoin { return _lineJoin; }
+- (void)setLineJoin:(const char *)join { qc_copy_str(_lineJoin, sizeof(_lineJoin), join); }
+- (double)lineDashPhase { return _lineDashPhase; }
+- (void)setLineDashPhase:(double)phase { _lineDashPhase = phase; }
+- (double)strokeStart { return _strokeStart; }
+- (void)setStrokeStart:(double)s { _strokeStart = s < 0.0 ? 0.0 : (s > 1.0 ? 1.0 : s); }
+- (double)strokeEnd { return _strokeEnd; }
+- (void)setStrokeEnd:(double)e { _strokeEnd = e < 0.0 ? 0.0 : (e > 1.0 ? 1.0 : e); }
+- (void)setFillColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    _fillRGBA[0] = r; _fillRGBA[1] = g; _fillRGBA[2] = b; _fillRGBA[3] = a;
+}
+- (void)setStrokeColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    _strokeRGBA[0] = r; _strokeRGBA[1] = g; _strokeRGBA[2] = b; _strokeRGBA[3] = a;
+}
+
+- (double)computedPathLength {
+    if (_pathPointCount < 2) return 0.0;
+    double total = 0.0;
+    for (size_t i = 0; i + 1 < _pathPointCount; ++i) {
+        double dx = _pathPoints[i + 1].x - _pathPoints[i].x;
+        double dy = _pathPoints[i + 1].y - _pathPoints[i].y;
+        total += hypot(dx, dy);
+    }
+    if (_pathClosed && _pathPointCount >= 3) {
+        double dx = _pathPoints[0].x - _pathPoints[_pathPointCount - 1].x;
+        double dy = _pathPoints[0].y - _pathPoints[_pathPointCount - 1].y;
+        total += hypot(dx, dy);
+    }
+    return total * (_strokeEnd - _strokeStart);
+}
+
+- (BOOL)containsFillPoint:(QCPoint)pt {
+    if (_pathPointCount < 3) return NO;
+    bool evenOdd = (strcmp(_fillRule, kCAFillRuleEvenOdd) == 0);
+    if (evenOdd) {
+        bool inside = false;
+        for (size_t i = 0, j = _pathPointCount - 1; i < _pathPointCount; j = i++) {
+            double xi = _pathPoints[i].x, yi = _pathPoints[i].y;
+            double xj = _pathPoints[j].x, yj = _pathPoints[j].y;
+            bool intersect = ((yi > pt.y) != (yj > pt.y)) &&
+                             (pt.x < (xj - xi) * (pt.y - yi) / (yj - yi) + xi);
+            if (intersect) inside = !inside;
+        }
+        return inside ? YES : NO;
+    } else {
+        int wn = 0;
+        for (size_t i = 0; i < _pathPointCount; ++i) {
+            size_t j = (i + 1) % _pathPointCount;
+            double xi = _pathPoints[i].x, yi = _pathPoints[i].y;
+            double xj = _pathPoints[j].x, yj = _pathPoints[j].y;
+            double isLeft = (xj - xi) * (pt.y - yi) - (pt.x - xi) * (yj - yi);
+            if (yi <= pt.y) {
+                if (yj > pt.y && isLeft > 0.0) wn++;
+            } else {
+                if (yj <= pt.y && isLeft < 0.0) wn--;
+            }
+        }
+        return (wn != 0) ? YES : NO;
+    }
+}
+
+@end
+
+/* ============================================================================
+ * 32. CAGradientLayer (Axial, Radial, and Conic Multi-Stop Color Sampler)
+ * ============================================================================ */
+
+@implementation CAGradientLayer
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        qc_copy_str(_type, sizeof(_type), kCAGradientLayerAxial);
+        _startPoint = (QCPoint){0.5, 0.0};
+        _endPoint = (QCPoint){0.5, 1.0};
+        _stopCount = 0;
+    }
+    return self;
+}
+
+- (const char *)type { return _type; }
+- (void)setType:(const char *)type { qc_copy_str(_type, sizeof(_type), type); }
+- (QCPoint)startPoint { return _startPoint; }
+- (void)setStartPoint:(QCPoint)pt { _startPoint = pt; }
+- (QCPoint)endPoint { return _endPoint; }
+- (void)setEndPoint:(QCPoint)pt { _endPoint = pt; }
+
+- (void)setColorStopsRGBA:(const float (*)[4])colors locations:(const double *)locs count:(size_t)count {
+    _stopCount = 0;
+    if (!colors || count == 0) return;
+    if (count > QC_GRADIENT_MAX_STOPS) count = QC_GRADIENT_MAX_STOPS;
+    for (size_t i = 0; i < count; ++i) {
+        memcpy(_stopRGBA[i], colors[i], sizeof(float) * 4);
+        _stopLocations[i] = locs ? locs[i] : ((count > 1) ? (double)i / (double)(count - 1) : 0.0);
+    }
+    _stopCount = count;
+}
+
+- (size_t)stopCount { return _stopCount; }
+
+- (void)sampleColorAtPoint:(QCPoint)unitPt outRGBA:(float[4])outRGBA {
+    if (!outRGBA) return;
+    if (_stopCount == 0) {
+        memset(outRGBA, 0, sizeof(float) * 4);
+        return;
+    }
+    if (_stopCount == 1) {
+        memcpy(outRGBA, _stopRGBA[0], sizeof(float) * 4);
+        return;
+    }
+
+    double t = 0.0;
+    if (strcmp(_type, kCAGradientLayerRadial) == 0) {
+        double rx = _endPoint.x - _startPoint.x;
+        double ry = _endPoint.y - _startPoint.y;
+        double dx = (fabs(rx) > 1e-9) ? (unitPt.x - _startPoint.x) / rx : 0.0;
+        double dy = (fabs(ry) > 1e-9) ? (unitPt.y - _startPoint.y) / ry : 0.0;
+        t = hypot(dx, dy);
+    } else if (strcmp(_type, kCAGradientLayerConic) == 0) {
+        double baseAng = atan2(_endPoint.y - _startPoint.y, _endPoint.x - _startPoint.x);
+        double ptAng = atan2(unitPt.y - _startPoint.y, unitPt.x - _startPoint.x);
+        double diff = ptAng - baseAng;
+        while (diff < 0.0) diff += 2.0 * M_PI;
+        while (diff >= 2.0 * M_PI) diff -= 2.0 * M_PI;
+        t = diff / (2.0 * M_PI);
+    } else {
+        double vx = _endPoint.x - _startPoint.x;
+        double vy = _endPoint.y - _startPoint.y;
+        double len2 = vx * vx + vy * vy;
+        t = (len2 > 1e-12) ? (((unitPt.x - _startPoint.x) * vx + (unitPt.y - _startPoint.y) * vy) / len2) : 0.0;
+    }
+
+    if (t <= _stopLocations[0]) {
+        memcpy(outRGBA, _stopRGBA[0], sizeof(float) * 4);
+        return;
+    }
+    if (t >= _stopLocations[_stopCount - 1]) {
+        memcpy(outRGBA, _stopRGBA[_stopCount - 1], sizeof(float) * 4);
+        return;
+    }
+    for (size_t i = 0; i + 1 < _stopCount; ++i) {
+        if (t <= _stopLocations[i + 1]) {
+            double span = _stopLocations[i + 1] - _stopLocations[i];
+            float u = (span > 1e-12) ? (float)((t - _stopLocations[i]) / span) : 0.0f;
+            for (int c = 0; c < 4; ++c) {
+                outRGBA[c] = _stopRGBA[i][c] + u * (_stopRGBA[i + 1][c] - _stopRGBA[i][c]);
+            }
+            return;
+        }
+    }
+}
+
+@end
+
+/* ============================================================================
+ * 33. CAReplicatorLayer, 34. CAScrollLayer, 35. CATiledLayer
+ * ============================================================================ */
+
+@implementation CAReplicatorLayer
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _instanceCount = 1;
+        _preservesDepth = NO;
+        _instanceDelay = 0.0;
+        _instanceTransform = CATransform3DIdentity;
+        _instanceColor[0] = 1.0f; _instanceColor[1] = 1.0f;
+        _instanceColor[2] = 1.0f; _instanceColor[3] = 1.0f;
+        _instanceRedOffset = 0.0f;
+        _instanceGreenOffset = 0.0f;
+        _instanceBlueOffset = 0.0f;
+        _instanceAlphaOffset = 0.0f;
+    }
+    return self;
+}
+
+- (size_t)instanceCount { return _instanceCount; }
+- (void)setInstanceCount:(size_t)count { _instanceCount = count; }
+- (BOOL)preservesDepth { return _preservesDepth; }
+- (void)setPreservesDepth:(BOOL)preserves { _preservesDepth = preserves; }
+- (double)instanceDelay { return _instanceDelay; }
+- (void)setInstanceDelay:(double)delay { _instanceDelay = delay; }
+- (CATransform3D)instanceTransform { return _instanceTransform; }
+- (void)setInstanceTransform:(CATransform3D)t { _instanceTransform = t; }
+- (void)setInstanceColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    _instanceColor[0] = r; _instanceColor[1] = g; _instanceColor[2] = b; _instanceColor[3] = a;
+}
+- (void)setInstanceOffsetsRed:(float)dr green:(float)dg blue:(float)db alpha:(float)da {
+    _instanceRedOffset = dr; _instanceGreenOffset = dg; _instanceBlueOffset = db; _instanceAlphaOffset = da;
+}
+
+- (CATransform3D)transformForInstanceAtIndex:(size_t)idx {
+    CATransform3D acc = CATransform3DIdentity;
+    for (size_t i = 0; i < idx; ++i) {
+        acc = CATransform3DConcat(acc, _instanceTransform);
+    }
+    return acc;
+}
+
+- (void)colorForInstanceAtIndex:(size_t)idx outRGBA:(float[4])outRGBA {
+    if (!outRGBA) return;
+    float k = (float)idx;
+    float r = _instanceColor[0] + k * _instanceRedOffset;
+    float g = _instanceColor[1] + k * _instanceGreenOffset;
+    float b = _instanceColor[2] + k * _instanceBlueOffset;
+    float a = _instanceColor[3] + k * _instanceAlphaOffset;
+    outRGBA[0] = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+    outRGBA[1] = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
+    outRGBA[2] = b < 0.0f ? 0.0f : (b > 1.0f ? 1.0f : b);
+    outRGBA[3] = a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);
+}
+
+@end
+
+@implementation CAScrollLayer
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        qc_copy_str(_scrollMode, sizeof(_scrollMode), kCAScrollBoth);
+        _scrollOrigin = (QCPoint){0.0, 0.0};
+    }
+    return self;
+}
+
+- (const char *)scrollMode { return _scrollMode; }
+- (void)setScrollMode:(const char *)mode { qc_copy_str(_scrollMode, sizeof(_scrollMode), mode); }
+- (QCPoint)scrollOrigin { return _scrollOrigin; }
+
+- (void)scrollToPoint:(QCPoint)pt {
+    if (strcmp(_scrollMode, kCAScrollNone) == 0) return;
+    if (strcmp(_scrollMode, kCAScrollHorizontally) == 0) {
+        _scrollOrigin.x = pt.x;
+    } else if (strcmp(_scrollMode, kCAScrollVertically) == 0) {
+        _scrollOrigin.y = pt.y;
+    } else {
+        _scrollOrigin = pt;
+    }
+    _bounds.origin = _scrollOrigin;
+}
+
+- (void)scrollToRect:(QCRect)rect {
+    [self scrollToPoint:rect.origin];
+}
+
+@end
+
+@implementation CATiledLayer
+
++ (double)fadeDuration { return 0.25; }
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _levelsOfDetail = 1;
+        _levelsOfDetailBias = 0;
+        _tileSize = (QCSize){256.0, 256.0};
+    }
+    return self;
+}
+
+- (size_t)levelsOfDetail { return _levelsOfDetail; }
+- (void)setLevelsOfDetail:(size_t)lod { _levelsOfDetail = lod > 0 ? lod : 1; }
+- (size_t)levelsOfDetailBias { return _levelsOfDetailBias; }
+- (void)setLevelsOfDetailBias:(size_t)bias { _levelsOfDetailBias = bias; }
+- (QCSize)tileSize { return _tileSize; }
+- (void)setTileSize:(QCSize)size {
+    if (size.width > 0.0 && size.height > 0.0) _tileSize = size;
+}
+
+- (size_t)tileColumnsForBounds {
+    if (_bounds.size.width <= 0.0 || _tileSize.width <= 0.0) return 0U;
+    return (size_t)ceil(_bounds.size.width / _tileSize.width);
+}
+
+- (size_t)tileRowsForBounds {
+    if (_bounds.size.height <= 0.0 || _tileSize.height <= 0.0) return 0U;
+    return (size_t)ceil(_bounds.size.height / _tileSize.height);
+}
+
+@end
+
+/* ============================================================================
+ * 36. CAMetalDrawable, 37. CAMetalLayer, 38. CAOpenGLLayer
+ * ============================================================================ */
+
+@implementation CAMetalDrawable
+
+- (id)initWithLayer:(CAMetalLayer *)layer texture:(void *)tex drawableID:(uint64_t)did {
+    self = [super init];
+    if (self) {
+        _layer = layer;
+        _texture = tex;
+        _drawableID = did;
+        _presentedTime = 0.0;
+        _presented = NO;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_texture) CABackingStoreDestroy((CABackingStore *)_texture);
+    [super dealloc];
+}
+
+- (CAMetalLayer *)layer { return _layer; }
+- (void *)texture { return _texture; }
+- (uint64_t)drawableID { return _drawableID; }
+- (double)presentedTime { return _presentedTime; }
+- (BOOL)isPresented { return _presented; }
+
+- (void)present {
+    _presented = YES;
+    _presentedTime = CACurrentMediaTime();
+}
+
+- (void)presentAtTime:(double)presentationTime {
+    _presented = YES;
+    _presentedTime = presentationTime;
+}
+
+@end
+
+@implementation CAMetalLayer
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _device = NULL;
+        _preferredDevice = (void *)(uintptr_t)0x4D544C30ULL;
+        _pixelFormat = 80U; /* MTLPixelFormatBGRA8Unorm */
+        _framebufferOnly = YES;
+        _drawableSize = (QCSize){1280.0, 720.0};
+        _maximumDrawableCount = 3U;
+        _presentsWithTransaction = NO;
+        _colorspace = NULL;
+        _wantsEDR = NO;
+        _edrMetadata = nil;
+        _displaySyncEnabled = YES;
+        _allowsNextDrawableTimeout = YES;
+        _nextDrawableSeq = 0;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_edrMetadata) [_edrMetadata release];
+    [super dealloc];
+}
+
+- (void *)device { return _device ? _device : _preferredDevice; }
+- (void)setDevice:(void *)device { _device = device; }
+- (void *)preferredDevice { return _preferredDevice; }
+- (uint32_t)pixelFormat { return _pixelFormat; }
+- (void)setPixelFormat:(uint32_t)fmt { _pixelFormat = fmt; }
+- (BOOL)framebufferOnly { return _framebufferOnly; }
+- (void)setFramebufferOnly:(BOOL)fbOnly { _framebufferOnly = fbOnly; }
+- (QCSize)drawableSize { return _drawableSize; }
+- (void)setDrawableSize:(QCSize)size { _drawableSize = size; }
+- (size_t)maximumDrawableCount { return _maximumDrawableCount; }
+- (void)setMaximumDrawableCount:(size_t)count {
+    if (count < 2U) count = 2U;
+    if (count > 3U) count = 3U;
+    _maximumDrawableCount = count;
+}
+- (BOOL)presentsWithTransaction { return _presentsWithTransaction; }
+- (void)setPresentsWithTransaction:(BOOL)presents { _presentsWithTransaction = presents; }
+- (void *)colorspace { return _colorspace; }
+- (void)setColorspace:(void *)cs { _colorspace = cs; }
+- (BOOL)wantsExtendedDynamicRangeContent { return _wantsEDR; }
+- (void)setWantsExtendedDynamicRangeContent:(BOOL)wants { _wantsEDR = wants; }
+- (CAEDRMetadata *)EDRMetadata { return _edrMetadata; }
+- (void)setEDRMetadata:(CAEDRMetadata *)meta {
+    if (meta) [meta retain];
+    if (_edrMetadata) [_edrMetadata release];
+    _edrMetadata = meta;
+}
+- (BOOL)displaySyncEnabled { return _displaySyncEnabled; }
+- (void)setDisplaySyncEnabled:(BOOL)sync { _displaySyncEnabled = sync; }
+- (BOOL)allowsNextDrawableTimeout { return _allowsNextDrawableTimeout; }
+- (void)setAllowsNextDrawableTimeout:(BOOL)allows { _allowsNextDrawableTimeout = allows; }
+
+- (CAMetalDrawable *)nextDrawable {
+    uint32_t w = _drawableSize.width > 1.0 ? (uint32_t)_drawableSize.width : 64U;
+    uint32_t h = _drawableSize.height > 1.0 ? (uint32_t)_drawableSize.height : 64U;
+    if (w > 256U) w = 256U;
+    if (h > 256U) h = 256U;
+    void *tex = CAIOSurfaceCreate(w, h, _pixelFormat);
+    uint64_t did = ++_nextDrawableSeq;
+    return [[CAMetalDrawable alloc] initWithLayer:self texture:tex drawableID:did];
+}
+
+@end
+
+@implementation CAOpenGLLayer
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _asynchronous = NO;
+        _colorspace = NULL;
+        _wantsEDR = NO;
+        _drawCount = 0;
+    }
+    return self;
+}
+
+- (BOOL)isAsynchronous { return _asynchronous; }
+- (void)setAsynchronous:(BOOL)async { _asynchronous = async; }
+- (void *)colorspace { return _colorspace; }
+- (void)setColorspace:(void *)cs { _colorspace = cs; }
+- (BOOL)wantsExtendedDynamicRangeContent { return _wantsEDR; }
+- (void)setWantsExtendedDynamicRangeContent:(BOOL)wants { _wantsEDR = wants; }
+- (BOOL)canDrawInCGLContext:(void *)ctx pixelFormat:(void *)pf forLayerTime:(double)t displayTime:(const void *)ts {
+    (void)ctx; (void)pf; (void)t; (void)ts;
+    return !_hidden;
+}
+- (void)drawInCGLContext:(void *)ctx pixelFormat:(void *)pf forLayerTime:(double)t displayTime:(const void *)ts {
+    (void)ctx; (void)pf; (void)t; (void)ts;
+    _drawCount++;
+}
+- (uint32_t)renderedFrameCount { return _drawCount; }
+
+@end
+
+/* ============================================================================
+ * 39. CARenderer & 40. CAContext
+ * ============================================================================ */
+
+@implementation CARenderer
+
++ (CARenderer *)rendererWithMTLTexture:(void *)tex options:(id)options {
+    (void)options;
+    CARenderer *r = [[self alloc] init];
+    if (r) r->_context = tex;
+    return r;
+}
+
++ (CARenderer *)rendererWithCGLContext:(void *)ctx options:(id)options {
+    (void)options;
+    CARenderer *r = [[self alloc] init];
+    if (r) r->_context = ctx;
+    return r;
+}
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _layer = nil;
+        _bounds = (QCRect){{0.0, 0.0}, {0.0, 0.0}};
+        _dirtyRect = (QCRect){{0.0, 0.0}, {0.0, 0.0}};
+        _hasDirty = NO;
+        _context = NULL;
+        _currentFrameTime = 0.0;
+        _renderedFrames = 0;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_layer) [_layer release];
+    [super dealloc];
+}
+
+- (QCLayer *)layer { return _layer; }
+- (void)setLayer:(QCLayer *)layer {
+    if (layer) [layer retain];
+    if (_layer) [_layer release];
+    _layer = layer;
+}
+- (QCRect)bounds { return _bounds; }
+- (void)setBounds:(QCRect)bounds { _bounds = bounds; }
+- (void *)context { return _context; }
+
+- (void)beginFrameAtTime:(double)timeStamp timeStamp:(void *)cvTimeStamp {
+    (void)cvTimeStamp;
+    _currentFrameTime = timeStamp;
+}
+
+- (QCRect)updateBounds {
+    return _hasDirty ? _dirtyRect : _bounds;
+}
+
+- (void)addUpdateRect:(QCRect)rect {
+    if (!_hasDirty) {
+        _dirtyRect = rect;
+        _hasDirty = YES;
+        return;
+    }
+    double minX = _dirtyRect.origin.x < rect.origin.x ? _dirtyRect.origin.x : rect.origin.x;
+    double minY = _dirtyRect.origin.y < rect.origin.y ? _dirtyRect.origin.y : rect.origin.y;
+    double maxX1 = _dirtyRect.origin.x + _dirtyRect.size.width;
+    double maxX2 = rect.origin.x + rect.size.width;
+    double maxY1 = _dirtyRect.origin.y + _dirtyRect.size.height;
+    double maxY2 = rect.origin.y + rect.size.height;
+    double maxX = maxX1 > maxX2 ? maxX1 : maxX2;
+    double maxY = maxY1 > maxY2 ? maxY1 : maxY2;
+    _dirtyRect = (QCRect){{minX, minY}, {maxX - minX, maxY - minY}};
+}
+
+- (void)render {
+    _renderedFrames++;
+}
+
+- (double)nextFrameTime {
+    return _currentFrameTime + (1.0 / 60.0);
+}
+
+- (void)endFrame {
+    _hasDirty = NO;
+    _dirtyRect = (QCRect){{0.0, 0.0}, {0.0, 0.0}};
+}
+
+- (uint32_t)renderedFrames { return _renderedFrames; }
+
+@end
+
+static id g_context_slots[QC_CONTEXT_MAX_SLOTS];
+static BOOL g_context_slot_used[QC_CONTEXT_MAX_SLOTS];
+static pthread_mutex_t g_context_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+
+@implementation CAContext
+
++ (CAContext *)localContext {
+    return [[self alloc] init];
+}
+
++ (CAContext *)localContextWithOptions:(id)options {
+    (void)options;
+    return [[self alloc] init];
+}
+
++ (CAContext *)remoteContextWithOptions:(id)options {
+    (void)options;
+    return [[self alloc] init];
+}
+
++ (id)objectForSlot:(uint32_t)slot {
+    if (slot == 0 || slot > QC_CONTEXT_MAX_SLOTS) return nil;
+    pthread_mutex_lock(&g_context_slot_lock);
+    id obj = g_context_slot_used[slot - 1] ? g_context_slots[slot - 1] : nil;
+    pthread_mutex_unlock(&g_context_slot_lock);
+    return obj;
+}
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _renderCtx = CARenderContextNew(0U, 0U);
+        _contextId = CARenderContextGetId(_renderCtx);
+        _layer = nil;
+        _colorspace = NULL;
+        _commitPriority = 100U;
+        _colorMatchUntaggedContent = YES;
+        _level = 0.0f;
+        _valid = YES;
+        _fencePort = 0U;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_layer) [_layer release];
+    if (_renderCtx) CARenderContextDestroy(_renderCtx);
+    [super dealloc];
+}
+
+- (uint32_t)contextId { return _contextId; }
+- (QCLayer *)layer { return _layer; }
+- (void)setLayer:(QCLayer *)layer {
+    if (layer) [layer retain];
+    if (_layer) [_layer release];
+    _layer = layer;
+}
+- (void *)colorspace { return _colorspace; }
+- (void)setColorspace:(void *)cs { _colorspace = cs; }
+- (uint32_t)commitPriority { return _commitPriority; }
+- (void)setCommitPriority:(uint32_t)prio { _commitPriority = prio; }
+- (BOOL)colorMatchUntaggedContent { return _colorMatchUntaggedContent; }
+- (void)setColorMatchUntaggedContent:(BOOL)match { _colorMatchUntaggedContent = match; }
+- (float)level { return _level; }
+- (void)setLevel:(float)level {
+    _level = level;
+    if (_renderCtx) CARenderContextSetLevel(_renderCtx, level);
+}
+- (BOOL)isValid { return _valid; }
+
+- (uint32_t)createFencePort {
+    static uint32_t s_fence = 0x5000U;
+    _fencePort = __atomic_add_fetch(&s_fence, 1U, __ATOMIC_SEQ_CST);
+    return _fencePort;
+}
+- (void)setFencePort:(uint32_t)port { _fencePort = port; }
+
+- (uint32_t)createSlot {
+    uint32_t found = 0U;
+    pthread_mutex_lock(&g_context_slot_lock);
+    for (uint32_t i = 0; i < QC_CONTEXT_MAX_SLOTS; ++i) {
+        if (!g_context_slot_used[i]) {
+            g_context_slot_used[i] = YES;
+            g_context_slots[i] = nil;
+            found = i + 1U;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_context_slot_lock);
+    return found;
+}
+
+- (void)setObject:(id)obj forSlot:(uint32_t)slot {
+    if (slot == 0 || slot > QC_CONTEXT_MAX_SLOTS) return;
+    if (obj) [obj retain];
+    pthread_mutex_lock(&g_context_slot_lock);
+    id old = nil;
+    if (g_context_slot_used[slot - 1]) {
+        old = g_context_slots[slot - 1];
+        g_context_slots[slot - 1] = obj;
+    }
+    pthread_mutex_unlock(&g_context_slot_lock);
+    if (old) [old release];
+}
+
+- (void)deleteSlot:(uint32_t)slot {
+    if (slot == 0 || slot > QC_CONTEXT_MAX_SLOTS) return;
+    pthread_mutex_lock(&g_context_slot_lock);
+    id old = g_context_slots[slot - 1];
+    g_context_slots[slot - 1] = nil;
+    g_context_slot_used[slot - 1] = NO;
+    pthread_mutex_unlock(&g_context_slot_lock);
+    if (old) [old release];
+}
+
+- (void)invalidate {
+    _valid = NO;
+}
+
+@end
+
+/* ============================================================================
+ * 41. CAEmitterCell & 42. CAEmitterLayer
+ * ============================================================================ */
+
+@implementation CAEmitterCell
+
++ (CAEmitterCell *)emitterCell {
+    return [[self alloc] init];
+}
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _name[0] = '\0';
+        _enabled = YES;
+        _birthRate = 0.0f;
+        _lifetime = 0.0f;
+        _lifetimeRange = 0.0f;
+        _velocity = 0.0;
+        _scale = 1.0;
+        _spin = 0.0;
+        _emissionLongitude = 0.0;
+        _emissionRange = 0.0;
+    }
+    return self;
+}
+
+- (const char *)name { return _name; }
+- (void)setName:(const char *)name { qc_copy_str(_name, sizeof(_name), name); }
+- (BOOL)isEnabled { return _enabled; }
+- (void)setEnabled:(BOOL)enabled { _enabled = enabled; }
+- (float)birthRate { return _birthRate; }
+- (void)setBirthRate:(float)rate { _birthRate = rate >= 0.0f ? rate : 0.0f; }
+- (float)lifetime { return _lifetime; }
+- (void)setLifetime:(float)lt { _lifetime = lt >= 0.0f ? lt : 0.0f; }
+- (float)lifetimeRange { return _lifetimeRange; }
+- (void)setLifetimeRange:(float)range { _lifetimeRange = range >= 0.0f ? range : 0.0f; }
+- (double)velocity { return _velocity; }
+- (void)setVelocity:(double)v { _velocity = v; }
+- (double)scale { return _scale; }
+- (void)setScale:(double)s { _scale = s; }
+- (double)spin { return _spin; }
+- (void)setSpin:(double)s { _spin = s; }
+- (double)emissionRange { return _emissionRange; }
+- (void)setEmissionRange:(double)r { _emissionRange = r; }
+
+@end
+
+@implementation CAEmitterLayer
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        _cellCount = 0;
+        _birthRate = 1.0f;
+        _lifetime = 1.0f;
+        _emitterPosition = (QCPoint){0.0, 0.0};
+        _emitterSize = (QCSize){0.0, 0.0};
+        qc_copy_str(_emitterShape, sizeof(_emitterShape), kCAEmitterLayerPoint);
+        qc_copy_str(_renderMode, sizeof(_renderMode), kCAEmitterLayerUnordered);
+        _seed = 0U;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    for (size_t i = 0; i < _cellCount; ++i) {
+        [_cells[i] release];
+    }
+    [super dealloc];
+}
+
+- (void)addEmitterCell:(CAEmitterCell *)cell {
+    if (!cell || _cellCount >= QC_EMITTER_MAX_CELLS) return;
+    [cell retain];
+    _cells[_cellCount++] = cell;
+}
+- (size_t)emitterCellCount { return _cellCount; }
+- (CAEmitterCell *)emitterCellAtIndex:(size_t)idx {
+    return (idx < _cellCount) ? _cells[idx] : nil;
+}
+- (float)birthRate { return _birthRate; }
+- (void)setBirthRate:(float)rate { _birthRate = rate >= 0.0f ? rate : 0.0f; }
+- (float)lifetime { return _lifetime; }
+- (void)setLifetime:(float)lt { _lifetime = lt >= 0.0f ? lt : 0.0f; }
+- (QCPoint)emitterPosition { return _emitterPosition; }
+- (void)setEmitterPosition:(QCPoint)pos { _emitterPosition = pos; }
+- (QCSize)emitterSize { return _emitterSize; }
+- (void)setEmitterSize:(QCSize)size { _emitterSize = size; }
+- (const char *)emitterShape { return _emitterShape; }
+- (void)setEmitterShape:(const char *)shape { qc_copy_str(_emitterShape, sizeof(_emitterShape), shape); }
+- (const char *)renderMode { return _renderMode; }
+- (void)setRenderMode:(const char *)mode { qc_copy_str(_renderMode, sizeof(_renderMode), mode); }
+- (uint32_t)seed { return _seed; }
+- (void)setSeed:(uint32_t)seed { _seed = seed; }
+
+- (double)expectedActiveParticleCount {
+    double sum = 0.0;
+    for (size_t i = 0; i < _cellCount; ++i) {
+        if ([_cells[i] isEnabled]) {
+            sum += (double)([_cells[i] birthRate] * _birthRate) * (double)([_cells[i] lifetime] * _lifetime);
+        }
+    }
+    return sum;
+}
+
+@end
+
+/* ============================================================================
  * Exported Objective-C Class & Metaclass Symbol Descriptors (ELF + Mach-O ABI)
  * ============================================================================ */
 
@@ -1886,25 +3388,46 @@ static pthread_mutex_t g_ws_singleton_lock = PTHREAD_MUTEX_INITIALIZER;
     void *_OBJC_CLASS_$_##CLS __attribute__((visibility("default"))) = (void *)#CLS; \
     void *_OBJC_METACLASS_$_##CLS __attribute__((visibility("default"))) = (void *)#CLS;
 
+QC_EXPORT_OBJC_SYMBOLS(CAAnimation)
+QC_EXPORT_OBJC_SYMBOLS(CAAnimationGroup)
 QC_EXPORT_OBJC_SYMBOLS(CABackdropLayer)
+QC_EXPORT_OBJC_SYMBOLS(CABasicAnimation)
 QC_EXPORT_OBJC_SYMBOLS(CABatchHandle)
+QC_EXPORT_OBJC_SYMBOLS(CAContext)
 QC_EXPORT_OBJC_SYMBOLS(CADisplay)
 QC_EXPORT_OBJC_SYMBOLS(CADisplayLink)
 QC_EXPORT_OBJC_SYMBOLS(CAEDRMetadata)
+QC_EXPORT_OBJC_SYMBOLS(CAEmitterCell)
+QC_EXPORT_OBJC_SYMBOLS(CAEmitterLayer)
 QC_EXPORT_OBJC_SYMBOLS(CAFilter)
+QC_EXPORT_OBJC_SYMBOLS(CAGradientLayer)
 QC_EXPORT_OBJC_SYMBOLS(CAKeyframeAnimation)
+QC_EXPORT_OBJC_SYMBOLS(CALayer)
 QC_EXPORT_OBJC_SYMBOLS(CALayerHost)
+QC_EXPORT_OBJC_SYMBOLS(CAMediaTimingFunction)
+QC_EXPORT_OBJC_SYMBOLS(CAMetalDrawable)
+QC_EXPORT_OBJC_SYMBOLS(CAMetalLayer)
 QC_EXPORT_OBJC_SYMBOLS(CAMutableMeshTransform)
+QC_EXPORT_OBJC_SYMBOLS(CAOpenGLLayer)
 QC_EXPORT_OBJC_SYMBOLS(CAPackage)
 QC_EXPORT_OBJC_SYMBOLS(CAPortalLayer)
+QC_EXPORT_OBJC_SYMBOLS(CAPropertyAnimation)
 QC_EXPORT_OBJC_SYMBOLS(CARemoteEffect)
 QC_EXPORT_OBJC_SYMBOLS(CARemoteEffectGroup)
 QC_EXPORT_OBJC_SYMBOLS(CARemoteExternalEffect)
 QC_EXPORT_OBJC_SYMBOLS(CARemotePropertyEffect)
+QC_EXPORT_OBJC_SYMBOLS(CARenderer)
+QC_EXPORT_OBJC_SYMBOLS(CAReplicatorLayer)
+QC_EXPORT_OBJC_SYMBOLS(CAScrollLayer)
+QC_EXPORT_OBJC_SYMBOLS(CAShapeLayer)
 QC_EXPORT_OBJC_SYMBOLS(CASpringAnimation)
 QC_EXPORT_OBJC_SYMBOLS(CAStateController)
 QC_EXPORT_OBJC_SYMBOLS(CAStereoMetalTexture)
 QC_EXPORT_OBJC_SYMBOLS(CATextLayer)
+QC_EXPORT_OBJC_SYMBOLS(CATiledLayer)
+QC_EXPORT_OBJC_SYMBOLS(CATransaction)
 QC_EXPORT_OBJC_SYMBOLS(CATransformLayer)
+QC_EXPORT_OBJC_SYMBOLS(CATransition)
+QC_EXPORT_OBJC_SYMBOLS(CAValueFunction)
 QC_EXPORT_OBJC_SYMBOLS(CAWindowServer)
 #endif

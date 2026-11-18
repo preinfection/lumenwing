@@ -689,4 +689,511 @@
 - (size_t)stateCount;
 @end
 
+/* ============================================================================
+ * Phase 2 Extension: 21 Additional CoreAnimation Public & Layer/Animation Classes
+ * (Bringing Total to 42 Stateful QuartzCore Objective-C Classes)
+ * ============================================================================ */
+
+/* 22. CAMediaTimingFunction */
+@interface CAMediaTimingFunction : QCObject {
+    float _c1x;
+    float _c1y;
+    float _c2x;
+    float _c2y;
+}
++ (CAMediaTimingFunction *)functionWithName:(const char *)name;
++ (CAMediaTimingFunction *)functionWithControlPoints:(float)c1x :(float)c1y :(float)c2x :(float)c2y;
+- (id)initWithControlPoints:(float)c1x :(float)c1y :(float)c2x :(float)c2y;
+- (void)getControlPointAtIndex:(size_t)idx values:(float[2])outPtr;
+- (double)solveForInput:(double)x;
+@end
+
+/* 23. CAValueFunction */
+@interface CAValueFunction : QCObject {
+    char _name[64];
+}
++ (CAValueFunction *)functionWithName:(const char *)name;
+- (id)initWithName:(const char *)name;
+- (const char *)name;
+- (size_t)inputCount;
+- (size_t)outputCount;
+- (BOOL)applyInputs:(const double *)inputs outTransform:(CATransform3D *)outTransform;
+@end
+
+/* 24. CAAnimation */
+@interface CAAnimation : QCAnimation {
+    CAMediaTimingFunction *_timingFunction;
+    id _delegate;
+}
++ (id)defaultValueForKey:(const char *)key;
+- (CAMediaTimingFunction *)timingFunction;
+- (void)setTimingFunction:(CAMediaTimingFunction *)fn;
+- (id)delegate;
+- (void)setDelegate:(id)delegate;
+- (BOOL)shouldArchiveValueForKey:(const char *)key;
+- (double)mappedProgress:(double)rawProgress;
+@end
+
+/* 25. CAPropertyAnimation */
+@interface CAPropertyAnimation : CAAnimation {
+    BOOL _additive;
+    BOOL _cumulative;
+    CAValueFunction *_valueFunction;
+}
+- (BOOL)isAdditive;
+- (void)setAdditive:(BOOL)additive;
+- (BOOL)isCumulative;
+- (void)setCumulative:(BOOL)cumulative;
+- (CAValueFunction *)valueFunction;
+- (void)setValueFunction:(CAValueFunction *)fn;
+@end
+
+/* 26. CABasicAnimation */
+@interface CABasicAnimation : CAPropertyAnimation {
+    id _fromValue;
+    id _toValue;
+    id _byValue;
+    BOOL _hasByScalar;
+}
+- (id)fromValue;
+- (void)setFromValue:(id)val;
+- (id)toValue;
+- (void)setToValue:(id)val;
+- (id)byValue;
+- (void)setByValue:(id)val;
+- (double)interpolateAtProgress:(double)progress baseValue:(double)baseValue;
+@end
+
+/* 27. CAAnimationGroup */
+#define QC_ANIM_GROUP_MAX 32
+@interface CAAnimationGroup : CAAnimation {
+    QCAnimation *_animations[QC_ANIM_GROUP_MAX];
+    size_t _animCount;
+}
+- (void)addAnimation:(QCAnimation *)anim;
+- (void)setAnimations:(QCAnimation * const *)anims count:(size_t)count;
+- (size_t)animationCount;
+- (QCAnimation *)animationAtIndex:(size_t)idx;
+- (double)effectiveChildDurationAtIndex:(size_t)idx;
+@end
+
+/* 28. CATransition */
+@interface CATransition : CAAnimation {
+    char _type[32];
+    char _subtype[32];
+    float _startProgress;
+    float _endProgress;
+    id _filter;
+}
+- (const char *)type;
+- (void)setType:(const char *)type;
+- (const char *)subtype;
+- (void)setSubtype:(const char *)subtype;
+- (float)startProgress;
+- (void)setStartProgress:(float)p;
+- (float)endProgress;
+- (void)setEndProgress:(float)p;
+- (id)filter;
+- (void)setFilter:(id)filter;
+- (double)clampedProgressForInput:(double)progress;
+@end
+
+/* 29. CATransaction */
+typedef void (*QCTxnCompletionCallback)(void *context);
+@interface CATransaction : QCObject
++ (void)begin;
++ (void)commit;
++ (void)flush;
++ (void)lock;
++ (void)unlock;
++ (size_t)stackDepth;
++ (double)animationDuration;
++ (void)setAnimationDuration:(double)dur;
++ (BOOL)disableActions;
++ (void)setDisableActions:(BOOL)disable;
++ (CAMediaTimingFunction *)animationTimingFunction;
++ (void)setAnimationTimingFunction:(CAMediaTimingFunction *)fn;
++ (void)setCompletionCallback:(QCTxnCompletionCallback)cb context:(void *)ctx;
+@end
+
+/* 30. CALayer */
+#define QC_LAYER_MAX_ANIMS 16
+@interface CALayer : QCLayer {
+    char _contentsGravity[32];
+    void *_contents;
+    float _bgRGBA[4];
+    float _borderRGBA[4];
+    double _borderWidth;
+    float _shadowOpacity;
+    double _shadowRadius;
+    QCSize _shadowOffset;
+    BOOL _doubleSided;
+    BOOL _geometryFlipped;
+    BOOL _needsDisplay;
+    BOOL _needsLayout;
+    uint32_t _displayCount;
+    uint32_t _layoutCount;
+    char _animKeys[QC_LAYER_MAX_ANIMS][64];
+    QCAnimation *_anims[QC_LAYER_MAX_ANIMS];
+    size_t _animCount;
+}
+- (const char *)contentsGravity;
+- (void)setContentsGravity:(const char *)gravity;
+- (void *)contents;
+- (void)setContents:(void *)contents;
+- (void)setBackgroundColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
+- (void)getBackgroundColorRGBA:(float[4])outRGBA;
+- (double)borderWidth;
+- (void)setBorderWidth:(double)w;
+- (void)setBorderColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
+- (float)shadowOpacity;
+- (void)setShadowOpacity:(float)opacity;
+- (double)shadowRadius;
+- (void)setShadowRadius:(double)radius;
+- (QCSize)shadowOffset;
+- (void)setShadowOffset:(QCSize)offset;
+- (BOOL)isDoubleSided;
+- (void)setDoubleSided:(BOOL)ds;
+- (BOOL)isGeometryFlipped;
+- (void)setGeometryFlipped:(BOOL)flipped;
+- (void)setNeedsDisplay;
+- (BOOL)needsDisplay;
+- (void)displayIfNeeded;
+- (uint32_t)displayPassCount;
+- (void)setNeedsLayout;
+- (BOOL)needsLayout;
+- (void)layoutIfNeeded;
+- (void)layoutSublayers;
+- (uint32_t)layoutPassCount;
+- (void)addAnimation:(QCAnimation *)anim forKey:(const char *)key;
+- (QCAnimation *)animationForKey:(const char *)key;
+- (void)removeAnimationForKey:(const char *)key;
+- (void)removeAllAnimations;
+- (size_t)animationCount;
+@end
+
+/* 31. CAShapeLayer */
+@interface CAShapeLayer : CALayer {
+    QCPoint *_pathPoints;
+    size_t _pathPointCount;
+    BOOL _pathClosed;
+    char _fillRule[32];
+    double _lineWidth;
+    double _miterLimit;
+    char _lineCap[32];
+    char _lineJoin[32];
+    double _lineDashPhase;
+    double _strokeStart;
+    double _strokeEnd;
+    float _fillRGBA[4];
+    float _strokeRGBA[4];
+}
+- (void)setPathPoints:(const QCPoint *)pts count:(size_t)count closed:(BOOL)closed;
+- (size_t)pathPointCount;
+- (BOOL)isPathClosed;
+- (const char *)fillRule;
+- (void)setFillRule:(const char *)rule;
+- (double)lineWidth;
+- (void)setLineWidth:(double)w;
+- (double)miterLimit;
+- (void)setMiterLimit:(double)m;
+- (const char *)lineCap;
+- (void)setLineCap:(const char *)cap;
+- (const char *)lineJoin;
+- (void)setLineJoin:(const char *)join;
+- (double)lineDashPhase;
+- (void)setLineDashPhase:(double)phase;
+- (double)strokeStart;
+- (void)setStrokeStart:(double)s;
+- (double)strokeEnd;
+- (void)setStrokeEnd:(double)e;
+- (void)setFillColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
+- (void)setStrokeColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
+- (double)computedPathLength;
+- (BOOL)containsFillPoint:(QCPoint)pt;
+@end
+
+/* 32. CAGradientLayer */
+#define QC_GRADIENT_MAX_STOPS 16
+@interface CAGradientLayer : CALayer {
+    char _type[32];
+    QCPoint _startPoint;
+    QCPoint _endPoint;
+    float _stopRGBA[QC_GRADIENT_MAX_STOPS][4];
+    double _stopLocations[QC_GRADIENT_MAX_STOPS];
+    size_t _stopCount;
+}
+- (const char *)type;
+- (void)setType:(const char *)type;
+- (QCPoint)startPoint;
+- (void)setStartPoint:(QCPoint)pt;
+- (QCPoint)endPoint;
+- (void)setEndPoint:(QCPoint)pt;
+- (void)setColorStopsRGBA:(const float (*)[4])colors locations:(const double *)locs count:(size_t)count;
+- (size_t)stopCount;
+- (void)sampleColorAtPoint:(QCPoint)unitPt outRGBA:(float[4])outRGBA;
+@end
+
+/* 33. CAReplicatorLayer */
+@interface CAReplicatorLayer : CALayer {
+    size_t _instanceCount;
+    BOOL _preservesDepth;
+    double _instanceDelay;
+    CATransform3D _instanceTransform;
+    float _instanceColor[4];
+    float _instanceRedOffset;
+    float _instanceGreenOffset;
+    float _instanceBlueOffset;
+    float _instanceAlphaOffset;
+}
+- (size_t)instanceCount;
+- (void)setInstanceCount:(size_t)count;
+- (BOOL)preservesDepth;
+- (void)setPreservesDepth:(BOOL)preserves;
+- (double)instanceDelay;
+- (void)setInstanceDelay:(double)delay;
+- (CATransform3D)instanceTransform;
+- (void)setInstanceTransform:(CATransform3D)t;
+- (void)setInstanceColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
+- (void)setInstanceOffsetsRed:(float)dr green:(float)dg blue:(float)db alpha:(float)da;
+- (CATransform3D)transformForInstanceAtIndex:(size_t)idx;
+- (void)colorForInstanceAtIndex:(size_t)idx outRGBA:(float[4])outRGBA;
+@end
+
+/* 34. CAScrollLayer */
+@interface CAScrollLayer : CALayer {
+    char _scrollMode[32];
+    QCPoint _scrollOrigin;
+}
+- (const char *)scrollMode;
+- (void)setScrollMode:(const char *)mode;
+- (QCPoint)scrollOrigin;
+- (void)scrollToPoint:(QCPoint)pt;
+- (void)scrollToRect:(QCRect)rect;
+@end
+
+/* 35. CATiledLayer */
+@interface CATiledLayer : CALayer {
+    size_t _levelsOfDetail;
+    size_t _levelsOfDetailBias;
+    QCSize _tileSize;
+}
++ (double)fadeDuration;
+- (size_t)levelsOfDetail;
+- (void)setLevelsOfDetail:(size_t)lod;
+- (size_t)levelsOfDetailBias;
+- (void)setLevelsOfDetailBias:(size_t)bias;
+- (QCSize)tileSize;
+- (void)setTileSize:(QCSize)size;
+- (size_t)tileColumnsForBounds;
+- (size_t)tileRowsForBounds;
+@end
+
+/* 36. CAMetalDrawable & 37. CAMetalLayer */
+@class CAMetalLayer;
+@interface CAMetalDrawable : QCObject {
+    CAMetalLayer *_layer;
+    void *_texture;
+    uint64_t _drawableID;
+    double _presentedTime;
+    BOOL _presented;
+}
+- (id)initWithLayer:(CAMetalLayer *)layer texture:(void *)tex drawableID:(uint64_t)did;
+- (CAMetalLayer *)layer;
+- (void *)texture;
+- (uint64_t)drawableID;
+- (double)presentedTime;
+- (BOOL)isPresented;
+- (void)present;
+- (void)presentAtTime:(double)presentationTime;
+@end
+
+@interface CAMetalLayer : CALayer {
+    void *_device;
+    void *_preferredDevice;
+    uint32_t _pixelFormat;
+    BOOL _framebufferOnly;
+    QCSize _drawableSize;
+    size_t _maximumDrawableCount;
+    BOOL _presentsWithTransaction;
+    void *_colorspace;
+    BOOL _wantsEDR;
+    CAEDRMetadata *_edrMetadata;
+    BOOL _displaySyncEnabled;
+    BOOL _allowsNextDrawableTimeout;
+    uint64_t _nextDrawableSeq;
+}
+- (void *)device;
+- (void)setDevice:(void *)device;
+- (void *)preferredDevice;
+- (uint32_t)pixelFormat;
+- (void)setPixelFormat:(uint32_t)fmt;
+- (BOOL)framebufferOnly;
+- (void)setFramebufferOnly:(BOOL)fbOnly;
+- (QCSize)drawableSize;
+- (void)setDrawableSize:(QCSize)size;
+- (size_t)maximumDrawableCount;
+- (void)setMaximumDrawableCount:(size_t)count;
+- (BOOL)presentsWithTransaction;
+- (void)setPresentsWithTransaction:(BOOL)presents;
+- (void *)colorspace;
+- (void)setColorspace:(void *)cs;
+- (BOOL)wantsExtendedDynamicRangeContent;
+- (void)setWantsExtendedDynamicRangeContent:(BOOL)wants;
+- (CAEDRMetadata *)EDRMetadata;
+- (void)setEDRMetadata:(CAEDRMetadata *)meta;
+- (BOOL)displaySyncEnabled;
+- (void)setDisplaySyncEnabled:(BOOL)sync;
+- (BOOL)allowsNextDrawableTimeout;
+- (void)setAllowsNextDrawableTimeout:(BOOL)allows;
+- (CAMetalDrawable *)nextDrawable;
+@end
+
+/* 38. CAOpenGLLayer */
+@interface CAOpenGLLayer : CALayer {
+    BOOL _asynchronous;
+    void *_colorspace;
+    BOOL _wantsEDR;
+    uint32_t _drawCount;
+}
+- (BOOL)isAsynchronous;
+- (void)setAsynchronous:(BOOL)async;
+- (void *)colorspace;
+- (void)setColorspace:(void *)cs;
+- (BOOL)wantsExtendedDynamicRangeContent;
+- (void)setWantsExtendedDynamicRangeContent:(BOOL)wants;
+- (BOOL)canDrawInCGLContext:(void *)ctx pixelFormat:(void *)pf forLayerTime:(double)t displayTime:(const void *)ts;
+- (void)drawInCGLContext:(void *)ctx pixelFormat:(void *)pf forLayerTime:(double)t displayTime:(const void *)ts;
+- (uint32_t)renderedFrameCount;
+@end
+
+/* 39. CARenderer */
+@interface CARenderer : QCObject {
+    QCLayer *_layer;
+    QCRect _bounds;
+    QCRect _dirtyRect;
+    BOOL _hasDirty;
+    void *_context;
+    double _currentFrameTime;
+    uint32_t _renderedFrames;
+}
++ (CARenderer *)rendererWithMTLTexture:(void *)tex options:(id)options;
++ (CARenderer *)rendererWithCGLContext:(void *)ctx options:(id)options;
+- (QCLayer *)layer;
+- (void)setLayer:(QCLayer *)layer;
+- (QCRect)bounds;
+- (void)setBounds:(QCRect)bounds;
+- (void *)context;
+- (void)beginFrameAtTime:(double)timeStamp timeStamp:(void *)cvTimeStamp;
+- (QCRect)updateBounds;
+- (void)addUpdateRect:(QCRect)rect;
+- (void)render;
+- (double)nextFrameTime;
+- (void)endFrame;
+- (uint32_t)renderedFrames;
+@end
+
+/* 40. CAContext */
+#define QC_CONTEXT_MAX_SLOTS 32
+@interface CAContext : QCObject {
+    CARenderContext *_renderCtx;
+    uint32_t _contextId;
+    QCLayer *_layer;
+    void *_colorspace;
+    uint32_t _commitPriority;
+    BOOL _colorMatchUntaggedContent;
+    float _level;
+    BOOL _valid;
+    uint32_t _fencePort;
+}
++ (CAContext *)localContext;
++ (CAContext *)localContextWithOptions:(id)options;
++ (CAContext *)remoteContextWithOptions:(id)options;
++ (id)objectForSlot:(uint32_t)slot;
+- (uint32_t)contextId;
+- (QCLayer *)layer;
+- (void)setLayer:(QCLayer *)layer;
+- (void *)colorspace;
+- (void)setColorspace:(void *)cs;
+- (uint32_t)commitPriority;
+- (void)setCommitPriority:(uint32_t)prio;
+- (BOOL)colorMatchUntaggedContent;
+- (void)setColorMatchUntaggedContent:(BOOL)match;
+- (float)level;
+- (void)setLevel:(float)level;
+- (BOOL)isValid;
+- (uint32_t)createFencePort;
+- (void)setFencePort:(uint32_t)port;
+- (uint32_t)createSlot;
+- (void)setObject:(id)obj forSlot:(uint32_t)slot;
+- (void)deleteSlot:(uint32_t)slot;
+- (void)invalidate;
+@end
+
+/* 41. CAEmitterCell & 42. CAEmitterLayer */
+@interface CAEmitterCell : QCObject {
+    char _name[64];
+    BOOL _enabled;
+    float _birthRate;
+    float _lifetime;
+    float _lifetimeRange;
+    double _velocity;
+    double _scale;
+    double _spin;
+    double _emissionLongitude;
+    double _emissionRange;
+}
++ (CAEmitterCell *)emitterCell;
+- (const char *)name;
+- (void)setName:(const char *)name;
+- (BOOL)isEnabled;
+- (void)setEnabled:(BOOL)enabled;
+- (float)birthRate;
+- (void)setBirthRate:(float)rate;
+- (float)lifetime;
+- (void)setLifetime:(float)lt;
+- (float)lifetimeRange;
+- (void)setLifetimeRange:(float)range;
+- (double)velocity;
+- (void)setVelocity:(double)v;
+- (double)scale;
+- (void)setScale:(double)s;
+- (double)spin;
+- (void)setSpin:(double)s;
+- (double)emissionRange;
+- (void)setEmissionRange:(double)r;
+@end
+
+#define QC_EMITTER_MAX_CELLS 16
+@interface CAEmitterLayer : CALayer {
+    CAEmitterCell *_cells[QC_EMITTER_MAX_CELLS];
+    size_t _cellCount;
+    float _birthRate;
+    float _lifetime;
+    QCPoint _emitterPosition;
+    QCSize _emitterSize;
+    char _emitterShape[32];
+    char _renderMode[32];
+    uint32_t _seed;
+}
+- (void)addEmitterCell:(CAEmitterCell *)cell;
+- (size_t)emitterCellCount;
+- (CAEmitterCell *)emitterCellAtIndex:(size_t)idx;
+- (float)birthRate;
+- (void)setBirthRate:(float)rate;
+- (float)lifetime;
+- (void)setLifetime:(float)lt;
+- (QCPoint)emitterPosition;
+- (void)setEmitterPosition:(QCPoint)pos;
+- (QCSize)emitterSize;
+- (void)setEmitterSize:(QCSize)size;
+- (const char *)emitterShape;
+- (void)setEmitterShape:(const char *)shape;
+- (const char *)renderMode;
+- (void)setRenderMode:(const char *)mode;
+- (uint32_t)seed;
+- (void)setSeed:(uint32_t)seed;
+- (double)expectedActiveParticleCount;
+@end
+
 #endif /* QUARTZCORE_OBJC_H */
