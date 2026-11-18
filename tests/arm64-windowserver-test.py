@@ -852,6 +852,41 @@ class UpdateTokens(unittest.TestCase):
         self.assertEqual((server.windows[7]['level'], server.windows[7]['order']), (3, ('below', 2)))
         server.apply_transaction_operation(*operations[3])
         self.assertFalse(server.windows[7]['ordered'] or server.windows[7]['visible'] or 7 in server.desktop_members)
+    def test_ordering_groups_propagate_visibility_and_unobscured_notifications(self):
+        from arm64_skylight_transaction import decode
+        kernel = Kernel()
+        kernel.ports[1] = dict(kind='guest')
+        server = WindowServer(kernel)
+        endpoint = server.handle(request(32000, connect_body(), [dict(kind='port', name=1, disposition=17), dict(kind='port', name=2, disposition=17)]))['descriptors'][0]['name']
+        server.handle(request(30379, NDR + struct.pack('<4I', 3, 912, 1318, 1319), local=endpoint))
+        for ident in (9, 10, 12):
+            server.windows[ident] = dict(endpoint=endpoint, ordered=False, visible=False, layer_context=ident)
+        # Grouping two unordered windows keeps both unordered until the group is ordered in.
+        ops = decode(bytes((0x59, 0x10, 10, 0xff, 0x10, 9, 0xff)))
+        self.assertEqual(ops, [('AddWindowToWindowOrderingGroup', dict(window=10, place=-1, group=9))])
+        server.apply_transaction_operation(*ops[0])
+        self.assertEqual(server.windows[9]['ordering_group'], [10, 9])
+        self.assertFalse(server.windows[9]['ordered'] or server.windows[10]['ordered'])
+        # Ordering the group orders both members in; attaching sheet 12 above 10 immediately orders 12 in and posts 912 + 1319.
+        server.apply_transaction_operation('SafeOrderWindowGroup', dict(window=9, place=1, relative=0))
+        self.assertTrue(server.windows[9]['ordered'] and server.windows[10]['ordered'])
+        server.handle(request(30117, local=endpoint))  # drain 9 and 10's notifications
+        server.apply_transaction_operation(*decode(bytes((0x59, 0x10, 12, 1, 0x10, 10, 0xff)))[0])
+        self.assertEqual(server.windows[12]['ordering_group'], [10, 12, 9])
+        self.assertTrue(server.windows[12]['ordered'] and server.windows[12]['visible'] and 12 in server.desktop_members)
+        self.assertIn(12, server.unobscured_told)
+        # Ordering out 12 alone leaves 9 and 10 ordered (0x1829383e8); Remove and Clear dissolve membership.
+        server.apply_transaction_operation('SafeOrderWindowGroup', dict(window=12, place=0, relative=0))
+        self.assertFalse(server.windows[12]['ordered'])
+        self.assertTrue(server.windows[9]['ordered'] and server.windows[10]['ordered'])
+        server.apply_transaction_operation(*decode(bytes((0x5a, 0x10, 12, 0xff)))[0])
+        self.assertNotIn('ordering_group', server.windows[12])
+        self.assertEqual(server.windows[9]['ordering_group'], [10, 9])
+        server.apply_transaction_operation(*decode(bytes((0x5b, 0x10, 9, 0xff)))[0])
+        self.assertNotIn('ordering_group', server.windows[9])
+        self.assertNotIn('ordering_group', server.windows[10])
+        with self.assertRaisesRegex(ValueError, 'unknown group window'):
+            server.apply_transaction_operation('AddWindowToWindowOrderingGroup', dict(window=9, place=1, group=99))
     def test_operations_decode_the_bytes_apples_own_encoders_wrote(self):
         # outputs/claude-2/tx-truth.txt: real encoders in a guest, with integers 0x11, 0x22, 0x33, 0x44, 0x55 and doubles 1.5, 2.5, ...
         from arm64_skylight_transaction import decode

@@ -104,11 +104,21 @@ def _order(name):
     return name, parse
 
 
+def _add_to_ordering_group(r):
+    # SLSTransactionAddWindowToWindowOrderingGroup 0x182745b88, server PKGTransactionAddWindowToWindowOrderingGroup 0x182a5f1f8:
+    # window, one signed place byte (ldrsb at 0x182a5f25c: 1 above, -1 below), target group window.
+    window = r.number(); place = r.byte()
+    return dict(window=window, place=place - 256 if place > 127 else place, group=r.number())
+
+
 # opcode -> (SLSTransaction function, decoder). Each layout was read from the function named.
 OPERATIONS = {
     0x01: _order('OrderWindow'),
     0x02: _order('OrderWindowGroup'),
     0x68: _order('SafeOrderWindowGroup'),
+    0x59: ('AddWindowToWindowOrderingGroup', _add_to_ordering_group),
+    0x5a: ('RemoveWindowFromWindowOrderingGroup', lambda r: dict(window=r.number())),  # 0x182745c7c / 0x182a5f30c
+    0x5b: ('ClearWindowOrderingGroup', lambda r: dict(window=r.number())),  # 0x182745d08 / 0x182a5f3bc
     0x06: ('SetWindowLevel', lambda r: dict(window=r.number(), level=r.number())),  # 0x18273b0a8
     0x0c: ('SetWindowSubLevel', lambda r: dict(window=r.number(), level=r.number())),  # 0x18273bcd0
     0x07: _region_op('SetWindowOpaqueShape'),
@@ -163,9 +173,6 @@ STATE_OPERATIONS = {
     0x53: _fields('InvalidateWindowShadow', 'window'),
     0x55: _fields('AddWindowToWindowMovementGroup', 'window', 'group'),
     0x56: _fields('RemoveWindowFromWindowMovementGroup', 'window', 'group'),
-    0x59: _fields('AddWindowToWindowOrderingGroup', 'window', 'place:b', 'group'),
-    0x5a: _fields('RemoveWindowFromWindowOrderingGroup', 'window'),
-    0x5b: _fields('ClearWindowOrderingGroup', 'window'),
     0x61: _fields('SetMenuBarCompanionWindow', 'window', 'companion', 'value'),
     0x6a: _fields('ClearWindowCornerRadius', 'window'),
     0x86: _fields('SetWindowContentBlurRadius', 'window', 'radius'),
