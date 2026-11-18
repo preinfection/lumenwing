@@ -1411,6 +1411,8 @@ class MachVM:
                 return 0,0
             if command==63: # F_GETPROTECTIONCLASS, number from memory of fcntl.h: this disk has no data protection, so ENOTSUP, from memory of xnu for a volume without it. Measured on r72, on the welcome window's path.
                 return 0,45
+            if command==76: # F_FULLFSYNC: flush to physical storage, not needed for read-only view.
+                return 0,0
             if command==48: # F_NOCACHE, xnu kern_descrip.c: sets a caching hint on a vnode's descriptor. Nothing a reader of this read-only view can see.
                 return (0,0) if descriptor in self.files else (0,9)
             if command==50: # F_GETPATH: the descriptor's path as this guest opened it, normalized. Streams have none.
