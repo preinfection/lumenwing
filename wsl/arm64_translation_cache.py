@@ -328,6 +328,113 @@ def _pack_merged_blocks(blocks: dict[tuple, tuple[tuple, bytes]]) -> tuple[int, 
     return count, entries_buf + blob_parts
 
 
+def _entry_key_at(entries_mv: memoryview, idx: int) -> tuple[int, int, int, int]:
+    off = idx * ENTRY_SIZE
+    bin_off, cs_base = struct.unpack_from('<QQ', entries_mv, off)
+    flags, cflags = struct.unpack_from('<II', entries_mv, off + 24)
+    return (bin_off, flags, cflags, cs_base)
+
+
+def _fast_append_merge(
+    prior_mm_view: memoryview,
+    prior_count: int,
+    new_blocks: dict[tuple, tuple[tuple, bytes]],
+) -> tuple[int, bytearray | None]:
+    """Splice newly recorded blocks into an already-sorted mmap'd MCTC0001 payload in O(K log N) without unpacking existing entries."""
+    if not new_blocks:
+        return prior_count, None
+    prior_entries_end = HEADER_SIZE + prior_count * ENTRY_SIZE
+    prior_entries = prior_mm_view[HEADER_SIZE:prior_entries_end]
+    prior_blob = prior_mm_view[prior_entries_end:]
+    prior_blob_len = len(prior_blob)
+    prior_blob_pad = _align8(prior_blob_len) - prior_blob_len
+    base_blob_off = prior_blob_len + prior_blob_pad
+
+    insertions: list[tuple[int, tuple, bytes]] = []
+    lo_hint = 0
+    for key in sorted(new_blocks.keys()):
+        lo, hi = lo_hint, prior_count
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if _entry_key_at(prior_entries, mid) < key:
+                lo = mid + 1
+            else:
+                hi = mid
+        lo_hint = lo
+        if lo < prior_count and _entry_key_at(prior_entries, lo) == key:
+            continue
+        meta, raw_item = new_blocks[key]
+        insertions.append((lo, meta, raw_item))
+
+    if not insertions:
+        return prior_count, None
+
+    entries_out = bytearray()
+    new_blob_tail = bytearray()
+    prev_idx = 0
+    single_entry = bytearray(ENTRY_SIZE)
+
+    for ins_idx, meta, raw_item in insertions:
+        if ins_idx > prev_idx:
+            entries_out.extend(prior_entries[prev_idx * ENTRY_SIZE:ins_idx * ENTRY_SIZE])
+            prev_idx = ins_idx
+        (
+            bin_off,
+            cs_base,
+            flags,
+            cflags,
+            code_size,
+            search_size,
+            guest_size,
+            icount,
+            reloc_count,
+            pad0,
+            jr0,
+            jr1,
+            ji0,
+            ji1,
+            reserved,
+        ) = meta
+        blob_rel_off = base_blob_off + len(new_blob_tail)
+        struct.pack_into(
+            ENTRY_FMT,
+            single_entry,
+            0,
+            bin_off,
+            cs_base,
+            blob_rel_off,
+            flags,
+            cflags,
+            code_size,
+            search_size,
+            guest_size,
+            icount,
+            reloc_count,
+            pad0,
+            jr0,
+            jr1,
+            ji0,
+            ji1,
+            reserved,
+        )
+        entries_out.extend(single_entry)
+        new_blob_tail.extend(raw_item)
+        pad = _align8(len(new_blob_tail)) - len(new_blob_tail)
+        if pad:
+            new_blob_tail.extend(b'\x00' * pad)
+
+    if prev_idx < prior_count:
+        entries_out.extend(prior_entries[prev_idx * ENTRY_SIZE:prior_count * ENTRY_SIZE])
+
+    merged_count = prior_count + len(insertions)
+    merged_payload = bytearray(len(entries_out) + base_blob_off + len(new_blob_tail))
+    pos = len(entries_out)
+    merged_payload[:pos] = entries_out
+    merged_payload[pos:pos + prior_blob_len] = prior_blob
+    merged_payload[pos + base_blob_off:] = new_blob_tail
+    return merged_count, merged_payload
+
+
 def build_mctc_bytes(
     uuid_bytes: bytes,
     unicorn_hash: bytes,
@@ -556,15 +663,13 @@ class TranslationCache:
         )
 
     def register_shared_cache(self, cache) -> bool:
-        """Register all executable mappings of a dyld_shared_cache under its single header UUID."""
+        """Register executable span of a dyld_shared_cache under its single header UUID."""
         if not self.active or self._closed or cache is None:
             return False
         uuid_bytes, uuid_source = extract_shared_cache_uuid(cache)
-        exec_ranges = [
-            (m.address, m.address + m.size)
-            for m in cache.mappings
-            if (m.protection & 4) and m.size > 0
-        ]
+        exec_starts = [m.address for m in cache.mappings if (m.protection & 4) and m.size > 0]
+        exec_ends = [m.address + m.size for m in cache.mappings if (m.protection & 4) and m.size > 0]
+        exec_ranges = [(min(exec_starts), max(exec_ends))] if exec_starts else []
         return self.register_binary(
             uuid_bytes,
             cache.base,
@@ -595,7 +700,7 @@ class TranslationCache:
         return block_count, raw[EXPORT_HDR_SIZE:written]
 
     def stats(self) -> dict:
-        raw = (ctypes.c_uint64 * 8)()
+        raw = (ctypes.c_uint64 * 10)()
         if self.active and not self._closed:
             self.lib.uc_macrun_tc_get_stats(self.machine._uch, raw)
         return dict(
@@ -610,6 +715,8 @@ class TranslationCache:
             relocationsApplied=int(raw[5]),
             codeBytesLoaded=int(raw[6]),
             codeBytesRecorded=int(raw[7]),
+            warmInstantiationMs=round(int(raw[8]) / 1_000_000.0, 3),
+            coldTranslationMs=round(int(raw[9]) / 1_000_000.0, 3),
             loadedFiles=dict(self.loaded_files),
             savedFiles=dict(self.saved_files),
             rejectedFiles=dict(self.rejected_files),
@@ -648,22 +755,31 @@ class TranslationCache:
                 if prior_mapped is None and len(exported_chunks) == 1:
                     # Fast path: single-range cold write already sorted & 8B-aligned by C.
                     merged_count, merged_payload = exported_chunks[0]
-                else:
-                    merged_blocks: dict[tuple, tuple[tuple, bytes]] = {}
-                    if prior_mapped is not None:
-                        mm_view = memoryview(prior_mapped.mm)
+                elif prior_mapped is not None:
+                    new_blocks: dict[tuple, tuple[tuple, bytes]] = {}
+                    for cnt, chunk_payload in exported_chunks:
+                        mv = memoryview(chunk_payload)
                         try:
-                            prior_count = struct.unpack_from('<Q', mm_view, 64)[0]
-                            prior_entries_end = HEADER_SIZE + prior_count * ENTRY_SIZE
-                            merged_blocks.update(
+                            entries_end = cnt * ENTRY_SIZE
+                            new_blocks.update(
                                 _unpack_blocks_from_section(
-                                    mm_view[HEADER_SIZE:prior_entries_end],
-                                    mm_view[prior_entries_end:prior_mapped.size],
-                                    prior_count,
+                                    mv[:entries_end],
+                                    mv[entries_end:],
+                                    cnt,
                                 )
                             )
                         finally:
-                            mm_view.release()
+                            mv.release()
+                    mm_view = memoryview(prior_mapped.mm)
+                    try:
+                        prior_count = struct.unpack_from('<Q', mm_view, 64)[0]
+                        merged_count, merged_payload = _fast_append_merge(mm_view, prior_count, new_blocks)
+                    finally:
+                        mm_view.release()
+                    if merged_payload is None:
+                        continue
+                else:
+                    merged_blocks: dict[tuple, tuple[tuple, bytes]] = {}
                     for cnt, chunk_payload in exported_chunks:
                         mv = memoryview(chunk_payload)
                         try:
