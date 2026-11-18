@@ -7,12 +7,15 @@ fail explicitly. This backend is never selected automatically by macrun.
 """
 import argparse, importlib.util, json, os, struct, sys
 from pathlib import Path
+HERE=Path(__file__).resolve().parent
+if os.environ.get('MACRUN_TC_CACHE')=='1':
+    sys.path.insert(0,str(HERE))
+    import arm64_translation_cache; arm64_translation_cache.prepare_environment()
 sys.path.insert(0,'/root/macrun-tools/arm64-deps')
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_INTR, UC_PROT_ALL, UcError
 from unicorn.arm64_const import UC_ARM64_REG_PC,UC_ARM64_REG_SP,UC_ARM64_REG_LR,UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_X3,UC_ARM64_REG_X16,UC_ARM64_REG_NZCV,UC_CPU_ARM64_MAX
 
-HERE=Path(__file__).resolve().parent
-sys.path.insert(0,str(HERE))
+if str(HERE) not in sys.path: sys.path.insert(0,str(HERE))
 from arm64_process import process_entrypoint,attach_current_process,current_argv0
 import arm64_scout
 spec=importlib.util.spec_from_file_location('macho_audit',HERE/'xcode-audit.py')
@@ -100,16 +103,16 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
     if image['fileType']!=2 or image['encrypted']: raise ValueError('Expected an unencrypted Mach-O executable')
     if image['libraries'] and library_root is None: raise ValueError('Dynamic imports require an ARM64 Darwin runtime/ABI bridge, which is not implemented')
     with path.open('rb') as file:
-        slice_base=0;magic=file.read(4)
+        slice_base=0; slice_length=path.stat().st_size; magic=file.read(4)
         if magic in audit.FATS: # The slice this image is, by the same search as arm64_dyld's Image. The commands below read the slice alone.
             endian,wide=audit.FATS[magic];count=struct.unpack(endian+'I',audit.read_at(file,4,4))[0];stride=32 if wide else 20
             entries=audit.read_at(file,8,count*stride)
             for index in range(count):
                 values=struct.unpack_from(endian+('IIQQII' if wide else 'IIIII'),entries,index*stride)
-                if values[0]==0x100000c and (values[1]&0xffffff)==(image['cpuSubtype']&0xffffff):slice_base=values[2];break
+                if values[0]==0x100000c and (values[1]&0xffffff)==(image['cpuSubtype']&0xffffff):slice_base,slice_length=values[2:4];break
             else:raise ValueError('The ARM64 slice was not found in the universal executable')
         header=audit.read_at(file,slice_base,32); ncmds,command_size=struct.unpack_from('<II',header,16)
-        commands=audit.read_at(file,slice_base+32,command_size); offset=0; segments=[]; entryoff=None
+        commands=audit.read_at(file,slice_base+32,command_size); offset=0; segments=[]; entryoff=None; main_uuid=None
         for _ in range(ncmds):
             command,size=struct.unpack_from('<II',commands,offset); data=commands[offset:offset+size]
             if command==0x19:
@@ -120,6 +123,9 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             elif command==0x80000028:
                 if size<24: raise ValueError('Truncated LC_MAIN')
                 entryoff=struct.unpack_from('<Q',data,8)[0]
+            elif command==0x1b and size>=24:
+                raw_uuid=bytes(data[8:24])
+                if any(raw_uuid): main_uuid=raw_uuid
             offset+=size
         if entryoff is None: raise ValueError('LC_MAIN is required by the probe backend')
         total=sum(((vmaddr%PAGE+vmsize+PAGE-1)//PAGE)*PAGE for vmaddr,vmsize,*_ in segments)
@@ -130,6 +136,10 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         # model. PAC keys stay disabled, so MAX still neither signs nor authenticates.
         if unsigned_pac: machine.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
         import arm64_fast_memory; arm64_fast_memory.install(machine) # Opt-in, MACRUN_FAST_MEMORY=1: see that module.
+        translation_cache=None
+        if os.environ.get('MACRUN_TC_CACHE')=='1':
+            import arm64_translation_cache
+            translation_cache=arm64_translation_cache.install(machine,unsigned_pac=unsigned_pac)
         for address,length,fileoff,filesize,protection in segments:
             base=address&~(PAGE-1); size=((address-base+length+PAGE-1)//PAGE)*PAGE
             if not size: continue
@@ -141,6 +151,16 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             machine.mem_protect(base,size,protection&7)
             if fileoff<=entryoff<fileoff+filesize and protection&4: entry=address+entryoff-fileoff
         if entry is None: raise ValueError('Entry point is outside executable segment data')
+        if translation_cache is not None:
+            uuid_source='LC_UUID'
+            if main_uuid is None:
+                import hashlib; file.seek(slice_base)
+                main_uuid=hashlib.sha256(b'macrun-macho-no-uuid:'+file.read(slice_length)).digest()[:16]
+                uuid_source='sha256-fallback'
+            base_segs=[vm for vm,vmsz,foff,fsz,prot in segments if foff==0 and prot]
+            if base_segs:
+                exec_ranges=[(vm,vm+vmsz) for vm,vmsz,foff,fsz,prot in segments if (prot&4) and vmsz>0]
+                translation_cache.register_binary(main_uuid,min(base_segs),exec_ranges,label=str(path),uuid_source=uuid_source)
     stack=0x7000000000; stack_size=2*1024*1024; sentinel=0x7fff00000000
     machine.mem_map(stack,stack_size); machine.mem_map(sentinel,PAGE)
     machine.reg_write(UC_ARM64_REG_SP,stack+stack_size-16); machine.reg_write(UC_ARM64_REG_LR,sentinel)
@@ -272,6 +292,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             result['libraries']=loader.library_paths; result['unavailableWeakLibraries']=loader.unavailable_weak_libraries
             result['loaderState']=dict(loader.operation,fixedImages=len(loader.fixed))
         if loader is not None: loader.close()
+        if translation_cache is not None: translation_cache.close(flush=False)
         if cache is not None: cache.close()
         raise ExecutionBlocked(str(exc),result) from exc
     def code(uc,address,size,user):
@@ -471,6 +492,8 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
                 liveRegions=len(list(machine.mem_regions())),
                 liveAllocations=len(kernel.allocations) if 'kernel' in locals() else 0,
             )
+        if translation_cache is not None:
+            result['translationCache']=translation_cache.close(flush=True)
         if cache is not None: cache.close()
     return result
 
