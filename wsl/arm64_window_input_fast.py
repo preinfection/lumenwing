@@ -71,6 +71,14 @@ EVENT_HEADER = struct.Struct('<iIII')
 
 _LIBC = None
 _LIBC_READY = None
+_ENV_DATA = getattr(os.environ, '_data', None)
+
+
+def _env_str(key_str, key_bytes):
+    if _ENV_DATA is not None:
+        raw = _ENV_DATA.get(key_bytes)
+        return None if raw is None else raw.decode('utf-8', 'surrogateescape')
+    return os.environ.get(key_str)
 
 
 def _load_libc():
@@ -104,8 +112,13 @@ def _load_libc():
 
 def is_inotify_available():
     """True when Linux inotify (via pyinotify or libc ctypes) is usable and not disabled."""
-    if os.environ.get('MACRUN_DISABLE_INOTIFY') == '1':
+    if _ENV_DATA is not None:
+        if _ENV_DATA.get(b'MACRUN_DISABLE_INOTIFY') == b'1':
+            return False
+    elif os.environ.get('MACRUN_DISABLE_INOTIFY') == '1':
         return False
+    if _LIBC_READY is True:
+        return True
     if _pyinotify is not None and sys.platform.startswith('linux'):
         return True
     return _load_libc() is not None
@@ -270,31 +283,36 @@ class InotifyInputWatcher:
         except OSError:
             pass
 
-    def _sync_from_filesystem_locked(self):
-        """Used once at startup on 9P and off-thread by the 9P relay scanner."""
+    def _collect_v9fs_snapshot(self, include_ancillary=True):
+        """Scan 9P directories outside self._lock so main-thread polls never block on 9P RPCs."""
         inputs = set()
-        flags = set()
-        gw_stat = None
-        commits = set()
-        fmt_stat = None
-
+        input_req = set()
         try:
             with os.scandir(self.input_dir) as it:
                 for entry in it:
                     name = entry.name
                     if name in INPUT_REQUEST_FILES:
-                        flags.add(name)
+                        input_req.add(name)
                     elif name.endswith('.json') and not name.startswith('.'):
                         inputs.add(name)
         except OSError:
             pass
+
+        if not include_ancillary and self._v9fs_snapshot is not None:
+            _, prev_live_flags, gw_stat, prev_commits, fmt_stat = self._v9fs_snapshot
+            return (frozenset(inputs), prev_live_flags, gw_stat, prev_commits, fmt_stat), input_req
+
+        live_flags = set()
+        gw_stat = None
+        commits = set()
+        fmt_stat = None
 
         try:
             with os.scandir(self.live_dir) as it:
                 for entry in it:
                     name = entry.name
                     if name in LIVE_REQUEST_FILES:
-                        flags.add(name)
+                        live_flags.add(name)
                     elif name == 'guest-watch.txt':
                         try:
                             st = entry.stat()
@@ -320,45 +338,58 @@ class InotifyInputWatcher:
         except OSError:
             pass
 
-        snapshot = (frozenset(inputs), frozenset(flags), gw_stat, frozenset(commits), fmt_stat)
-        changed = snapshot != self._v9fs_snapshot
-        if changed:
-            prev_gw = self._v9fs_snapshot[2] if self._v9fs_snapshot is not None else None
-            prev_fmt = self._v9fs_snapshot[4] if self._v9fs_snapshot is not None else None
-            self._v9fs_snapshot = snapshot
-            self.pending_inputs = inputs
-            self.request_flags = flags
-            if gw_stat is not None:
-                self.guest_watch_exists = True
-                if gw_stat != prev_gw:
-                    self.guest_watch_seq += 1
-                    self.guest_watch_updated_at = time.time()
-            else:
-                self.guest_watch_exists = False
-            now = time.time()
-            new_commits = commits - self.commit_files
-            self.commit_files = commits
-            for name in new_commits:
-                idx = _is_commit_manifest(name)
-                if idx is not None:
-                    self.commit_timestamps[idx] = now
-                    if self.latest_commit_index is None or idx > self.latest_commit_index:
-                        self.latest_commit_index = idx
-            if fmt_stat is not None and fmt_stat != prev_fmt:
-                self.capture_format_seq += 1
-            self._dirty = True
-        return changed
+        return (frozenset(inputs), frozenset(live_flags), gw_stat, frozenset(commits), fmt_stat), input_req
+
+    def _apply_v9fs_snapshot_locked(self, snapshot, input_req):
+        full = (snapshot[0], snapshot[1] | frozenset(input_req), snapshot[2], snapshot[3], snapshot[4])
+        if full == self._v9fs_snapshot:
+            return False
+        prev_gw = self._v9fs_snapshot[2] if self._v9fs_snapshot is not None else None
+        prev_fmt = self._v9fs_snapshot[4] if self._v9fs_snapshot is not None else None
+        self._v9fs_snapshot = full
+        self.pending_inputs = set(snapshot[0])
+        self.request_flags = set(snapshot[1]) | set(input_req)
+        gw_stat = snapshot[2]
+        if gw_stat is not None:
+            self.guest_watch_exists = True
+            if gw_stat != prev_gw:
+                self.guest_watch_seq += 1
+                self.guest_watch_updated_at = time.time()
+        else:
+            self.guest_watch_exists = False
+        now = time.time()
+        commits = set(snapshot[3])
+        new_commits = commits - self.commit_files
+        self.commit_files = commits
+        for name in new_commits:
+            idx = _is_commit_manifest(name)
+            if idx is not None:
+                self.commit_timestamps[idx] = now
+                if self.latest_commit_index is None or idx > self.latest_commit_index:
+                    self.latest_commit_index = idx
+        fmt_stat = snapshot[4]
+        if fmt_stat is not None and fmt_stat != prev_fmt:
+            self.capture_format_seq += 1
+        self._dirty = True
+        return True
+
+    def _sync_from_filesystem_locked(self):
+        snapshot, input_req = self._collect_v9fs_snapshot(include_ancillary=True)
+        return self._apply_v9fs_snapshot_locked(snapshot, input_req)
 
     def _v9fs_relay_loop(self):
-        interval = float(os.environ.get('MACRUN_V9FS_SCAN_SECONDS', '0.004'))
+        interval = float(os.environ.get('MACRUN_V9FS_SCAN_SECONDS', '0.006'))
+        tick = 0
         while not self._closed:
             time.sleep(interval)
             if self._closed:
                 break
+            tick += 1
+            snapshot, input_req = self._collect_v9fs_snapshot(include_ancillary=(tick % 32 == 0))
             changed = False
             with self._lock:
                 if not self._closed:
-                    changed = self._sync_from_filesystem_locked()
+                    changed = self._apply_v9fs_snapshot_locked(snapshot, input_req)
             if changed and self._relay_file:
                 try:
                     with open(self._relay_file, 'wb') as handle:
@@ -597,36 +628,67 @@ atexit.register(close_all_watchers)
 
 def poll_input_fast(kernel, deliver_paths, handle_requests):
     """Event-driven replacement for arm64_window_input.poll_input's filesystem polling loop."""
-    folder = os.environ.get('MACRUN_INPUT_DIR')
-    if not folder:
-        return 0
-    commits_dir = os.environ.get('MACRUN_COMMITS_DIR')
-    watcher = get_watcher(folder, commits_dir=commits_dir)
+    if _ENV_DATA is not None:
+        raw_folder = _ENV_DATA.get(b'MACRUN_INPUT_DIR')
+        if not raw_folder:
+            return 0
+        raw_commits = _ENV_DATA.get(b'MACRUN_COMMITS_DIR')
+    else:
+        raw_folder = os.environ.get('MACRUN_INPUT_DIR')
+        if not raw_folder:
+            return 0
+        raw_commits = os.environ.get('MACRUN_COMMITS_DIR')
+
+    kdict = getattr(kernel, '__dict__', None)
+    binding = kdict.get('_input_watcher_binding') if kdict is not None else getattr(kernel, '_input_watcher_binding', None)
+    if (
+        binding is not None
+        and binding[0] == raw_folder
+        and binding[1] == raw_commits
+        and not binding[2]._closed
+        and binding[2].owner_pid == os.getpid()
+    ):
+        watcher = binding[2]
+        folder = binding[3]
+    else:
+        folder = raw_folder.decode('utf-8', 'surrogateescape') if isinstance(raw_folder, bytes) else raw_folder
+        commits_dir = raw_commits.decode('utf-8', 'surrogateescape') if isinstance(raw_commits, bytes) else raw_commits
+        watcher = get_watcher(folder, commits_dir=commits_dir)
+        if kdict is not None:
+            kdict['_input_watcher_binding'] = (raw_folder, raw_commits, watcher, folder)
     now = time.monotonic()
 
-    explicit_reset = getattr(kernel, 'input_next_poll', 0) == 0
+    explicit_reset = (kdict.get('input_next_poll', 0) if kdict is not None else getattr(kernel, 'input_next_poll', 0)) == 0
     dt = now - watcher._last_poll_mono
     watcher._last_poll_mono = now
-    if dt > 0.002 or explicit_reset:
+    if dt > 0.005 or explicit_reset:
         watcher._consecutive_tight_polls = 0
     else:
         watcher._consecutive_tight_polls += 1
 
-    request_due = now >= getattr(kernel, 'input_next_request_poll', 0) or getattr(kernel, 'guest_watch', None) is not None
+    gw = kdict.get('guest_watch') if kdict is not None else getattr(kernel, 'guest_watch', None)
+    next_req = kdict.get('input_next_request_poll', 0) if kdict is not None else getattr(kernel, 'input_next_request_poll', 0)
+    request_due = now >= next_req or gw is not None
 
     # Fast zero-syscall return inside tight MachVM.time_trap loops when nothing changed.
     if (
         not explicit_reset
         and not watcher._dirty
         and not watcher.pending_inputs
-        and watcher._consecutive_tight_polls > 4
+        and watcher._consecutive_tight_polls > 2
         and now < watcher._next_peek_mono
         and not (request_due and watcher.has_pending_requests(kernel))
     ):
         return 0
 
-    watcher.drain(force_sync=explicit_reset)
-    watcher._next_peek_mono = now + 0.0005
+    if watcher.uses_v9fs_relay and not explicit_reset:
+        # On 9P, the background relay thread populates pending_inputs and sets _dirty;
+        # the main thread never calls scandir/stat across 9P during steady-state traps!
+        if watcher._dirty:
+            watcher.drain(force_sync=False)
+    else:
+        watcher.drain(force_sync=explicit_reset)
+    watcher._next_peek_mono = now + 0.002
     kernel.input_next_poll = now + 0.05
 
     if request_due:

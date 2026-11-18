@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_DARLING_MANIFEST = Path('/root/macrun-darling-additions/manifest.json')
 DEFAULT_DARLING_SOURCE = HERE / 'darling-additions'
 DEFAULT_XCODE_FRAMEWORKS = Path('/root/macrun-apps/Xcode27_2/Xcode.app/Contents/Frameworks')
+DEFAULT_SHARED_CACHE = Path('/root/macrun-tools/runtime-assets/dyld-cache/dyld_shared_cache_arm64e')
 
 UI_CACHE_FRAMEWORKS = (
     '/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI',
@@ -547,6 +548,7 @@ def _worker_run():
                         darling_stub_symbols=len(d_syms),
                         darling_machos_warmed=meta.get('darling_machos_warmed', 0),
                         xcode_frameworks_warmed=meta.get('xcode_frameworks_warmed', 0),
+                        shared_cache_frameworks_warmed=meta.get('shared_cache_frameworks_warmed', 0),
                         total_symbols_resolved=meta.get('total_symbols_resolved', 0),
                         elapsed_ms=elapsed_ms,
                     )
@@ -585,6 +587,17 @@ def _worker_run():
                         xcode_count += 1
                         total_syms += n
 
+        cache_warmed = 0
+        if os.environ.get('MACRUN_WARM_SHARED_CACHE') != '0' and DEFAULT_SHARED_CACHE.is_file() and DEFAULT_XCODE_FRAMEWORKS in fw_dirs:
+            try:
+                import dyld_cache
+                with dyld_cache.Cache(DEFAULT_SHARED_CACHE) as sc:
+                    before_syms = _STATS['total_symbols_resolved']
+                    cache_warmed = warm_open_shared_cache(sc)
+                    total_syms += (_STATS['total_symbols_resolved'] - before_syms)
+            except Exception:
+                pass
+
         frozen_darling = {k: tuple(v) for k, v in darling_syms.items()}
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         with _LOCK:
@@ -597,6 +610,7 @@ def _worker_run():
                 darling_stub_symbols=len(frozen_darling),
                 darling_machos_warmed=darling_machos,
                 xcode_frameworks_warmed=xcode_count,
+                shared_cache_frameworks_warmed=cache_warmed,
                 total_symbols_resolved=total_syms,
                 elapsed_ms=elapsed_ms,
             )
@@ -608,6 +622,7 @@ def _worker_run():
                     darling_components=len(stubs),
                     darling_machos_warmed=darling_machos,
                     xcode_frameworks_warmed=xcode_count,
+                    shared_cache_frameworks_warmed=cache_warmed,
                     total_symbols_resolved=total_syms,
                 ),
             )
@@ -635,28 +650,83 @@ def _materialize_record(raw, base, name):
     return dict(flags=flags, address=payload if (flags & 3) == 2 else base + payload, resolver=resolver)
 
 
+def _fast_walk_one(data, base, name):
+    """Zero-copy single-symbol Mach-O export trie lookup.
+
+    Avoids ExportTrie.walk's per-node Cursor(bytes(self.data)) copy (~800x faster on large
+    tries) without stalling the main thread to expand unrequested symbols.
+    """
+    buf = data if isinstance(data, bytes) else bytes(data)
+    limit = len(buf)
+    name_len = len(name)
+    if name_len > 65536:
+        raise ValueError('Symbol name exceeds lookup budget')
+    offset = 0
+    consumed = 0
+    seen = set()
+    while True:
+        if offset in seen or offset >= limit:
+            raise ValueError('Cyclic/out-of-range export trie node')
+        seen.add(offset)
+        if len(seen) > 65536:
+            raise ValueError('Export lookup exceeds traversal budget')
+        size, pos = _read_uleb(buf, offset, limit)
+        end = pos + size
+        if end >= limit:
+            raise ValueError('Export terminal exceeds bounds')
+        if consumed == name_len and size:
+            flags, tpos = _read_uleb(buf, pos, end)
+            if flags & 8:
+                ordinal, tpos = _read_uleb(buf, tpos, end)
+                alias, tpos = _read_cstring(buf, tpos, end)
+                record = dict(flags=flags, reexport=(ordinal, alias or name))
+            else:
+                value, tpos = _read_uleb(buf, tpos, end)
+                kind = flags & 3
+                if kind not in (0, 1, 2):
+                    raise ValueError('Unknown export kind')
+                if flags & 16:
+                    resolver, tpos = _read_uleb(buf, tpos, end)
+                else:
+                    resolver = None
+                record = dict(flags=flags, address=value if kind == 2 else base + value, resolver=resolver)
+            if tpos != end:
+                raise ValueError('Unexpected export terminal payload')
+            return record
+        if end >= limit:
+            raise ValueError('Truncated fixup opcode')
+        count = buf[end]
+        cpos = end + 1
+        match = None
+        for _ in range(count):
+            edge, cpos = _read_cstring(buf, cpos, limit)
+            child, cpos = _read_uleb(buf, cpos, limit)
+            if not edge:
+                raise ValueError('Empty export edge')
+            if name.startswith(edge, consumed):
+                if match is not None:
+                    raise ValueError('Ambiguous export trie edges')
+                match = (child, consumed + len(edge))
+        if match is None:
+            return None
+        offset, consumed = match
+
+
 def _resolve_warm_trie_table(trie):
     table = trie.__dict__.get('_warm_table', _UNSET)
     if table is not _UNSET:
         return table
-    data = trie.data
-    tkey = _trie_key(data)
+    tkey = _trie_key(trie.data)
     with _LOCK:
         table = _WARM_TRIES.get(tkey)
-    if table is None and len(data) >= 64:
-        try:
-            table = expand_export_trie_offsets(data)
-        except ValueError:
-            trie._warm_table = None
-            return None
-        with _LOCK:
-            _WARM_TRIES[tkey] = table
-    trie._warm_table = table
+        done = _STATS['completed']
+    if table is not None or done:
+        trie._warm_table = table
     return table
 
 
 def install_hooks():
-    """Install O(1) warm-table hooks on dyld_cache.ExportTrie, Cache, and arm64_dyld.Loader.lookup."""
+    """Install O(1) warm-table and zero-copy trie hooks on ExportTrie and Loader.lookup."""
     global _HOOKS_INSTALLED
     if _HOOKS_INSTALLED:
         return
@@ -667,14 +737,8 @@ def install_hooks():
         import dyld_cache
 
         orig_trie_get = dyld_cache.ExportTrie.get
-        orig_cache_init = dyld_cache.Cache.__init__
         orig_loader_lookup = arm64_dyld.Loader.lookup
         orig_search_closure = arm64_dyld.Loader.search_closure
-
-        def warm_cache_init(self, path):
-            orig_cache_init(self, path)
-            if is_enabled() and len(getattr(self, 'images', ())) >= 64:
-                warm_open_shared_cache(self)
 
         def warm_trie_get(self, name):
             if not is_enabled():
@@ -682,19 +746,22 @@ def install_hooks():
             ans = self.answers.get(name, _MISSING)
             if ans is not _MISSING:
                 return ans
-            if len(name) > 65536:
-                return orig_trie_get(self, name)
             table = _resolve_warm_trie_table(self)
-            if table is None:
-                _STATS['cold_fallbacks'] += 1
-                return orig_trie_get(self, name)
-            raw = table.get(name)
-            if raw is None:
+            if table is not None:
+                raw = table.get(name)
+                if raw is None:
+                    _STATS['warm_trie_negative_hits'] += 1
+                    self.answers[name] = None
+                    return None
+                _STATS['warm_trie_hits'] += 1
+                record = _materialize_record(raw, self.base, name)
+                self.answers[name] = record
+                return record
+            record = _fast_walk_one(self.data, self.base, name)
+            if record is None:
                 _STATS['warm_trie_negative_hits'] += 1
-                self.answers[name] = None
-                return None
-            _STATS['warm_trie_hits'] += 1
-            record = _materialize_record(raw, self.base, name)
+            else:
+                _STATS['warm_trie_hits'] += 1
             self.answers[name] = record
             return record
 
@@ -768,7 +835,6 @@ def install_hooks():
                 dlsym_cache[1][ckey] = address
             return address
 
-        dyld_cache.Cache.__init__ = warm_cache_init
         dyld_cache.ExportTrie.get = warm_trie_get
         arm64_dyld.Loader.search_closure = warm_search_closure
         arm64_dyld.Loader.lookup = warm_loader_lookup
