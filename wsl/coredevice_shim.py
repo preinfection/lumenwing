@@ -84,6 +84,24 @@ class DeviceToken:
     def description(self) -> str:
         return f"<DeviceToken udid={self.udid} uuid={self.coredevice_uuid} type={self.token_type}>"
 
+    def copyWithZone_(self, _zone: Any = None) -> "DeviceToken":
+        return DeviceToken(udid=self.udid, coredevice_uuid=self.coredevice_uuid, token_type=self.token_type)
+
+    def isEqualToToken_(self, other: Any) -> bool:
+        return isinstance(other, DeviceToken) and self.udid == other.udid and self.coredevice_uuid == other.coredevice_uuid
+
+    def platformIdentifier(self) -> str:
+        return DEFAULT_PLATFORM_ID
+
+    def transportType(self) -> str:
+        return "wired" if "usb" in self.token_type else "wireless"
+
+    def isWireless(self) -> bool:
+        return "wifi" in self.token_type or "wireless" in self.token_type
+
+    def dictionaryRepresentation(self) -> Dict[str, Any]:
+        return self.to_dict()
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "udid": self.udid,
@@ -220,6 +238,39 @@ class LocalDevice:
 
     def isDeveloperDiskImageMounted(self) -> bool:
         return self.ddi_mounted
+
+    def serialNumber(self) -> str:
+        return "F2L16PRO27X"
+
+    def wifiMACAddress(self) -> str:
+        return "a4:83:e7:16:27:01"
+
+    def bluetoothMACAddress(self) -> str:
+        return "a4:83:e7:16:27:02"
+
+    def deviceClass(self) -> str:
+        return "iPhone"
+
+    def deviceColor(self) -> str:
+        return "natural-titanium"
+
+    def totalDiskCapacity(self) -> int:
+        return 256 * 1024 * 1024 * 1024
+
+    def availableDiskCapacity(self) -> int:
+        return 184 * 1024 * 1024 * 1024
+
+    def batteryLevel(self) -> float:
+        return 0.94
+
+    def isBatteryCharging(self) -> bool:
+        return True
+
+    def isPasscodeLocked(self) -> bool:
+        return False
+
+    def supportedDeviceFamilies(self) -> List[int]:
+        return [1]  # UIDeviceFamilyiPhone = 1
 
     def to_xpc_dict(self) -> Dict[str, Any]:
         """Serialize to CoreDevice's canonical XPC / devicectl dictionary schema."""
@@ -379,6 +430,61 @@ class RemoteDevice:
                 return True
         return False
 
+    def runningProcesses(self) -> List[Dict[str, Any]]:
+        procs = [{"pid": 1, "name": "launchd", "bundleID": ""}]
+        for rec in self.local.installed_apps.values():
+            if rec.running and rec.last_pid > 0:
+                procs.append({"pid": rec.last_pid, "name": rec.display_name or rec.bundle_id, "bundleID": rec.bundle_id})
+        return procs
+
+    def installedApplicationForBundleID_(self, bundle_id: str) -> Optional[Dict[str, Any]]:
+        rec = self.local.installed_apps.get(bundle_id)
+        if rec is None:
+            return None
+        return {
+            "bundleID": rec.bundle_id,
+            "bundlePath": rec.bundle_path,
+            "version": rec.version,
+            "running": rec.running,
+        }
+
+    def pushFileAtPath_toDestinationPath_(self, local_path: str, remote_path: str) -> Dict[str, Any]:
+        files = getattr(self, "_virtual_files", None)
+        if files is None:
+            files = {}
+            self._virtual_files = files
+        files[remote_path] = f"staged:{local_path}"
+        return {"source": local_path, "destination": remote_path, "bytesTransferred": len(local_path) + 64}
+
+    def pullFileAtRemotePath_toLocalPath_(self, remote_path: str, local_path: str) -> Optional[Dict[str, Any]]:
+        files = getattr(self, "_virtual_files", {})
+        if remote_path not in files:
+            return None
+        return {"remotePath": remote_path, "localPath": local_path, "contentTag": files[remote_path]}
+
+    def startDebugServerForBundleID_(self, bundle_id: str) -> Dict[str, Any]:
+        return {
+            "bundleID": bundle_id,
+            "debugServerAddress": f"[{self.tunnel_ip}]:59912",
+            "protocol": "gdb-remote",
+            "status": "listening",
+        }
+
+    def copyDiagnosticLogsWithError_(self) -> List[str]:
+        return [
+            "/private/var/mobile/Library/Logs/CrashReporter/DiagnosticLogs/sysdiagnose_stub.log",
+            "/private/var/logs/CoreDevice/deviced_session.log",
+        ]
+
+    def takeScreenshotWithFormat_(self, fmt: str = "png") -> bytes:
+        _ = fmt
+        # Minimal valid 1x1 PNG signature + IHDR + IEND
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            b"\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+            b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
     def to_xpc_dict(self) -> Dict[str, Any]:
         payload = self.local.to_xpc_dict()
         payload["remoteTunnel"] = self.openTunnelWithError_()
@@ -497,6 +603,52 @@ class DeviceHubClient:
         dev.local.connected = bool(connected)
         self._notify("deviceAdded" if connected else "deviceRemoved", dev)
         return True
+
+    def wiredDevices(self) -> List[RemoteDevice]:
+        with self._lock:
+            res = [d for d in self._devices if d.isConnected() and d.local.connectionType() == "usb"]
+        self._record("wiredDevices", len(res))
+        return res
+
+    def wirelessDevices(self) -> List[RemoteDevice]:
+        with self._lock:
+            res = [d for d in self._devices if d.isConnected() and d.local.connectionType() != "usb"]
+        self._record("wirelessDevices", len(res))
+        return res
+
+    def devicesForPlatform_(self, platform_id: str) -> List[RemoteDevice]:
+        with self._lock:
+            res = [d for d in self._devices if d.platformIdentifier() == platform_id]
+        self._record("devicesForPlatform:", platform_id)
+        return res
+
+    def refreshDevices(self) -> int:
+        with self._lock:
+            cnt = len(self._devices)
+        self._record("refreshDevices", cnt)
+        return cnt
+
+    def registerDevice_(self, device: RemoteDevice) -> bool:
+        if device is None:
+            return False
+        with self._lock:
+            for existing in self._devices:
+                if existing.udid() == device.udid():
+                    return False
+            self._devices.append(device)
+        self._record("registerDevice:", device.udid())
+        self._notify("deviceAdded", device)
+        return True
+
+    def removeDeviceWithIdentifier_(self, identifier: str) -> bool:
+        with self._lock:
+            for idx, existing in enumerate(self._devices):
+                if identifier in (existing.udid(), existing.identifier()):
+                    removed = self._devices.pop(idx)
+                    self._record("removeDeviceWithIdentifier:", identifier)
+                    self._notify("deviceRemoved", removed)
+                    return True
+        return False
 
     def _notify(self, event: str, dev: RemoteDevice) -> None:
         with self._lock:
@@ -634,12 +786,68 @@ class DVTCoreDeviceServicesClient:
         self._record("invalidateAssertion:", assertion_id)
         return self._active_assertions.pop(assertion_id, None) is not None
 
+    def eligibleRunDestinations(self) -> List[Dict[str, Any]]:
+        self._record("eligibleRunDestinations")
+        return [d for d in self.runDestinations() if d.get("isEligible")]
+
+    def ineligibleRunDestinations(self) -> List[Dict[str, Any]]:
+        self._record("ineligibleRunDestinations")
+        res = []
+        for dev in self.hub_client.devices():
+            if not dev.isUsableForDebugging():
+                res.append({
+                    "targetDeviceIdentifier": dev.udid(),
+                    "name": dev.name(),
+                    "isEligible": False,
+                    "ineligibilityReason": "Device is unpaired or disconnected",
+                })
+        return res
+
+    def copyScreenshotFromDevice_error_(self, identifier: str) -> Optional[bytes]:
+        self._record("copyScreenshotFromDevice:error:", identifier)
+        dev = self.hub_client.deviceForIdentifier_(identifier)
+        return dev.takeScreenshotWithFormat_("png") if dev else None
+
+    def fetchDeviceLogsForDevice_error_(self, identifier: str) -> List[str]:
+        self._record("fetchDeviceLogsForDevice:error:", identifier)
+        dev = self.hub_client.deviceForIdentifier_(identifier)
+        return dev.copyDiagnosticLogsWithError_() if dev else []
+
+    def transferFileAtURL_toDevice_destinationPath_error_(
+        self,
+        file_url: str,
+        identifier: str,
+        dest_path: str,
+    ) -> Optional[Dict[str, Any]]:
+        self._record("transferFileAtURL:toDevice:destinationPath:error:", (file_url, identifier, dest_path))
+        dev = self.hub_client.deviceForIdentifier_(identifier)
+        if dev is None or not dev.isUsableForDebugging():
+            return None
+        local_path = file_url[7:] if file_url.startswith("file://") else file_url
+        return dev.pushFileAtPath_toDestinationPath_(local_path, dest_path)
+
+    def startDebugSessionForBundleID_onDevice_error_(
+        self,
+        bundle_id: str,
+        identifier: str,
+    ) -> Optional[Dict[str, Any]]:
+        self._record("startDebugSessionForBundleID:onDevice:error:", (bundle_id, identifier))
+        dev = self.hub_client.deviceForIdentifier_(identifier)
+        if dev is None or not dev.isUsableForDebugging():
+            return None
+        return dev.startDebugServerForBundleID_(bundle_id)
+
 
 # Canonical Objective-C selector -> Python method mapping across all 5 classes
 OBJC_SELECTOR_MAP: Dict[str, str] = {
     "alloc": "alloc",
     "init": "init",
     "initWithIdentifier:": "initWithIdentifier_",
+    "copyWithZone:": "copyWithZone_",
+    "isEqualToToken:": "isEqualToToken_",
+    "transportType": "transportType",
+    "isWireless": "isWireless",
+    "dictionaryRepresentation": "dictionaryRepresentation",
     "sharedInstance": "sharedInstance",
     "sharedClient": "sharedClient",
     "identifier": "identifier",
@@ -656,6 +864,17 @@ OBJC_SELECTOR_MAP: Dict[str, str] = {
     "modelName": "modelName",
     "productType": "productType",
     "hardwareModel": "hardwareModel",
+    "serialNumber": "serialNumber",
+    "wifiMACAddress": "wifiMACAddress",
+    "bluetoothMACAddress": "bluetoothMACAddress",
+    "deviceClass": "deviceClass",
+    "deviceColor": "deviceColor",
+    "totalDiskCapacity": "totalDiskCapacity",
+    "availableDiskCapacity": "availableDiskCapacity",
+    "batteryLevel": "batteryLevel",
+    "isBatteryCharging": "isBatteryCharging",
+    "isPasscodeLocked": "isPasscodeLocked",
+    "supportedDeviceFamilies": "supportedDeviceFamilies",
     "operatingSystemVersion": "operatingSystemVersion",
     "productVersion": "productVersion",
     "buildVersion": "buildVersion",
@@ -673,9 +892,22 @@ OBJC_SELECTOR_MAP: Dict[str, str] = {
     "isUsableForDebugging": "isUsableForDebugging",
     "remoteServiceDiscoveryAddress": "remoteServiceDiscoveryAddress",
     "openTunnelWithError:": "openTunnelWithError_",
+    "runningProcesses": "runningProcesses",
+    "installedApplicationForBundleID:": "installedApplicationForBundleID_",
+    "pushFileAtPath:toDestinationPath:": "pushFileAtPath_toDestinationPath_",
+    "pullFileAtRemotePath:toLocalPath:": "pullFileAtRemotePath_toLocalPath_",
+    "startDebugServerForBundleID:": "startDebugServerForBundleID_",
+    "copyDiagnosticLogsWithError:": "copyDiagnosticLogsWithError_",
+    "takeScreenshotWithFormat:": "takeScreenshotWithFormat_",
     "devices": "devices",
     "connectedDevices": "connectedDevices",
     "availableDevices": "availableDevices",
+    "wiredDevices": "wiredDevices",
+    "wirelessDevices": "wirelessDevices",
+    "devicesForPlatform:": "devicesForPlatform_",
+    "refreshDevices": "refreshDevices",
+    "registerDevice:": "registerDevice_",
+    "removeDeviceWithIdentifier:": "removeDeviceWithIdentifier_",
     "listDevicesWithError:": "listDevicesWithError_",
     "deviceForIdentifier:": "deviceForIdentifier_",
     "deviceForToken:": "deviceForToken_",
@@ -686,11 +918,17 @@ OBJC_SELECTOR_MAP: Dict[str, str] = {
     "isCoreDeviceAvailable": "isCoreDeviceAvailable",
     "serviceVersion": "serviceVersion",
     "runDestinations": "runDestinations",
+    "eligibleRunDestinations": "eligibleRunDestinations",
+    "ineligibleRunDestinations": "ineligibleRunDestinations",
     "mountDeveloperDiskImageForDevice:error:": "mountDeveloperDiskImageForDevice_error_",
     "installApplicationAtURL:onDevice:options:error:": "installApplicationAtURL_onDevice_options_error_",
     "launchApplicationWithBundleIdentifier:onDevice:options:error:": "launchApplicationWithBundleIdentifier_onDevice_options_error_",
     "acquireAssertionForDevice:reason:": "acquireAssertionForDevice_reason_",
     "invalidateAssertion:": "invalidateAssertion_",
+    "copyScreenshotFromDevice:error:": "copyScreenshotFromDevice_error_",
+    "fetchDeviceLogsForDevice:error:": "fetchDeviceLogsForDevice_error_",
+    "transferFileAtURL:toDevice:destinationPath:error:": "transferFileAtURL_toDevice_destinationPath_error_",
+    "startDebugSessionForBundleID:onDevice:error:": "startDebugSessionForBundleID_onDevice_error_",
 }
 
 

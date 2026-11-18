@@ -251,6 +251,44 @@ class CoreDeviceXPCService:
                 "initialDevices": [d.to_xpc_dict() for d in self.hub_client.connectedDevices()],
             }
 
+        # 11. File transfer, screenshot, debugserver, diagnostics & battery status
+        if norm in ("pushfile", "files.push", "transferfile"):
+            src = str(payload.get("sourcePath") or payload.get("fileURL") or "/tmp/input.bin")
+            dst = str(payload.get("destinationPath") or "/private/var/mobile/Media/input.bin")
+            res = self.dvt_client.transferFileAtURL_toDevice_destinationPath_error_(src, target_id, dst)
+            return {"status": "ok" if res else "error", "error": 0 if res else 404, "transfer": res or {}}
+
+        if norm in ("pullfile", "files.pull"):
+            dev = self.hub_client.deviceForIdentifier_(target_id)
+            rpath = str(payload.get("remotePath") or "")
+            lpath = str(payload.get("localPath") or "/tmp/out.bin")
+            pulled = dev.pullFileAtRemotePath_toLocalPath_(rpath, lpath) if dev else None
+            return {"status": "ok" if pulled else "error", "error": 0 if pulled else 404, "pull": pulled or {}}
+
+        if norm in ("takescreenshot", "device.screenshot", "screenshot"):
+            png = self.dvt_client.copyScreenshotFromDevice_error_(target_id)
+            return {"status": "ok" if png else "error", "error": 0 if png else 404, "pngBytes": png or b""}
+
+        if norm in ("startdebugserver", "debug.start"):
+            bid = str(payload.get("bundleID") or "com.macrun.SampleApp")
+            dbg = self.dvt_client.startDebugSessionForBundleID_onDevice_error_(bid, target_id)
+            return {"status": "ok" if dbg else "error", "error": 0 if dbg else 404, "debugSession": dbg or {}}
+
+        if norm in ("copydiagnostics", "diagnostics.logs"):
+            logs = self.dvt_client.fetchDeviceLogsForDevice_error_(target_id)
+            return {"status": "ok", "error": 0, "logPaths": logs}
+
+        if norm in ("batterystatus", "device.battery"):
+            dev = self.hub_client.deviceForIdentifier_(target_id)
+            if dev is None:
+                return {"status": "error", "error": 404}
+            return {
+                "status": "ok",
+                "error": 0,
+                "batteryLevel": int(dev.local.batteryLevel() * 100),
+                "isCharging": dev.local.isBatteryCharging(),
+            }
+
         # Graceful fallback for unmodeled CoreDevice XPC probes so Xcode never aborts
         return {
             "status": "ok",
