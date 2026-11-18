@@ -2191,3 +2191,91 @@ bool CGImageWriteEXIFJPEGWithMetadata(
     }
     return iio_cfdata_append(destData, body, sizeof(body));
 }
+
+/* ==========================================================================
+ * 10. Incremental CGImageSource, TypeIDs & CGAnimateImageDataWithBlock
+ * ========================================================================== */
+
+struct IIOAnimBlockLiteral {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(void *block_literal, size_t index, CGImageRef image, bool *stop);
+    void *descriptor;
+    void *user_data;
+};
+
+CFTypeID CGImageSourceGetTypeID(void) {
+    iio_log("CGImageSourceGetTypeID", "-> 0x49494f53");
+    return (CFTypeID)0x49494F53u;
+}
+
+CFTypeID CGImageDestinationGetTypeID(void) {
+    iio_log("CGImageDestinationGetTypeID", "-> 0x49494f44");
+    return (CFTypeID)0x49494F44u;
+}
+
+CGImageSourceStatus CGImageSourceGetStatus(CGImageSourceRef isrc) {
+    iio_log("CGImageSourceGetStatus", "isrc=%p", (const void *)isrc);
+    if (!isrc) return kCGImageStatusUnknownType;
+    if (iio_is_heap_obj(isrc, IIO_KIND_SOURCE)) {
+        const IIOSource *s = (const IIOSource *)isrc;
+        if (s->len == 0) return kCGImageStatusReadingHeader;
+        if ((s->hdr.flags & 1u) == 0) return kCGImageStatusIncomplete;
+    }
+    return kCGImageStatusComplete;
+}
+
+CGImageSourceRef CGImageSourceCreateIncremental(CFDictionaryRef options) {
+    iio_log("CGImageSourceCreateIncremental", "options=%p", (const void *)options);
+    IIOSource *s = (IIOSource *)iio_alloc_obj(sizeof(IIOSource), IIO_KIND_SOURCE);
+    if (s) s->hdr.flags = 0; /* not yet finalized */
+    return (CGImageSourceRef)s;
+}
+
+void CGImageSourceUpdateData(CGImageSourceRef isrc, CFDataRef data, bool final_chunk) {
+    size_t dlen = iio_cfdata_length(data);
+    const uint8_t *dbytes = iio_cfdata_bytes(data);
+    iio_log("CGImageSourceUpdateData", "isrc=%p len=%zu final=%d",
+            (const void *)isrc, dlen, (int)final_chunk);
+    if (!iio_is_heap_obj(isrc, IIO_KIND_SOURCE)) return;
+    IIOSource *s = (IIOSource *)isrc;
+    if (dbytes && dlen > 0) {
+        uint8_t *nb = (uint8_t *)malloc(dlen);
+        if (nb) {
+            free(s->bytes);
+            memcpy(nb, dbytes, dlen);
+            s->bytes = nb;
+            s->len = dlen;
+        }
+    }
+    if (final_chunk) {
+        s->hdr.flags |= 1u;
+    }
+}
+
+OSStatus CGAnimateImageDataWithBlock(CFDataRef data, CFDictionaryRef options, void *block) {
+    (void)options;
+    iio_log("CGAnimateImageDataWithBlock", "data=%p block=%p", (const void *)data, block);
+    if (!data || !block) return -22140; /* kCGImageAnimationStatus_ParameterError */
+    const uint8_t *bytes = iio_cfdata_bytes(data);
+    size_t len = iio_cfdata_length(data);
+    if (!bytes || len < 10) return -22141; /* kCGImageAnimationStatus_CorruptInputImage */
+
+    size_t w = 64, h = 64, depth = 8;
+    const char *model = "RGB";
+    iio_sniff_dimensions(bytes, len, &w, &h, &depth, &model);
+
+    struct IIOAnimBlockLiteral *lit = (struct IIOAnimBlockLiteral *)block;
+    if (!lit->invoke) return -22140;
+
+    CGImageRef frame = iio_image_create_rgba(w, h, true);
+    if (!frame) return -22144; /* kCGImageAnimationStatus_AllocationFailure */
+
+    bool stop = false;
+    for (size_t idx = 0; idx < 2 && !stop; idx++) {
+        lit->invoke(lit, idx, frame, &stop);
+    }
+    iio_cfrelease(frame);
+    return 0;
+}

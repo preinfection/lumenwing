@@ -132,7 +132,13 @@ CGImageMetadataRef CGImageCreateMetadataFromData(CFDataRef data, CFDictionaryRef
 CFDictionaryRef CGImageCreatePixelBufferAttributesForHDRTarget(CFDictionaryRef options);
 bool CGImageWriteEXIFJPEGWithMetadata(CFMutableDataRef destData, CGImageRef image, CGImageMetadataRef metadata, CFDictionaryRef options);
 
-/* CGImageSource additions */
+/* CGImageSource & CGImageAnimation additions */
+CFTypeID CGImageSourceGetTypeID(void);
+CFTypeID CGImageDestinationGetTypeID(void);
+CGImageSourceStatus CGImageSourceGetStatus(CGImageSourceRef isrc);
+CGImageSourceRef CGImageSourceCreateIncremental(CFDictionaryRef options);
+void CGImageSourceUpdateData(CGImageSourceRef isrc, CFDataRef data, bool final_chunk);
+OSStatus CGAnimateImageDataWithBlock(CFDataRef data, CFDictionaryRef options, void *block);
 CFArrayRef CGImageSourceCopyTypeIdentifiers(void);
 CFDictionaryRef CGImageSourceCopyProperties(CGImageSourceRef isrc, CFDictionaryRef options);
 CGImageRef CGImageSourceCreateThumbnailAtIndex(CGImageSourceRef isrc, size_t index, CFDictionaryRef options);
