@@ -51,7 +51,7 @@ class Image:
             self.file_path=str(self.path);self.file_base=base # For the pager's MACRUN_SEGMENT_MAP.
         if bytes(self.data[:4])!=b'\xcf\xfa\xed\xfe': raise ValueError('Only little-endian ARM64 Mach-O is implemented')
         self.segments=[]; self.sections=[]; self.exports={}; self.named_reexports={}; self.reexport_ordinals=[]; self.export_trie=None
-        self.fixups=(0,)*10; self.chains=None; self.routines=0; export_info=None; ordinal=0
+        self.fixups=(0,)*10; self.chains=None; self.routines=0; self.uuid=None; self.uuid_source=None; export_info=None; ordinal=0
         ncmds,size=struct.unpack_from('<II',self.data,16); offset=32; symbol_table=None
         for _ in range(ncmds):
             cmd,size=struct.unpack_from('<II',self.data,offset)
@@ -83,12 +83,20 @@ class Image:
                 if size<16: raise ValueError('Truncated chained-fixups command')
                 self.chains=struct.unpack_from('<II',self.data,offset+8)
             elif cmd==0x80000033: export_info=struct.unpack_from('<II',self.data,offset+8)
+            elif cmd==0x1b:
+                if size<24: raise ValueError('Truncated LC_UUID')
+                raw_uuid=bytes(self.data[offset+8:offset+24])
+                if any(raw_uuid): self.uuid=raw_uuid; self.uuid_source='LC_UUID'
             elif cmd==0x1a:
                 if size<72: raise ValueError('Truncated LC_ROUTINES_64')
                 address,module=struct.unpack_from('<QQ',self.data,offset+8)
                 if module: raise ValueError('LC_ROUTINES_64 module tables are unsupported')
                 self.routines=address+slide if address else 0
             offset+=size
+        if self.uuid is None:
+            import hashlib
+            self.uuid=hashlib.sha256(b'macrun-macho-no-uuid:'+bytes(self.data)).digest()[:16]
+            self.uuid_source='sha256-fallback'
         export_info=export_info or self.fixups[8:10]
         if export_info[1]:
             position,length=export_info
@@ -365,6 +373,10 @@ class Loader:
         bundle=apps[-1] if apps else self.main.path.parent
         self.allowed_roots=(*(Path(base) for root in self.roots for base in view_bases(root)),bundle)
         self.shared_cache=shared_cache; self.cached_images={}
+        self.translation_cache=getattr(machine,'translation_cache',None)
+        if self.translation_cache is not None:
+            self.translation_cache.register_macho_image(self.main)
+            if shared_cache is not None: self.translation_cache.register_shared_cache(shared_cache)
         from arm64_memory import Budget,ImagePager
         if bridge is not None and hasattr(bridge,'pager'):
             self.memory_budget=bridge.pager.budget
@@ -444,6 +456,7 @@ class Loader:
         self.check_registration(library)
         self.images.append(library); self.cache[path]=library
         self.image_pager.register(library)
+        if self.translation_cache is not None: self.translation_cache.register_macho_image(library)
         self.load_dependencies(library)
         return library
     def load_cached(self,name):
