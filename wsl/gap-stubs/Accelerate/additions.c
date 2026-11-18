@@ -1364,8 +1364,8 @@ void vDSP_DFT_Execute(const struct vDSP_DFT_SetupStruct *Setup, const float *Ir,
             }
             free(x);
         } else {
-            double dc = 0.5 * (double)Ir[0];
-            double nyq = 0.5 * (double)Oi[0] * 0.0 + 0.5 * (double)Ii[0];
+            double dc = (double)Ir[0];
+            double nyq = (double)Ii[0];
             double *xr = (double *)malloc(half * sizeof(double));
             double *xi = (double *)malloc(half * sizeof(double));
             if (!xr || !xi) { free(xr); free(xi); return; }
@@ -1377,7 +1377,7 @@ void vDSP_DFT_Execute(const struct vDSP_DFT_SetupStruct *Setup, const float *Ir,
                 double sum = dc + ((n & 1u) ? -nyq : nyq);
                 for (size_t k = 1; k < half; k++) {
                     double ang = 2.0 * M_PI * (double)((k * n) % N) / (double)N;
-                    sum += xr[k] * cos(ang) - xi[k] * sin(ang);
+                    sum += 2.0 * (xr[k] * cos(ang) - xi[k] * sin(ang));
                 }
                 if ((n & 1u) == 0) Or[n / 2] = (float)sum;
                 else               Oi[n / 2] = (float)sum;
