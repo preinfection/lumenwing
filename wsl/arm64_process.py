@@ -1,0 +1,573 @@
+"""Bounded exec-in-place, opt-in child processes and notifyd polling for the ARM64 virtual kernel.
+
+No child is invented. Ordinary spawn stops by name unless the runner asked for
+ProcessSupport(spawn_children=True): then each child is a real forked host process
+holding its own kernel and address space, replaced by exec with the requested image,
+and its PID and exit status are that process's own. Mach messages cross through
+arm64_task_link. Asynchronous notify registrations stop by name. Apple libSystem/Libnotify code
+remains untouched. Attach at kernel construction; use run_exec_chain at the host
+runner boundary. Primary contracts: xnu spawn_internal.h/kern_exec.c and Apple's
+Libnotify notify_ipc.defs/libnotify.c. See outputs/codex/HANDOFF.md.
+"""
+import contextvars,functools,gc,hashlib,json,os,signal,socket,struct,time
+from dataclasses import dataclass
+
+NDR=bytes((0,0,0,0,1,0,0,0))
+SETEXEC=0x40
+CLOEXEC_DEFAULT=0x4000 # POSIX_SPAWN_CLOEXEC_DEFAULT
+_CURRENT_PROCESS=contextvars.ContextVar('arm64_process',default=None)
+_CURRENT_ARGV0=contextvars.ContextVar('arm64_argv0',default=None)
+
+def process_entrypoint(function):
+    """Optional process injection without changing the runner's public signature."""
+    @functools.wraps(function)
+    def entry(*args,process_support=None,argv0=None,**options):
+        process_token=_CURRENT_PROCESS.set(process_support);argv_token=_CURRENT_ARGV0.set(argv0)
+        try:return function(*args,**options)
+        finally:_CURRENT_ARGV0.reset(argv_token);_CURRENT_PROCESS.reset(process_token)
+    entry.process_support_version=2
+    return entry
+
+def attach_current_process(kernel):
+    process=_CURRENT_PROCESS.get()
+    if process is not None:process.attach(kernel)
+
+def current_argv0(default):
+    value=_CURRENT_ARGV0.get()
+    return default if value is None else value
+
+@dataclass
+class ExecRequest(ValueError):
+    host_path:str
+    guest_path:str
+    argv:tuple
+    env:dict
+    def __str__(self):return f'exec-in-place requested: {self.guest_path}'
+
+def child_environment(pid):
+    """The host settings a forked child must not share with its parent. A child of real Xcode would otherwise poll the same input mailbox and take the user's clicks, write the same live and capture folders,
+    and fork checkpoints of itself. It keeps its own live folder under the parent's, so its stops and reports can be read."""
+    os.environ['MACRUN_CHILD_TASK']='1'
+    os.environ['MACRUN_WRITABLE_ROOT_SHARED']='1' # One filesystem, as on a real system: what a helper records, its client must see. Only the first task of a run starts a fresh home.
+    for key in ('MACRUN_INPUT_DIR','MACRUN_CHECKPOINT','MACRUN_CA_VIEW_DIR','MACRUN_CA_CAPTURE_DIR','MACRUN_PROGRESS','MACRUN_NATIVE_CAPTURE_REQUEST'):os.environ.pop(key,None)
+    live=os.environ.get('MACRUN_LIVE_DIR')
+    if live:
+        folder=os.path.join(live,f'child-{pid}');os.makedirs(folder,exist_ok=True);os.environ['MACRUN_LIVE_DIR']=folder
+
+class ProcessSupport:
+    """One virtual process, retaining descriptors/PID across successful execs."""
+    spawn_children=False;child_report=None;world=None;parent_link=None
+    FILE_ACTIONS_HEADER=8;FILE_ACTION_SIZE=1040 # Measured from real libSystem: 3 actions are 3128 bytes; dup2 is kind 2, then source, then target. MACRUN_DUMP_FILE_ACTIONS shows the bytes.
+    WAIT_POLL_NS=20_000_000
+    def __init__(self,spawn_children=False):
+        self.kernel=None;self.files={};self.next_descriptor=3;self.signal_mask=0
+        self.cloexec=set();self.transitions=[]
+        self.spawn_children=spawn_children;self.children={};self.finished_children=[]
+    def attach(self,kernel):
+        from unicorn import arm64_const as regs
+        self.kernel=kernel
+        if not hasattr(self,'task_identity'):self.task_identity=kernel.guest_identity()
+        kernel.task_identity=self.task_identity # exec replaces the image, not the task.
+        if self.spawn_children:self.attach_world(kernel)
+        kernel.other_task_paths=getattr(self,'other_task_paths',{})
+        kernel.files=self.files;kernel.next_descriptor=self.next_descriptor;kernel.signal_mask=self.signal_mask
+        original=kernel.bsd_trap
+        kernel.BSD_SYSCALLS=kernel.BSD_SYSCALLS|{59,244}|({7,400} if self.spawn_children else set())
+        def trap(number,pc):
+            args=[kernel.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(8)]
+            if self.spawn_children and number in (3,396) and isinstance(kernel.files.get(args[0]&0xffffffff,{}).get('handle'),self.host_pipe_end()):
+                event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);kernel.record(event)
+                self.pipe_read(args,pc,event)
+            elif self.spawn_children and number in (7,400):
+                event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);kernel.record(event)
+                self.wait_call(args,pc,event)
+            elif number in (59,244) or number in (92,406) and args[1]&0xffffffff in (1,2):
+                event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);kernel.record(event)
+                try:value,error=self.bsd_call(number,args,event)
+                except ExecRequest:
+                    event['execInPlace']=True;raise
+                event['returnValue']=error or value;kernel.bsd_finish(pc,error or value,bool(error))
+            else:
+                original(number,pc)
+                if number in (5,398):
+                    fd=kernel.machine.reg_read(regs.UC_ARM64_REG_X0)
+                    if fd in kernel.files and args[1]&0x1000000:self.cloexec.add(fd)
+                elif number in (6,399):self.cloexec.discard(args[0]&0xffffffff)
+        kernel.bsd_trap=trap
+    WAIT_READ_NS=10_000_000
+    def pipe_read(self,args,pc,event):
+        """read on a real host pipe: bytes, EOF, or park this guest thread until there are. Another thread, or another task, is what ends the wait; the run's budget ends a wait nobody ends."""
+        k=self.kernel;entry=k.files[args[0]&0xffffffff];size=args[2];address=args[1]
+        if entry.get('access')==1:return k.bsd_return(pc,event,0,9)
+        if size>16*1024*1024:raise ValueError('File read exceeds buffer budget')
+        if size and not k.writable_pointer(address,size):return k.bsd_return(pc,event,0,14)
+        def attempt():
+            try:data=entry['handle'].read(size)
+            except BlockingIOError:return None
+            if data:k.machine.mem_write(address,data)
+            return len(data)
+        got=attempt()
+        if got is not None:return k.bsd_return(pc,event,got,0)
+        def poll(thread):
+            got=attempt();now=time.monotonic_ns()
+            if got is not None:return k.wake(thread,got,False)
+            if k.idle_budget_end is not None and now>k.idle_budget_end:raise ValueError('Run time budget ended while waiting on a pipe')
+            thread.deadline=now+self.WAIT_READ_NS
+        k.active_event=event
+        k.block(pc,dict(on='pipe read',fd=args[0]&0xffffffff),time.monotonic_ns()+self.WAIT_READ_NS,poll)
+    def attach_world(self,kernel):
+        from arm64_ipc import Right
+        from arm64_task_link import TaskWorld
+        if self.world is not None:raise ValueError('exec in a task with links to other tasks is not implemented')
+        self.world=TaskWorld(kernel);kernel.process_support=self
+        # launchd starts a Mac app with /dev/null on 0. Real Foundation's standard input handle is -1 without it, and real NSTask then cannot build its file actions (measured). Only with child tasks on. 1 and 2 stay the captured streams.
+        if 0 not in self.files:self.files[0]=dict(path='/dev/null',host=os.devnull,directory=False,position=0,handle=open(os.devnull,'rb'),access=0) # self.files: attach hands these to the kernel just after this.
+        if self.parent_link is not None:
+            # The bootstrap port is inherited, so a child's launchd is the same one as its parent's.
+            sock,launchd=self.parent_link;self.parent_link=None;link=self.world.add(sock,'parent')
+            if launchd:kernel.special_ports[4]=link.bring(('mine',launchd,17)).name;kernel._copyout_right(Right(kernel.special_ports[4],17,17))
+    @staticmethod
+    def host_pipe_end():
+        from arm64_mach import HostPipeEnd
+        return HostPipeEnd
+    def file_actions(self,size,pointer):
+        """posix_spawn_file_actions_t as real libSystem builds it, read at the __posix_spawn boundary. Its layout is measured in tests/arm64-spawn-test.py. Kinds not measured stop by name."""
+        k=self.kernel;raw=bytes(k.read(pointer,size))
+        if os.environ.get('MACRUN_DUMP_FILE_ACTIONS'):raise ValueError(f'file actions, {size} bytes: {raw[:200].hex()}')
+        alloc,count=struct.unpack_from('<ii',raw)
+        if count<0 or size<self.FILE_ACTIONS_HEADER+count*self.FILE_ACTION_SIZE:raise ValueError(f'posix_spawn file actions of {size} bytes for {count} actions differ from the measured layout')
+        actions=[]
+        for index in range(count):
+            at=self.FILE_ACTIONS_HEADER+index*self.FILE_ACTION_SIZE
+            kind,fd=struct.unpack_from('<ii',raw,at)
+            if kind==1:actions.append(('close',fd))
+            elif kind==2:actions.append(('dup2',fd,struct.unpack_from('<i',raw,at+8)[0]))
+            elif kind==3:actions.append(('inherit',fd))
+            else:raise ValueError(f'posix_spawn file action kind {kind} is not implemented')
+        return actions
+    def check_file_actions(self,actions):
+        """The error real posix_spawn would return, in the parent, before any child exists. EBADF for a descriptor not open at that action."""
+        open_now=set(self.kernel.files)|{1,2} # The captured output streams are open without an entry here.
+        for action in actions:
+            if action[0]=='close':
+                if action[1] not in open_now:return 9
+                open_now.discard(action[1])
+            elif action[0]=='dup2':
+                if action[1] not in open_now:return 9
+                open_now.add(action[2])
+            elif action[1] not in open_now:return 9
+        return 0
+    def apply_file_actions(self,actions,close_others):
+        """In the forked child, in order, as xnu exec_handle_file_actions does. Descriptors sharing one open file share one entry, so a close leaves the others working."""
+        k=self.kernel;files=k.files;keep=set()
+        def release(fd):
+            entry=files.pop(fd,None);self.cloexec.discard(fd)
+            if entry and entry['handle'] is not None and not any(other is entry for other in files.values()):entry['handle'].close()
+        for action in actions:
+            if action[0]=='close':release(action[1])
+            elif action[0]=='dup2':
+                source,target=action[1],action[2]
+                if source!=target:
+                    if source not in files:raise ValueError(f'posix_spawn dup2 of captured stream {source} to {target} is not implemented')
+                    entry=files[source];release(target);files[target]=entry
+                self.cloexec.discard(target);keep.add(target)
+            else:
+                self.cloexec.discard(action[1]);keep.add(action[1])
+        if close_others: # POSIX_SPAWN_CLOEXEC_DEFAULT: only what the actions named survives. Captured streams 1 and 2 have no entry here and stay.
+            for fd in [fd for fd in files if fd not in keep]:release(fd)
+    def vector(self,pointer):
+        if not pointer:return ()
+        values=[];size=0
+        for index in range(4096):
+            address=struct.unpack('<Q',bytes(self.kernel.read(pointer+index*8,8)))[0]
+            if not address:return tuple(values)
+            value=self.kernel.c_string(address,limit=65536);size+=len(value.encode('utf8'))+1
+            if size>262144:raise ValueError('exec argument/environment bytes exceed implementation budget')
+            values.append(value)
+        raise ValueError('exec vector exceeds implementation budget')
+    def bsd_call(self,number,args,event):
+        from unicorn import UcError
+        k=self.kernel
+        if number in (92,406):
+            fd,command=args[0]&0xffffffff,args[1]&0xffffffff
+            if fd not in k.files and fd not in (1,2):return 0,9
+            if command==1:return int(fd in self.cloexec),0
+            if args[2]&~1:raise ValueError('F_SETFD flags other than FD_CLOEXEC are not implemented')
+            if fd in (1,2) and args[2]&1:raise ValueError('FD_CLOEXEC on captured output streams is not implemented')
+            if args[2]&1:self.cloexec.add(fd)
+            else:self.cloexec.discard(fd)
+            return 0,0
+        try:
+            if number==244:
+                _,path_pointer,descriptor,argv,envp=args[:5];flags=0;actions=[];child_signals=None
+                if descriptor:
+                    # 27.2 __posix_spawn descriptor: nine LP64 size/pointer pairs.
+                    fields=struct.unpack('<18Q',bytes(k.read(descriptor,144)))
+                    size,attr=fields[:2]
+                    # Index 6 and 7: the MAC-policy record real NSTask sets with posix_spawnattr_setmacpolicyinfo_np. This kernel has no MAC policies, and such a record only ever narrows what the child may do, so it is not read; the trace says so.
+                    allowed=(2,3,6,7) if self.spawn_children else ()
+                    extra=[index for index,value in enumerate(fields) if index>=2 and value and index not in allowed]
+                    if extra:raise ValueError(f'posix_spawn file/port/credential actions are not implemented: descriptor fields {extra}')
+                    if fields[6] or fields[7]:event.update(macPolicyRecordIgnored=True)
+                    if fields[3]:actions=self.file_actions(fields[2],fields[3])
+                    if size:
+                        if not attr or size<2:return 0,22
+                        if size>4096:raise ValueError('posix_spawn attribute block exceeds implementation budget')
+                        attributes=bytes(k.read(attr,size));self.last_spawn_attributes=attributes
+                        flags=struct.unpack_from('<H',attributes)[0]
+                        event.update(attributeSize=size,spawnFlags=flags)
+                        # Accept only the default 256-byte attribute record emitted
+                        # by the tested 27.2 posix_spawnattr_init, apart from flags.
+                        # A fingerprint guard prevents silently ignoring unflagged
+                        # binary preferences, roles, QoS or future extension fields.
+                        # This is a measured version boundary, not an XNU constant.
+                        # With child tasks on, the signal fields real NSTask sets are read and blanked first: sigdefault at +4, sigmask at +8, by the values real posix_spawnattr_set* wrote (measured with hooks).
+                        checked=bytearray(attributes)
+                        if self.spawn_children and size==256:
+                            child_signals=struct.unpack_from('<II',attributes,4);checked[4:12]=bytes(8);checked[208:216]=bytes(8);event.update(childSignalMask=hex(child_signals[1]))
+                        if size!=256 or hashlib.sha256(bytes(checked[2:])).hexdigest()!='cd617177687efd270817e7aea1e0e5dc6be176002981f925b76b5b7f19669d67':
+                            raise ValueError('posix_spawn nondefault or unrecognized attributes are not implemented: nonzero bytes '+repr([(i,b) for i,b in enumerate(checked) if b][:40]))
+                if not flags&SETEXEC and not self.spawn_children:raise ValueError('posix_spawn child creation is not implemented; no child PID was synthesized')
+                # 0x2 SETPGROUP, 0x4 SETSIGDEF, 0x8 SETSIGMASK, as real NSTask asks. No signals are delivered here, so SETSIGDEF changes nothing; the mask is kept and a new group is the child's own.
+                child_flags=CLOEXEC_DEFAULT|0x8|0x4|0x2
+                if flags!=SETEXEC and (flags&~child_flags or (flags and not self.spawn_children)):raise ValueError(f'posix_spawn attributes {flags:#x} are not implemented')
+                if flags==SETEXEC and actions:raise ValueError('posix_spawn SETEXEC with file actions is not implemented')
+            else:path_pointer,argv,envp=args[:3]
+            path=k.c_string(path_pointer);event['path']=path
+            host=k.host_path(path)
+            if host is None:return 0,2
+            if os.path.normpath(path)!=os.path.abspath(host):
+                # Known limit, with child tasks on: argv[0] is the guest's, but this image's own executable path reads as the host path. Small tools do not look; a tool that does may stop or misbehave.
+                if not (self.spawn_children and number==244 and not flags&SETEXEC):raise ValueError('exec through a view alias needs guest executable-path plumbing; not implemented')
+                event.update(hostPathForGuest=host)
+            if not os.path.isfile(host) or not os.access(host,os.X_OK):return 0,13
+            with open(host,'rb') as file:header=file.read(32)
+            if len(header)!=32:return 0,8
+            magic,cpu=struct.unpack_from('<II',header)
+            universal=magic in (0xbebafeca,0xbfbafeca)
+            if universal and not (self.spawn_children and number==244 and not flags&SETEXEC):raise ValueError('exec of a universal Mach-O is not implemented')
+            if not universal: # A universal child: the runner's own loader picks its arm64 slice, or stops by name.
+                if magic!=0xfeedfacf:return 0,8
+                if cpu!=0x100000c:return 0,86 # EBADARCH, not ENOEXEC (which spawnp retries with a shell).
+                if struct.unpack_from('<I',header,12)[0]!=2:return 0,8
+            values=self.vector(argv)
+            if not values:raise ValueError('exec with empty argv is not implemented by the current stack builder')
+            env={}
+            for entry in self.vector(envp):
+                key,separator,value=entry.partition('=')
+                if not separator or not key or key in env:raise ValueError('exec environment without unique NAME=VALUE entries is not implemented')
+                env[key]=value
+        except UcError:return 0,14
+        # Replacement is executed only after leaving emu_start and disposing the
+        # previous address space. A successful SETEXEC must never return to libc.
+        request=ExecRequest(host,path,values,env)
+        if number==244 and not flags&SETEXEC:
+            error=self.check_file_actions(actions)
+            if error:return 0,error
+            mask=child_signals[1] if flags&0x8 and child_signals else None
+            return self.spawn_child(args[0],request,event,actions,bool(flags&CLOEXEC_DEFAULT),bool(flags&0x2),mask)
+        raise request
+    def spawn_child(self,pid_pointer,request,event,actions=(),close_others=False,new_group=False,signal_mask=None):
+        """xnu posix_spawn without SETEXEC. All the exec checks passed, so the failure paths above leave no child. The forked host process
+        leaves through ExecRequest like any exec: it unwinds this kernel and builds the requested image, keeping the inherited descriptors."""
+        k=self.kernel
+        if pid_pointer and not k.writable_pointer(pid_pointer,4):return 0,14
+        parent=k.guest_pid;group=k.guest_pgid;reader,writer=os.pipe();ours,theirs=socket.socketpair()
+        launchd=k.special_ports.get(4)
+        pid=os.fork()
+        if pid==0:
+            os.close(reader);ours.close()
+            self.world.close_sockets();self.world=None;self.parent_link=(theirs,launchd)
+            for child in self.children.values():os.close(child['pipe'])
+            if self.child_report is not None:os.close(self.child_report)
+            self.children={};self.finished_children=[];self.child_report=writer
+            self.task_identity=k.task_identity=(os.getpid(),parent,os.getpid() if new_group else group)
+            if signal_mask is not None:self.signal_mask=k.signal_mask=signal_mask # commit_exec keeps the kernel's.
+            self.apply_file_actions(actions,close_others)
+            self.other_task_paths={parent:k.main_path} # The parent's path, kept for the new image's kernel.
+            child_environment(os.getpid())
+            raise request
+        os.close(writer);os.set_blocking(reader,False);theirs.close()
+        link=self.world.add(ours,f'child {pid}')
+        if launchd:
+            # What the child's inherited bootstrap right is: one send, held there until it lets go.
+            k._port(launchd);port=k.ports[launchd];port['transit_refs']=port.get('transit_refs',0)+1;port['send_transit']=port.get('send_transit',0)+1
+            link.exported.setdefault(launchd,[0,0])[0]+=1
+        self.children[pid]=dict(pipe=reader,data=b'',path=request.guest_path)
+        k.other_task_paths=getattr(k,'other_task_paths',{});k.other_task_paths[pid]=request.guest_path
+        if pid_pointer:k.machine.mem_write(pid_pointer,struct.pack('<i',pid))
+        event.update(childPid=pid,childPath=request.guest_path)
+        return 0,0
+    def child_exit_status(self,pid):
+        """For EVFILT_PROC: False if this is not a child, None while it runs, else its wait status. The child stays unreaped, so a later wait4 still gets it."""
+        child=self.children.get(pid)
+        if child is None:return False
+        self.read_child(child)
+        return child.get('status')
+    def read_child(self,child):
+        """Take what the child's report pipe holds. EOF means it has ended; its status comes from its report, and a child with none shows as signalled, which wait4 then stops on by name."""
+        if child.get('eof'):return
+        try:
+            while True:
+                chunk=os.read(child['pipe'],65536)
+                if not chunk:
+                    child['eof']=True
+                    try:code=json.loads(child['data']).get('exitCode') if child['data'] else None
+                    except ValueError:code=None
+                    child['status']=((code if isinstance(code,int) else 0)&255)<<8 if code is not None else 9
+                    return
+                child['data']+=chunk
+        except BlockingIOError:pass
+    def poll_children(self):
+        kqueue=getattr(self.kernel,'kqueue',None)
+        for pid,child in list(self.children.items()):
+            if child.get('eof'):continue
+            self.read_child(child)
+            if child.get('eof') and kqueue is not None:kqueue.child_exited(pid,child['status'])
+    def reap(self,candidates,status):
+        """A child that has finished: its PID, with its wait status written. A child that died without reporting, or that stopped, stops the parent by name: no status is made up."""
+        for pid in candidates:
+            child=self.children[pid]
+            self.read_child(child)
+            if not child.get('eof'):continue
+            os.close(child['pipe']);del self.children[pid]
+            _,host=os.waitpid(pid,0)
+            report=json.loads(child['data']) if child['data'] else None
+            if report is None or not os.WIFEXITED(host):raise ValueError(f"Child {pid} ({child['path']}) ended without a result, host status {host:#x}")
+            if report.get('error'):raise ValueError(f"Child {pid} ({child['path']}) stopped: {report['error']}")
+            self.finished_children.append(dict(pid=pid,path=child['path'],exitCode=os.WEXITSTATUS(host),stdout=report.get('stdout',''),stderr=report.get('stderr','')))
+            if status:self.kernel.machine.mem_write(status,struct.pack('<i',os.WEXITSTATUS(host)<<8))
+            return pid
+        return None
+    def wait_call(self,args,pc,event):
+        """wait4 and wait4_nocancel: xnu kern_exit.c. Only the forms measured so far; the others stop by name."""
+        k=self.kernel;pid=struct.unpack('<i',struct.pack('<I',args[0]&0xffffffff))[0];status=args[1];options=args[2]&0xffffffff
+        if args[3]:raise ValueError('wait4 with rusage is not implemented')
+        if options&~1:raise ValueError(f'wait4 options {options:#x} are not implemented')
+        if pid==0 or pid<-1:raise ValueError(f'wait4 of a process group ({pid}) is not implemented')
+        if status and not k.writable_pointer(status,4):return k.bsd_return(pc,event,0,14)
+        candidates=[child for child in self.children if pid in (-1,child)]
+        if not candidates:return k.bsd_return(pc,event,0,10) # ECHILD
+        done=self.reap(candidates,status)
+        if done or options&1:return k.bsd_return(pc,event,done or 0,0) # WNOHANG returns 0 while no child has finished.
+        def poll(thread):
+            done=self.reap(candidates,status);now=time.monotonic_ns()
+            if done:return k.wake(thread,done,False)
+            budget=k.idle_budget_end
+            if budget is not None and now>budget:raise ValueError(f'Run time budget ended while waiting for child {candidates}')
+            thread.deadline=now+self.WAIT_POLL_NS
+        k.active_event=event
+        k.block(pc,dict(on='wait4',pid=pid),time.monotonic_ns()+self.WAIT_POLL_NS,poll)
+    def report_and_exit(self,exit_code,error=None,result=None):
+        """The end of a forked child: its result goes to the parent, and the host process really exits with its exit code. It never returns to the caller of the parent's run."""
+        result=result or {}
+        data=json.dumps(dict(exitCode=exit_code,error=error,stdout=result.get('stdout',''),stderr=result.get('stderr',''))).encode()
+        full=json.dumps(dict(exitCode=exit_code,error=error,stdout=result.get('stdout',''),stderr=result.get('stderr',''),pc=result.get('pc'),blockedContext=result.get('blockedContext'),
+                             serviceLookups=result.get('serviceLookups'),missingFiles=(result.get('missingFiles') or [])[-30:],recent=(result.get('machTraps') or [])[-120:],guestThreads=result.get('guestThreads'),guestThreadStacks=result.get('guestThreadStacks')),default=str).encode()
+        # A child's end stays readable while its parent runs on, and after a parent's own stop has dropped its pipes: its live folder, and MACRUN_CHILD_LOG for a run with no live folder.
+        live=os.environ.get('MACRUN_LIVE_DIR');log=os.environ.get('MACRUN_CHILD_LOG')
+        for path,mode,text in ((os.path.join(live,'child-report.json') if live else None,'wb',full),(log,'ab',full+b'\n')):
+            if path:
+                try:
+                    with open(path,mode) as stream:stream.write(text)
+                except OSError:pass
+        try:
+            while data:data=data[os.write(self.child_report,data):]
+        except OSError:pass
+        os._exit(exit_code if exit_code is not None else 127)
+    def commit_exec(self,request):
+        k=self.kernel;self.files=k.files;self.next_descriptor=k.next_descriptor;self.signal_mask=k.signal_mask
+        for fd in self.cloexec:
+            entry=self.files.pop(fd,None)
+            if entry and entry['handle'] is not None and not any(other is entry for other in self.files.values()):entry['handle'].close()
+        self.cloexec.clear();self.transitions.append(dict(path=request.guest_path,argv=list(request.argv),pid=self.kernel.guest_pid))
+        self.kernel=None
+    def close(self):
+        for entry in self.files.values():
+            if entry['handle'] is not None:entry['handle'].close()
+        self.files.clear()
+        self.kernel=None
+        # A host-side rule, not macOS behavior: a guest process left running past its parent's run would hold memory nobody is watching.
+        for pid,child in list(self.__dict__.get('children',{}).items()):
+            os.close(child['pipe'])
+            try:os.kill(pid,signal.SIGKILL);os.waitpid(pid,0)
+            except OSError:pass
+        self.__dict__.get('children',{}).clear()
+
+def run_exec_chain(run_one,path,process=None,max_execs=16,**options):
+    """run_one(path, process_support=..., argv0=..., **options) is injected.
+
+    Owner integration wraps run_image and adds two internal hooks. Only the cause
+    ExecRequest is consumed; all other stops/errors propagate unchanged.
+    """
+    process=process or ProcessSupport(spawn_children=bool(os.environ.get('MACRUN_SPAWN_CHILDREN')));history=[];stdout='';stderr=''
+    try:
+        while True:
+            try:
+                result=run_one(path,process_support=process,**options)
+                result.update(execTransitions=list(process.transitions),processImages=history,
+                              stdout=stdout+result.get('stdout',''),stderr=stderr+result.get('stderr',''))
+                if process.child_report is not None:process.report_and_exit(result.get('exitCode',127),result=result)
+                if process.__dict__.get('finished_children'):result['childProcesses']=list(process.finished_children)
+                return result
+            except ValueError as error:
+                cause=error
+                while cause is not None and type(cause).__name__!='ExecRequest':cause=cause.__cause__ # By name, as arm64_live does: a live reload makes a new class.
+                if cause is None:
+                    if process.child_report is not None:process.report_and_exit(None,error=str(error),result=getattr(error,'result',None))
+                    raise
+                if len(history)>=max_execs:raise ValueError('exec chain exceeds implementation budget') from error
+                prior=getattr(error,'result',{})
+                history.append(dict(path=str(path),status='replaced-by-exec',exitCode=None))
+                stdout+=prior.get('stdout','');stderr+=prior.get('stderr','')
+                process.commit_exec(cause);path=cause.host_path
+                if process.child_report is not None and not history[:-1]:stdout=stderr='' # A spawned child's first image: what is captured so far is its parent's, copied by fork.
+                options.update(arguments=list(cause.argv[1:]),argv0=cause.argv[0],environment=cause.env)
+                cause.__traceback__=None;cause.__context__=None;cause.__cause__=None
+            # Release retired Unicorn/hook cycles before constructing another
+            # address space. Do not retain an ExecRequest traceback to that space.
+            gc.collect()
+    finally:process.close()
+
+class NotifyService:
+    """An in-memory notifyd polling namespace; no dispatch/signal delivery claims.
+
+    Fresh names start at generation1, new clients last-seen0. Posting coalesces;
+    set_state changes state without posting. Tokens belong to a client PID.
+    This object can be shared by multiple future ProcessSupport instances.
+    """
+    SERVICE='com.apple.system.notification_center'
+    def __init__(self,pid=None):
+        self.pid=os.getpid() if pid is None else pid
+        self.names={};self.tokens={};self.next_id=1;self.events=[]
+    def register(self,pid,token,name):
+        if (pid,token) in self.tokens:raise ValueError('duplicate notify client token')
+        if not name:return 1,0
+        if name not in self.names:
+            self.names[name]=dict(id=self.next_id,generation=1,state=0);self.next_id+=1
+        self.tokens[pid,token]=dict(name=name,last=0)
+        return 0,self.names[name]['id']
+    def check(self,pid,token):
+        item=self.tokens.get((pid,token))
+        if item is None:return 2,0
+        generation=self.names[item['name']]['generation'];changed=int(generation!=item['last']);item['last']=generation
+        return 0,changed
+    def post(self,name):
+        item=self.names.get(name)
+        if item is not None:item['generation']=(item['generation']+1)&0xffffffff
+        return 0,item['id'] if item else 0xffffffffffffffff
+    def cancel(self,pid,token):
+        item=self.tokens.pop((pid,token),None)
+        if item is None:return 2
+        name=item['name']
+        if not any(t['name']==name for t in self.tokens.values()):del self.names[name]
+        return 0
+    def _by_id(self,nid):return next((item for item in self.names.values() if item['id']==nid),None)
+    def _by_token(self,pid,token):
+        token=self.tokens.get((pid,token));return self.names.get(token['name']) if token else None
+    @staticmethod
+    def _name(body):
+        # MIG c_string variable field: NDR, offset, count, bytes padded to4.
+        if len(body)<16 or body[:8]!=NDR:raise ValueError('Malformed notify name request')
+        offset,count=struct.unpack_from('<II',body,8)
+        if offset or not 1<=count<=512 or len(body)<16+count or body[15+count]!=0:raise ValueError('Malformed notify name bounds')
+        raw=body[16:16+count-1]
+        if b'\0' in raw:raise ValueError('Malformed embedded NUL in notify name')
+        return raw.decode('utf8'),(16+count+3)&~3
+    def rpc(self,pid,message,body):
+        # IPC_VERSION3 uses base1000; older-base choice has identical routine offsets.
+        number=message-(78945000 if message>=78945000 else 1000)
+        self.events.append(dict(pid=pid,message=message,bytes=len(body)))
+        if len(self.events)>4096:del self.events[:2048]
+        def fixed(size):
+            if len(body)!=size or size and body[:8]!=NDR:raise ValueError(f'Malformed notify RPC {message}')
+        if number==23: # checkin
+            fixed(0);return NDR+struct.pack('<iIII',0,3,self.pid,0)
+        if number in (11,12): # register_plain_2 / register_check_2
+            name,end=self._name(body)
+            if len(body)!=end+4:raise ValueError('Malformed notify registration')
+            token=struct.unpack_from('<i',body,end)[0];status,nid=self.register(pid,token,name)
+            if number==11:return None # simpleroutine
+            return NDR+struct.pack('<iiiQi',0,-1,-1,nid,status) # no shared memory: real library uses plain polling
+        if number==2:
+            fixed(12);status,changed=self.check(pid,struct.unpack_from('<i',body,8)[0])
+            return NDR+struct.pack('<iii',0,changed,status)
+        if number in (8,10):
+            name,end=self._name(body)
+            if len(body)!=end+4:raise ValueError('Malformed notify post request')
+            claim=struct.unpack_from('<i',body,end)[0]
+            if claim:raise ValueError('notify claim_root_access is not implemented')
+            status,nid=self.post(name)
+            return NDR+struct.pack('<iQi',0,nid,status) if number==8 else None
+        if number==9:
+            fixed(20);nid,claim=struct.unpack_from('<Qi',body,8)
+            if claim:raise ValueError('notify claim_root_access is not implemented')
+            item=self._by_id(nid)
+            if item:item['generation']=(item['generation']+1)&0xffffffff
+            return None
+        if number==16:
+            fixed(12);self.cancel(pid,struct.unpack_from('<i',body,8)[0]);return None
+        if number in (3,17,18):
+            fixed(16 if number==17 else 12)
+            item=self._by_id(struct.unpack_from('<Q',body,8)[0]) if number==17 else self._by_token(pid,struct.unpack_from('<i',body,8)[0])
+            status=0 if item else (1 if number==17 else 2);state=item['state'] if item else 0
+            if number==18:return NDR+struct.pack('<iQQi',0,state,item['id'] if item else 0,status)
+            return NDR+struct.pack('<iQi',0,state,status)
+        if number in (19,20):
+            fixed(28 if number==19 else 24)
+            if number==19:nid,state,claim=struct.unpack_from('<QQi',body,8);item=self._by_id(nid)
+            else:token,state,claim=struct.unpack_from('<iQi',body,8);item=self._by_token(pid,token)
+            if claim:raise ValueError('notify claim_root_access is not implemented')
+            if item:item['state']=state
+            if number==19:return None
+            return NDR+struct.pack('<iQi',0,item['id'] if item else 0,0 if item else 2)
+        raise ValueError(f'notify RPC {message} is not implemented; asynchronous delivery needs guest scheduling')
+    def attach(self,kernel):
+        """Return service port for a bootstrap provider to publish. No fake launchd."""
+        port=kernel.new_port('notifyd');original=kernel.mach_msg2
+        original_trap=kernel.trap
+        def trap(number,pc):
+            if number!=-50:return original_trap(number,pc)
+            # xnu kern/ipc_tt.c thread_get_special_reply_port allocates a receive
+            # right for the current thread's synchronous RPCs. Scheduling/QoS
+            # linkage is vacuous here; this module serves one running thread.
+            from unicorn import arm64_const as regs
+            reply=kernel.new_port('guest',receive=True,send=True,specialReply=True)
+            kernel.record(dict(kind='mach',number=-50,pc=hex(pc),returnValue=reply))
+            kernel.machine.reg_write(regs.UC_ARM64_REG_X0,reply);kernel.machine.reg_write(regs.UC_ARM64_REG_PC,pc+4)
+        kernel.trap=trap
+        def mach_msg2(args,event):
+            data,options,bits_size,names,voucher_id,descriptors_name,sizes,timeout=args
+            if names&0xffffffff!=port:return original(args,event)
+            bits=bits_size&0xffffffff;send_size=bits_size>>32;local=names>>32;message=voucher_id>>32
+            if not options&1 or bits&0x80000000 or not 24<=send_size<=4096:raise ValueError('Unsupported notify message envelope')
+            body=bytes(kernel.read(data+24,send_size-24));reply=self.rpc(kernel.guest_pid,message,body)
+            event.update(message=message,destination=hex(port),options=hex(options),service=self.SERVICE)
+            if reply is None:
+                if options&2:raise ValueError('notify simpleroutine unexpectedly requests a reply')
+                return 0
+            if options&3!=3 or local!=descriptors_name>>32 or local not in kernel.ports or bits&0xff00!=0x1500:raise ValueError('Unsupported notify RPC reply envelope')
+            size=24+len(reply)
+            if sizes&0xffffffff<size+8:raise ValueError('Notify RPC receive buffer too small')
+            kernel.machine.mem_write(data,struct.pack('<IIIIiI',0x1200,size,0,local,0,message+100)+reply+struct.pack('<II',0,8))
+            return 0
+        kernel.mach_msg2=mach_msg2
+        return port
+
+def main():
+    """Opt-in launcher: python arm64_process.py <arm64-experiment arguments>."""
+    import importlib.util,pathlib,sys
+    path=pathlib.Path(__file__).with_name('arm64-experiment.py')
+    spec=importlib.util.spec_from_file_location('process_experiment_cli',path)
+    runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
+    if not getattr(runtime.run_image,'process_support_version',0):raise SystemExit('Process integration hooks are not installed')
+    execute=runtime.run_image
+    runtime.run_image=lambda path,**options:run_exec_chain(execute,path,**options)
+    return runtime.main()
+
+if __name__=='__main__':
+    import sys
+    # This file as a script is __main__, and arm64-experiment and arm64_service_launch import a second copy, with its own ExecRequest. Measured, r77: a service launched by launchd raised the imported class, the chain in __main__ did not know it, and the child ended at once. So the imported copy runs all of it.
+    sys.path.insert(0,__import__('os').path.dirname(__import__('os').path.abspath(__file__)))
+    import arm64_process
+    sys.exit(arm64_process.main())

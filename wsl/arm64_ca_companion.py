@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Persistent native QuartzCore companion for saved commits; source guest read-only.
+
+Own ARM64 driver calls original Apple renderer. Host feeds exact saved attachment
+bytes, relocates only context id in the own driver's message copy, and publishes
+the untouched completed guest render target. No Python layer/pixel renderer.
+"""
+import argparse,hashlib,importlib.util,json,os,re,signal,struct,subprocess,sys,time
+from pathlib import Path
+HERE=Path(__file__).resolve().parent
+REPO=HERE.parent
+sys.path.insert(0,str(HERE));sys.path.insert(0,str(REPO/'wsl'))
+from arm64_ca_commit_feed import CommitFeed
+
+def atomic_json(path,data):
+    path=Path(path);temporary=path.with_suffix('.tmp');temporary.write_text(json.dumps(data,indent=1,default=str))
+    for attempt in range(25):
+        try:os.replace(temporary,path);return
+        except PermissionError:
+            if attempt==24:raise
+            time.sleep(.01)
+
+def source_alive(pid,proc=Path('/proc')):
+    """Read-only check. A checkpoint keeper is not a running source producer."""
+    try:
+        if (Path('/tmp/macrun-checkpoint-keep')/str(pid)).exists():return False
+        cmd=(proc/str(pid)/'cmdline').read_bytes()
+        state=(proc/str(pid)/'stat').read_text().rsplit(')',1)[1].split()[0]
+        return b'/Contents/MacOS/Xcode\0' in cmd and state!='Z'
+    except (FileNotFoundError,ProcessLookupError):return False
+
+_pause_cache={}
+def source_pause(folder):
+    """An unresolved developer stop is distinct from an app's idle event wait."""
+    folder=Path(folder);stop=folder/'stop.json';reload=folder/'reload.json'
+    try:
+        key=str(folder.resolve());signature=(stop.stat().st_mtime_ns if stop.exists() else None,reload.stat().st_mtime_ns if reload.exists() else None)
+        cached=_pause_cache.get(key)
+        if cached and cached[0]==signature:return cached[1]
+        if signature[0] is None:result=dict(paused=False)
+        elif signature[1] is not None and signature[1]>=signature[0]:result=dict(paused=False)
+        else:
+            data=json.loads(stop.read_text());result=dict(paused=True,stop=data.get('stop'),reason=str(data.get('error',''))[:150])
+        _pause_cache[key]=(signature,result);return result
+    except (FileNotFoundError,json.JSONDecodeError):return dict(paused=None)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--source',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--context',type=int,default=1);p.add_argument('--window',type=int,default=1)
+    p.add_argument('--width',type=int,default=480);p.add_argument('--height',type=int,default=628)
+    p.add_argument('--max-commits',type=int,default=0);p.add_argument('--idle-seconds',type=int,default=0)
+    p.add_argument('--wall-seconds',type=int,default=7200);p.add_argument('--compile-only',action='store_true')
+    p.add_argument('--shared-cache',default='/root/macrun-tools/runtime-assets/dyld-cache/dyld_shared_cache_arm64e')
+    p.add_argument('--frames-dir',type=Path);p.add_argument('--source-pid',type=int,default=0)
+    p.add_argument('--damage-only',action='store_true',help='Draw only the region real QuartzCore reports as changed, over the last frame pixels');p.add_argument('--relocate-portals',action='store_true');p.add_argument('--frames-per-commit',type=int,default=2)
+    p.add_argument('--behind-grey',type=float);p.add_argument('--dump-native-tree',action='store_true')
+    p.add_argument('--source-label',default='captured guest commits')
+    p.add_argument('--source-design-note',default='')
+    args=p.parse_args()
+    if not 1<=args.context<=0xffffffff or args.window<1 or not 1<=args.width<=4096 or not 1<=args.height<=4096:p.error('context/window/dimensions out of bounds')
+    if args.source_pid<0 or args.max_commits<0 or args.idle_seconds<0 or args.wall_seconds<1:p.error('PID/count/idle/wall limit out of bounds')
+    if not 1<=args.frames_per_commit<=4 or args.behind_grey is not None and not 0<=args.behind_grey<=1:p.error('render pass count/background component out of bounds')
+    args.out=args.out.resolve();args.out.mkdir(parents=True,exist_ok=True)
+    if args.out.is_relative_to(args.source.resolve()):p.error('--out must be outside the source capture directory')
+    # This process owns its runtime/debug/output state. Inherited source-run
+    # capture, home, checkpoint or input options must never target that source.
+    isolated=('MACRUN_INPUT_DIR','MACRUN_LIVE_DIR','MACRUN_NATIVE_CAPTURE_REQUEST','MACRUN_CA_VIEW_DIR',
+              'MACRUN_CA_CAPTURE_DIR','MACRUN_WRITABLE_ROOT','MACRUN_CHECKPOINT','MACRUN_PROGRESS')
+    cleared=[name for name in isolated if name in os.environ]
+    for name in isolated:os.environ.pop(name,None)
+    import fcntl
+    ownership=(args.out/'companion.lock').open('a')
+    try:fcntl.flock(ownership,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:raise SystemExit('This output directory already has a running companion; choose a new --out')
+    root=args.out/'guest-root';root.mkdir(exist_ok=True);frames=(args.frames_dir or args.out/'frames').resolve();frames.mkdir(parents=True,exist_ok=True)
+    if frames.is_relative_to(args.source.resolve()):p.error('--frames-dir must be outside the source capture directory')
+    feed=CommitFeed(args.source,root,args.context,args.width,args.height,args.max_commits,args.idle_seconds,args.relocate_portals,args.source_pid)
+    behind=None if args.behind_grey is None else dict(kind='native-CALayer-on-local-CAContext',grey=args.behind_grey,color_space='sRGB',
+        provenance='Configured native backing from measured source NSWindow ececec; CGColorCreateSRGB per measured native compositor; not part of source commit')
+    state=dict(status='starting',pid=os.getpid(),source=str(args.source.resolve()),context=args.context,window=args.window,
+               width=args.width,height=args.height,commits=0,frames=0,native_render_calls=0,input_enabled=False,started=time.time(),
+               source_pid=args.source_pid,frames_directory=str(frames),
+               configured_native_backing=behind,frames_per_commit=args.frames_per_commit,portal_context_relocation=args.relocate_portals,
+               source_label=args.source_label,
+               source_design_note=args.source_design_note,
+               wall_limit_seconds=args.wall_seconds,emulation_budget_seconds=min(args.wall_seconds,172800),isolated_environment_options=cleared,
+               driver_sha256=hashlib.sha256((HERE/'arm64_ca_companion.c').read_bytes()).hexdigest(),
+               companion_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+               feed_sha256=hashlib.sha256((HERE/'arm64_ca_commit_feed.py').read_bytes()).hexdigest())
+    previous_status={};last_status=0.0
+    def status(**values):
+        nonlocal previous_status,last_status
+        state.update(values)
+        if state==previous_status and time.monotonic()-last_status<5:return
+        previous_status=dict(state);last_status=time.monotonic();atomic_json(args.out/'status.json',dict(state,updated=time.time()))
+    spec=importlib.util.spec_from_file_location('companion_runtime',HERE/'arm64-experiment.py')
+    runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
+    cache_path=Path(args.shared_cache)
+    compiler=['clang-15','-target','arm64-apple-macos11','-nostdlib','-fuse-ld=lld']
+    from dyld_cache import Cache
+    qc='/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore'
+    system='/usr/lib/libSystem.B.dylib'
+    with Cache(cache_path) as cache:
+        defines=''.join(f'#define N{n} {cache.lookup(system,n):#x}ULL\n' for n in ('_dlopen','_dlsym'))
+        render_address=cache.lookup(qc,'_CARenderOGLRender')
+        show_address=cache.lookup(qc,'_CARenderShow')
+    if render_address is None:raise ValueError('Original QuartzCore CARenderOGLRender export is unavailable')
+    source=(HERE/'arm64_ca_companion.c').read_text().replace('WIDTH',str(args.width)).replace('HEIGHT',str(args.height))
+    # How often the driver looks for the next packet and for the commit to be applied. Each look is a real system call in the guest. Environment for the A/B only.
+    defines+=f"#define POLL_PACKET_US {int(os.environ.get('MACRUN_CA_POLL_PACKET_US','200000'))}\n#define POLL_SEED_US {int(os.environ.get('MACRUN_CA_POLL_SEED_US','50000'))}\n"
+    defines+=f'#define DAMAGE_ONLY {int(args.damage_only)}\n'
+    defines+=f'#define FRAMES_PER_COMMIT {args.frames_per_commit}\n#define BEHIND_ENABLED {int(behind is not None)}\n#define BEHIND_GREY {args.behind_grey if behind is not None else 0.0}\n#define DUMP_NATIVE_TREE {int(args.dump_native_tree)}\n'
+    (root/'main.c').write_text(defines+source)
+    built=subprocess.run([*compiler,'-O1','-fno-stack-protector','-fno-builtin','-Wl,-e,_main',str(root/'main.c'),'-o',str(root/'NativeQuartzCoreCompanion')],capture_output=True,text=True)
+    (args.out/'compile.log').write_text(built.stdout+built.stderr)
+    if built.returncode:status(status='compile-failed',error=built.stderr[-2000:]);return 2
+    if args.compile_only:status(status='compiled');return 0
+    import arm64_ipc
+    from arm64_surface_frames import write_frame
+    from unicorn import UC_HOOK_CODE
+    from unicorn.arm64_const import UC_ARM64_REG_SP
+    original_init=arm64_ipc.IPCKernel.__init__
+    def install(kernel,*a,**kw):
+        original_init(kernel,*a,**kw)
+        original_open=kernel.open_path;original_record=kernel.record
+        consumed=0;pending=b'';last_render_calls=0;frame_sequence=0
+        def render_hook(uc,address,size,user):state['native_render_calls']+=1
+        kernel.machine.hook_add(UC_HOOK_CODE,render_hook,begin=render_address,end=render_address)
+        tree_number=0
+        if args.dump_native_tree:
+            # C2 measured CARenderShow's x_stream at this native log-emission
+            # site in this actual27.2 cache; observer reads only, no register edits.
+            stream_site=0x18de87694
+            if show_address is None or not show_address<=stream_site<show_address+4096:raise ValueError('Native CARenderShow observer site does not match this cache')
+            def tree_hook(uc,address,size,user):
+                nonlocal tree_number
+                try:
+                    base,current=struct.unpack('<QQ',bytes(kernel.read(uc.reg_read(UC_ARM64_REG_SP)+32,16)))
+                    if not 0<=current-base<=8*1024*1024:raise ValueError('Native show stream length out of bounds')
+                    data=bytes(kernel.read(base,current-base));tree_number+=1
+                    (args.out/f'native-tree-{tree_number}.txt').write_bytes(data)
+                    first=re.search(rb'^\(layer \[[^\]]+\] \[([^\]]+)\]',data)
+                    if first:
+                        values=[float(item) for item in first[1].split()]
+                        if len(values)==4:state['native_root_bounds']=values
+                    state['native_tree_portal_missing']=data.count(b'source layer not found')
+                    state['native_tree_dumps']=tree_number
+                except Exception as error:state['native_tree_error']=str(error)
+            kernel.machine.hook_add(UC_HOOK_CODE,tree_hook,begin=stream_site,end=stream_site)
+        def open_path(path,flags,event,*more):
+            if path=='/codex-live/next.bin':
+                if (args.out/'stop-request').exists() and not feed.inflight and not feed.done:feed.finish('operator ended own companion')
+                else:feed.pump()
+                if args.source_pid and not feed.inflight and not feed.done and not source_alive(args.source_pid):
+                    feed.finish('source process ended; saved commits drained')
+                    status(source_ended=True)
+                status(status='waiting-for-commit' if not feed.inflight and not feed.done else 'running',
+                                   next_source_index=feed.index,commits=feed.acknowledged,
+                                   source_pause=source_pause(args.source.parent) if args.source_pid else None)
+                if feed.wait_reason:status(wait_reason=feed.wait_reason)
+            return original_open(path,flags,event,*more)
+        def record(event):
+            nonlocal consumed,pending,last_render_calls,frame_sequence
+            original_record(event)
+            bridge=getattr(kernel.read,'__self__',None)
+            output=getattr(bridge,'streams',{}).get(1,b'')
+            if len(output)<=consumed:return
+            pending+=bytes(output[consumed:]);consumed=len(output)
+            while b'\n' in pending:
+                line,pending=pending.split(b'\n',1);text=line.decode('utf8','replace')
+                print(text,flush=True)
+                with (args.out/'native.log').open('a') as log:log.write(text+'\n')
+                if text.startswith('LIVE_ACK='):
+                    feed.ack(int(text.split('=',1)[1]));status(commits=feed.acknowledged)
+                    with (args.out/'commits.jsonl').open('a') as log:
+                        for entry in feed.events:log.write(json.dumps(entry)+'\n')
+                    feed.events.clear()
+                elif text.startswith('LIVE_NATIVE_CONTEXT='):state['native_context']=int(text.split('=',1)[1])
+                elif text.startswith('LIVE_FRAME='):
+                    seq,index,context,seed,address=map(int,text.split('=',1)[1].split(','))
+                    if not feed.inflight or seq!=feed.inflight['sequence'] or index!=feed.inflight['index'] or context!=args.context:raise ValueError('Native frame has no matching staged source commit')
+                    if state['native_render_calls']<=last_render_calls:raise ValueError('Frame marker without a new actual native CARenderOGLRender entry')
+                    last_render_calls=state['native_render_calls'];frame_sequence+=1
+                    pixels=bytes(kernel.read(address,args.width*args.height*4))
+                    mapping=feed.inflight.get('window_mapping')
+                    mapped=bool(mapping and mapping.get('context')==context and type(mapping.get('window')) is int and mapping['window']>0)
+                    bounds=state.get('native_root_bounds')
+                    if bounds and (bounds[0]<0 or bounds[1]<0 or bounds[0]+bounds[2]>args.width or bounds[1]+bounds[3]>args.height):raise ValueError('Actual native root extent exceeds configured render canvas')
+                    meta=dict(source='guest',kind='native-quartzcore-companion',surface_id=context,window_id=mapping['window'] if mapped else args.window,window_mapped=mapped,
+                              sequence=frame_sequence,width=args.width,height=args.height,stride=args.width*4,pixel_format='BGRA',
+                              guest_executable=f'Native QuartzCore companion ({args.source_label})',source_context=context,source_commit=index,
+                              native_commit_seed=seed,native_render_calls=last_render_calls,source_directory=str(args.source.resolve()),
+                              input_enabled=False,source_window_mapping=mapping,native_root_bounds=bounds,
+                              source_pid=args.source_pid,source_pause=source_pause(args.source.parent) if args.source_pid else None,
+                              source_token=feed.inflight.get('source_token'),source_executable=feed.inflight.get('source_executable'),
+                              source_epoch=feed.inflight.get('source_epoch'),source_epoch_verified=bool(args.source_pid and feed.inflight.get('source_epoch')==args.source_pid),
+                              source_design_note=args.source_design_note,
+                              window_shape_matches_canvas=bool(mapped and mapping.get('width')==args.width and mapping.get('height')==args.height),
+                              frames_per_commit=args.frames_per_commit,configured_native_backing=behind,
+                              address_relocations=dict(stream_header=True,portal_context_offsets=feed.inflight.get('portal_context_offsets',[]),
+                                                       source_context=context,native_context=state.get('native_context'),external_contexts=feed.inflight.get('external_portal_contexts',[])),
+                              note='Original Apple QuartzCore decodes and draws saved source context plus any explicitly configured native backing; exact guest BGRA; no input; CPU glass limits remain')
+                    receipt=dict(meta,sha256=hashlib.sha256(pixels).hexdigest(),nonzero=len(pixels)-pixels.count(0),
+                                 alpha_nonzero=sum(bool(x) for x in pixels[3::4]),
+                                 rgb_nonzero_bytes=3*len(pixels)//4-sum(pixels[offset::4].count(0) for offset in (0,1,2)),inputs=feed.inflight['parts'])
+                    _,name=write_frame(frames,meta,pixels);receipt['frame']=name
+                    atomic_json(args.out/f'frame-{frame_sequence}-receipt.json',receipt)
+                    status(status='frame-published',frames=frame_sequence,last_frame=name,last_sha256=receipt['sha256'],last_source_commit=index,
+                           rgb_nonzero_bytes=receipt['rgb_nonzero_bytes'],alpha_nonzero=receipt['alpha_nonzero'],window_mapped=mapped)
+        kernel.open_path=open_path;kernel.record=record
+    arm64_ipc.IPCKernel.__init__=install
+    def outside(number,frame):
+        import arm64_runner
+        error=ValueError(f'Companion measurement limit/signal {number}; not a guest failure')
+        if arm64_runner.Runner.active is None:raise error
+        arm64_runner.Runner.active.stop_from_outside(error)
+    signal.signal(signal.SIGTERM,outside);signal.signal(signal.SIGALRM,outside);signal.alarm(args.wall_seconds)
+    status(status='running')
+    tools='/root/macrun-tools/'
+    try:
+        result=runtime.run_image(root/'NativeQuartzCoreCompanion',library_root=[root,tools+'xcode-system-resources-27.2',tools+'mobiledevice-27.2/root',tools+'os-files-27.2'],
+                                       host_bridge=True,shared_cache=str(cache_path),unsigned_pac=True,native_runtime=True,
+                                       instructions=10**12,timeout_us=min(args.wall_seconds,172800)*1000000,memory_mb=4096)
+    except Exception as error:
+        result=getattr(error,'result',None) or {};result.setdefault('error',str(error));result.setdefault('status','blocked')
+    finally:signal.alarm(0)
+    atomic_json(args.out/'trace.json',result)
+    passed=result.get('status')=='completed' and result.get('exitCode')==42
+    driver_stops={96:'packet header truncated',97:'packet magic/version invalid',98:'packet sequence/dimensions/count mismatch',99:'source context changed',
+                  100:'attachment kind/size invalid',101:'guest allocation failed',102:'attachment truncated',103:'inline packet unsupported or malformed',
+                  104:'out-of-line stream malformed',105:'named memory entry failed',106:'attachment kind unsupported',107:'native Mach send failed',
+                  108:'native commit seed did not advance',109:'native render update unavailable',110:'retained shared source pages exceeded512MiB budget',
+                  111:'native backdrop symbols unavailable',112:'native backdrop context unavailable',113:'native backdrop renderContext unavailable',
+                  114:'portal relocation table malformed',115:'portal relocation field differs from original source context',116:'real IOSurface symbols unavailable',
+                  117:'surface record malformed',118:'real IOSurfaceCreate refused the source shape',119:'the new surface has a different row size or is too small',120:'real IOSurfaceCreateMachPort failed',121:'sync request right could not be made'}
+    status(status='completed' if passed else 'stopped',guest_status=result.get('status'),exit_code=result.get('exitCode'),error=result.get('error'),finished=time.time())
+    if result.get('exitCode') in driver_stops:status(driver_stop=driver_stops[result['exitCode']])
+    print('NATIVE COMPANION',json.dumps(state),flush=True)
+    return 0 if passed else 2
+if __name__=='__main__':sys.exit(main())

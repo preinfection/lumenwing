@@ -1,0 +1,21 @@
+static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
+{
+    RAMBlock *block, *next_block;
+    ram_addr_t offset = RAM_ADDR_MAX, mingap = RAM_ADDR_MAX;
+
+    assert(size != 0); /* it would hand out same offset multiple times */
+
+    /* macrun: never search for a gap. With thousands of blocks the search below costs
+     * block count squared on every map once anything has been freed, and ram_addr_t is
+     * 64-bit, so offsets do not run out. Always hand out the next one; this function
+     * assigns every block, so it is past all of them. */
+    {
+        ram_addr_t next = ROUND_UP(uc->ram_list.macrun_next_offset, BITS_PER_LONG << TARGET_PAGE_BITS);
+        if (next + size > RAM_ADDR_MAX) {
+            abort();
+        }
+        uc->ram_list.macrun_next_offset = next + size;
+        return next;
+    }
+
+47:    ram_addr_t macrun_next_offset; /* macrun: see find_ram_offset. */

@@ -1,0 +1,46 @@
+--- qemu/softmmu/memory.c.macrun-orig	2025-09-09 12:38:25.000000000 -0400
++++ qemu/softmmu/memory.c	2026-11-09 23:35:44.296045604 -0500
+@@ -749,7 +749,22 @@
+     fr.readonly = readonly;
+ 
+     /* Render the region itself into any gaps left by the current view. */
+-    for (i = 0; i < view->nr && int128_nz(remain); ++i) {
++    /* macrun: the ranges are sorted and do not overlap, so their ends are sorted too. Start at the first range that
++     * ends after base, found by halving, in place of walking from 0 past every range the loop would skip: with
++     * thousands of regions that walk made each rebuild cost region count squared. Same ranges, same result. */
++    {
++        unsigned lo = 0, hi = view->nr;
++        while (lo < hi) {
++            unsigned mid = lo + (hi - lo) / 2;
++            if (int128_ge(base, addrrange_end(view->ranges[mid].addr))) {
++                lo = mid + 1;
++            } else {
++                hi = mid;
++            }
++        }
++        i = lo;
++    }
++    for (; i < view->nr && int128_nz(remain); ++i) {
+         if (int128_ge(base, addrrange_end(view->ranges[i].addr))) {
+             continue;
+         }
+@@ -1324,8 +1339,18 @@
+ 
+     memory_region_transaction_begin();
+ 
++    /* macrun: among regions of one priority, keep the list in address order, lowest first. Stock code puts the newest
++     * first, and a guest that maps upward then renders highest first, so every range is inserted at the front of the
++     * flat view and the whole array moves each time. Priority still decides first, exactly as before. Regions of one
++     * priority never overlap here (uc_mem_map refuses an overlap), so their order among themselves changes no view. */
++    other = QTAILQ_LAST(&mr->subregions);
++    if (other && other->priority == subregion->priority && other->addr <= subregion->addr) {
++        QTAILQ_INSERT_TAIL(&mr->subregions, subregion, subregions_link);
++        goto done;
++    }
+     QTAILQ_FOREACH(other, &mr->subregions, subregions_link) {
+-        if (subregion->priority >= other->priority) {
++        if (subregion->priority > other->priority ||
++            (subregion->priority == other->priority && subregion->addr <= other->addr)) {
+             QTAILQ_INSERT_BEFORE(other, subregion, subregions_link);
+             goto done;
+         }

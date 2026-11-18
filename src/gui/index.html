@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>macrun</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar"><span class="mark">macrun</span></header>
+
+  <main id="stage" data-state="idle">
+    <!-- idle -->
+    <section class="view" data-view="idle">
+      <button id="drop" class="drop" aria-label="Drop a Mac app here, or click to choose one">
+        <svg class="glyph" viewBox="0 0 64 64" aria-hidden="true">
+          <rect x="10" y="10" width="44" height="44" rx="12" fill="none" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M32 22v20M23 33l9 9 9-9" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="drop-title">Drop a Mac app</span>
+        <span class="drop-sub">.dmg · .zip · .pkg · .app</span>
+      </button>
+    </section>
+
+    <!-- working -->
+    <section class="view" data-view="working">
+      <div class="app-card">
+        <div class="app-icon" id="w-icon"><span class="spinner"></span></div>
+        <div class="app-name" id="w-name">Opening</div>
+        <div class="track"><span class="fill" id="w-fill"></span></div>
+        <div class="log" id="w-log"></div>
+      </div>
+    </section>
+
+    <!-- done -->
+    <section class="view" data-view="done">
+      <div class="app-card">
+        <div class="app-icon" id="d-icon"></div>
+        <div class="app-name" id="d-name"></div>
+        <div class="chips" id="d-chips"></div>
+        <div class="actions" id="d-actions"></div>
+        <ul class="notes" id="d-notes"></ul>
+        <button class="again" id="again" aria-label="Convert another app">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.6M4 4v4h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="shelf" id="shelf" aria-label="Converted apps"></footer>
+  <div class="dropveil" id="veil"></div>
+  <script src="app.js"></script>
+</body>
+</html>

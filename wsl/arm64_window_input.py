@@ -1,0 +1,211 @@
+"""Real clicks and keys from the viewer: opt-in with MACRUN_INPUT_DIR. The viewer writes one JSON file for each mouse button or key change the user makes.
+
+This only turns what a person did in the viewer into WindowServer's real event datagrams (post_mouse_event). Nothing here invents input.
+"""
+import json
+import os
+import pathlib
+import time
+from arm64_source_identity import source_token
+
+MOUSE_TYPES = {'left-down': 1, 'left-up': 2, 'right-down': 3, 'right-up': 4, 'mouse-moved': 5, 'left-dragged': 6}
+KEY_TYPES = {'key-down': 10, 'key-up': 11}  # kCGEventKeyDown, kCGEventKeyUp
+# Windows virtual key -> Mac virtual key code. Mac values from the real SDK header (MacOSX27.2.sdk HIToolbox Events.h, kVK_*),
+# Windows values from the public Win32 VK_* constants. Letters and digits are kVK_ANSI_* (US layout positions).
+_LETTERS = dict(zip('ASDFHGZXCVBQWERYT', (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11)))
+_LETTERS.update(dict(zip('OUIPLJKNM', (0x1F, 0x20, 0x22, 0x23, 0x25, 0x26, 0x28, 0x2D, 0x2E))))
+_DIGITS = {'1': 0x12, '2': 0x13, '3': 0x14, '4': 0x15, '6': 0x16, '5': 0x17, '9': 0x19, '7': 0x1A, '8': 0x1C, '0': 0x1D}
+MAC_KEYCODES = {ord(k): v for k, v in {**_LETTERS, **_DIGITS}.items()}
+MAC_KEYCODES.update({0x0D: 0x24, 0x09: 0x30, 0x20: 0x31, 0x08: 0x33, 0x1B: 0x35, 0x10: 0x38, 0x11: 0x3B, 0x12: 0x3A, 0x14: 0x39,
+                     0x25: 0x7B, 0x27: 0x7C, 0x28: 0x7D, 0x26: 0x7E, 0x2E: 0x75, 0x24: 0x73, 0x23: 0x77, 0x21: 0x74, 0x22: 0x79,
+                     0xBA: 0x29, 0xBB: 0x18, 0xBC: 0x2B, 0xBD: 0x1B, 0xBE: 0x2F, 0xBF: 0x2C, 0xC0: 0x32, 0xDB: 0x21, 0xDC: 0x2A,
+                     0xDD: 0x1E, 0xDE: 0x27})
+# A real Mac queues events while an app is busy. Here the guest polls only when it reaches the kernel, so a busy main thread or a stop can take minutes: at 10 s, real clicks on r72 were lost (19:10, 19:14). An old run's clicks are still refused by token and epoch.
+STALE_SECONDS = 300
+LOG_NAME = 'input-log.jsonl'  # Not *.json, so the mailbox never reads it as input.
+
+
+def log_input(kernel, folder, **fields):
+    """Record what happened to one viewer input, in the trace and in a file readable while the run stays alive. A trace is only written when a run ends."""
+    entry = dict(kind='input', **fields)
+    kernel.record(entry)
+    with open(os.path.join(folder, LOG_NAME), 'a') as log:
+        log.write(json.dumps(dict(entry, at=time.time())) + '\n')
+
+
+TRACED_METHODS = ('-[NSApplication(NSEventRouting) sendEvent:]', '-[NSWindow(NSEventRouting) sendEvent:]', '-[NSWindow(NSEventRouting) _reallySendEvent:isDelayedEvent:]',
+                  '-[NSScroller hitTest:]', '-[NSScroller testPart:]', '-[NSScroller mouseDown:]', '-[NSScroller trackKnob:]', '-[NSScroller trackPagingArea:]',
+                  '-[NSScrollerImp setExpanded:]', '-[NSScrollerImp mouseEnteredScroller]', '-[NSResponder mouseDown:]', '-[NSView mouseDown:]', '-[NSTextView mouseDown:]')
+TRACE_LIMIT = 2000
+
+
+def poll_input_trace(kernel, folder):
+    """Opt-in: touch <mailbox>/trace-on to log entry to a few real AppKit event methods, showing where a click went. Observes only: nothing is patched and no guest state
+    changes. It waits for the file because the symbol scan takes seconds, long enough to make queued input stale, so it must finish before a click is sent. A failure here is
+    reported in the log and never ends the run. It forgets translated code once, because a hook misses a block already translated."""
+    if getattr(kernel, 'input_trace_installed', False) or not os.path.exists(os.path.join(folder, 'trace-on')):
+        return
+    kernel.input_trace_installed = True
+    try:
+        install_input_trace(kernel, folder)
+    except Exception as problem:
+        log_input(kernel, folder, action='input trace failed', error=repr(problem))
+
+
+def install_input_trace(kernel, folder):
+    from unicorn import UC_HOOK_CODE
+    import arm64_progress
+    loader = getattr(getattr(kernel.read, '__self__', None), 'loader', None)
+    images = [image for image in getattr(loader, 'images', ()) if str(image.path).endswith('/AppKit')]
+    if not images:
+        log_input(kernel, folder, action='input trace not installed: AppKit is not loaded')
+        return
+    table = arm64_progress.Table(images[0])
+    wanted = set(TRACED_METHODS)
+    found = {}
+    for address, strx in zip(table.addresses, table.strings):
+        text = table.text(strx)
+        if text in wanted:
+            found[text] = address
+    count = [0]
+
+    def watching(name):
+        def hit(uc, address, size, user):
+            if count[0] < TRACE_LIMIT:
+                count[0] += 1
+                try:
+                    with open(os.path.join(folder, LOG_NAME), 'a') as log:
+                        log.write(json.dumps(dict(kind='input-trace', method=name, at=time.time())) + '\n')
+                except OSError:
+                    pass  # A full disk must not disturb the guest.
+        return hit
+    kernel.input_trace_hooks = [kernel.machine.hook_add(UC_HOOK_CODE, watching(name), begin=address, end=address) for name, address in found.items()]
+    kernel.machine.ctl_flush_tb()
+    log_input(kernel, folder, action='input trace installed', methods=sorted(found), missing=sorted(wanted - set(found)))
+
+
+def dump_threads(kernel, folder):
+    """Read only: on a threads-dump-request file beside the input folder, write every guest thread's state and stack to threads-dump.json. The run is otherwise untouched, and a failure here is written down and never stops it."""
+    request = pathlib.Path(folder).parent / 'threads-dump-request'
+    if not request.exists():
+        return
+    request.unlink()
+    import json as _json, struct
+    from unicorn import UcError
+    from unicorn.arm64_const import UC_ARM64_REG_FP, UC_ARM64_REG_PC, UC_ARM64_REG_SP
+    from arm64_threads import CONTEXT
+    machine = kernel.machine
+    out = []
+    try:
+        import arm64_progress
+        loader = getattr(getattr(kernel, 'bridge', None), 'loader', None) or getattr(kernel, 'loader', None)
+        if loader is None:  # The kernel holds no link to it; found once, only for names.
+            import gc, arm64_dyld
+            loader = next((item for item in gc.get_objects() if isinstance(item, arm64_dyld.Loader)), None)
+        symbols = arm64_progress.Symbols(loader) if loader is not None else None
+        name = symbols.name if symbols is not None else (lambda address: dict(address=hex(address)))
+        for thread in kernel.threads.values():
+            if thread.state == 'exited':
+                continue
+            if thread.context is not None:
+                fp, pc = thread.context[CONTEXT.index(UC_ARM64_REG_FP)], thread.context[CONTEXT.index(UC_ARM64_REG_PC)]
+            else:
+                fp, pc = machine.reg_read(UC_ARM64_REG_FP), machine.reg_read(UC_ARM64_REG_PC)
+            frames = [name(pc & ((1 << 48) - 1))]
+            while len(frames) < 60 and fp and not fp & 15:
+                try:
+                    parent, link = struct.unpack('<QQ', bytes(machine.mem_read(fp, 16)))
+                except UcError:
+                    break
+                if link:
+                    frames.append(name(link & ((1 << 40) - 1)))
+                if parent <= fp or parent - fp > 8 * 1024 * 1024:
+                    break
+                fp = parent
+            out.append(dict(thread.describe(), frames=frames))
+        (pathlib.Path(folder).parent / 'threads-dump.json').write_text(_json.dumps(out, default=str))
+        server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
+        windows = {ident: {key: (value if isinstance(value, (int, float, str, bool, type(None), tuple, list)) else (dict(value) if isinstance(value, dict) else repr(value)[:200])) for key, value in window.items() if not isinstance(value, (bytes, bytearray, memoryview))} for ident, window in (server.windows.items() if server is not None else ())}
+        (pathlib.Path(folder).parent / 'windows-dump.json').write_text(_json.dumps(windows, default=lambda value: repr(value)[:200]))
+    except Exception as problem:
+        (pathlib.Path(folder).parent / 'threads-dump.json').write_text(_json.dumps(dict(error=repr(problem), partial=out), default=str))
+
+
+def poll_input(kernel):
+    """Deliver any clicks waiting in MACRUN_INPUT_DIR, oldest first. Returns how many were delivered."""
+    folder = os.environ.get('MACRUN_INPUT_DIR')
+    if not folder:
+        return 0
+    now = time.monotonic()
+    if now < getattr(kernel, 'input_next_poll', 0):
+        return 0
+    kernel.input_next_poll = now + 0.05
+    # Measured, py-spy on r81 with the folder on /mnt/c: these lookups were 27% of the run's samples at idle and about 8% under clicks, each a
+    # round trip to Windows. The three request files below are asked for by a person or a tool, never by a click, so they are looked for once
+    # a second, and at every poll while a watch is on, since a watch reads its request files as it goes. Input is one listing.
+    if now >= getattr(kernel, 'input_next_request_poll', 0) or getattr(kernel, 'guest_watch', None) is not None:
+        kernel.input_next_request_poll = now + 1.0
+        dump_threads(kernel, folder)
+        poll_input_trace(kernel, folder)
+        import arm64_guest_watch
+        arm64_guest_watch.poll(kernel, folder)
+    try:
+        names = sorted(pathlib.Path(folder) / name for name in os.listdir(folder) if name.endswith('.json') and not name.startswith('.'))
+    except OSError:
+        return 0
+    delivered = 0
+    for number, path in enumerate(names):
+        click = json.loads(path.read_text())
+        path.unlink()
+        # A slow guest need not replay every position a pointer passed through: only the last of a run of moves matters, as on a real Mac.
+        if click.get('event') == 'mouse-moved' and number + 1 < len(names) and json.loads(names[number + 1].read_text()).get('event') == 'mouse-moved':
+            continue
+        event = MOUSE_TYPES.get(click.get('event'))
+        key = KEY_TYPES.get(click.get('event'))
+        wheel = click.get('event') == 'scroll-wheel'
+        if event is None and key is None and not wheel:
+            raise ValueError(f'Viewer input has an unknown event: {click}')
+        if time.time() - click['at'] > STALE_SECONDS:  # Older than any busy spell here: not a click the user still means.
+            log_input(kernel, folder, action='dropped stale click', event=click['event'])
+            continue
+        token=click.get('source_token');expected=source_token(kernel)
+        # A replacement Xcode can reuse window1. An input from an old frame
+        # must not become that new app's click (especially the licence button).
+        strict=str(getattr(kernel,'main_path','') or '').rsplit('/',1)[-1]=='Xcode' or os.environ.get('MACRUN_REQUIRE_INPUT_TOKEN')=='1'
+        epoch=click.get('source_epoch')
+        if token is not None and token!=expected or epoch is not None and epoch!=os.getpid() or strict and (token is None or expected is None or epoch is None):
+            log_input(kernel, folder, action='dropped input: source token mismatch or missing', window=click['window'])
+            continue
+        server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
+        window = server.windows.get(click['window']) if server is not None else None
+        if window is None:
+            log_input(kernel, folder, action='dropped click: no such window yet', window=click['window'])
+            continue
+        owner = next((name for name, connection in server.connections.items() if window['endpoint'] in connection['endpoints']), None)
+        if owner is None:
+            raise ValueError(f"Viewer click for window {click['window']} with no connection")
+        if wheel:
+            lines = click.get('lines')
+            if type(lines) is not int or lines == 0 or abs(lines) > 1000:
+                raise ValueError(f'Viewer input has an impossible wheel value: {click}')
+            server.post_scroll_event(owner, click['window'], click['x'], click['y'], lines)
+            log_input(kernel, folder, action='delivered', event='scroll-wheel', x=click['x'], y=click['y'], window=click['window'], lines=lines)
+        elif key is not None:
+            code = MAC_KEYCODES.get(click.get('vk'))
+            if code is None:
+                log_input(kernel, folder, action='dropped key: no Mac key code for Windows key', vk=click.get('vk'))
+                continue
+            server.post_key_event(owner, key, code, click.get('chars', ''), click['window'],flags=click.get('flags',0))
+            log_input(kernel, folder, action='delivered', event=click['event'], code=code, window=click['window'])
+        else:
+            extra = {}
+            if event == 5:
+                extra['click_state'] = 0  # No button is down. Inferred from the public field's meaning; a move is no click.
+            elif click.get('clicks') is not None:
+                if click['clicks'] not in (1, 2, 3):
+                    raise ValueError(f'Viewer input has an impossible click count: {click}')
+                extra['click_state'] = click['clicks']
+            number = server.post_mouse_event(owner, event, click['x'], click['y'], click['window'], **extra)
+            log_input(kernel, folder, action='delivered', event=click['event'], x=click['x'], y=click['y'], window=click['window'], owner=owner, event_number=number, **extra)
+        delivered += 1
+    return delivered

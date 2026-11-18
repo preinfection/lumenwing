@@ -1,0 +1,26 @@
+{
+  "name": "macrun",
+  "version": "0.1.0",
+  "description": "Drop a Mac app, run it on Windows.",
+  "main": "src/gui/main.js",
+  "bin": {
+    "macrun": "src/cli.js"
+  },
+  "scripts": {
+    "start": "electron .",
+    "test": "node tests/run.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@electron/asar": "^3.4.1",
+    "@electron/get": "^3.1.0",
+    "bplist-parser": "^0.3.2",
+    "extract-zip": "^2.0.1",
+    "rcedit": "^4.0.1"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.4.4",
+    "acorn": "^8.19.0",
+    "electron": "^38.8.6"
+  }
+}

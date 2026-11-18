@@ -1,0 +1,163 @@
+/* Our transport/render driver. All layer decoding and pixel drawing run in
+ * unmodified Apple QuartzCore. No AppKit, replacement controls or host art. */
+typedef unsigned int u32; typedef unsigned long u64;
+typedef struct {double x,y,w,h;} Rect;
+static void *(*sym)(void*,const char*);
+static long sys(long n,long a,long b,long c,long d,long e,long f,int *failed){
+ register long x0 __asm__("x0")=a,x1 __asm__("x1")=b,x2 __asm__("x2")=c,x3 __asm__("x3")=d,x4 __asm__("x4")=e,x5 __asm__("x5")=f,x16 __asm__("x16")=n;long carry;
+ __asm__ volatile("svc #0x80\ncset %[c],cs":[c]"=r"(carry),"+r"(x0),"+r"(x1),"+r"(x2),"+r"(x3),"+r"(x4),"+r"(x5),"+r"(x16)::"memory","cc");*failed=carry;return x0;
+}
+static void say(const char*s){long n=0;while(s[n])n++;int e;sys(4,1,(long)s,n,0,0,0,&e);}
+static void number(u64 v){char s[24];int i=23;s[i]=0;do{s[--i]='0'+v%10;v/=10;}while(v);say(s+i);}
+static void value(const char*k,u64 v){say(k);number(v);say("\n");}
+static void *need(void*l,const char*n){void*p=sym(l,n);if(!p){say("MISSING ");say(n);say("\n");}return p;}
+/* r68: a commit's image can be a real IOSurface. This process makes its own real one, same shape and bytes, and sends its port as real QuartzCore sent the source's.
+ * Each stays alive here for good: the surface must outlast the commit, and QuartzCore holds no promise to keep the ref we would release. Exit codes as in the companion's driver_stops. */
+static void *cf_lib,*surface_lib;
+static int surface_number(void*d,void*key,u32 number){
+ void*(*create)(void*,long,const void*)=need(cf_lib,"CFNumberCreate");void(*set)(void*,void*,void*)=need(cf_lib,"CFDictionarySetValue");void(*release)(void*)=need(cf_lib,"CFRelease");
+ if(!create||!set||!release||!key)return 1;int n=(int)number;void*value=create(0,3,&n);if(!value)return 1;set(d,*(void**)key,value);release(value);return 0;
+}
+/* r72: a commit's sync request. This process makes its own send-once right for its own real server to answer; the source's own waiter was answered when the commit was accepted. */
+static int sync_port(u32 task,u32*port,void*lib){
+ int(*allocate)(u32,int,u32*)=need(lib,"mach_port_allocate");int(*insert)(u32,u32,u32,u32)=need(lib,"mach_port_insert_right");
+ if(!allocate||!insert||allocate(task,1,port)||insert(task,*port,*port,21))return 121;
+ return 0;
+}
+static int surface_port(unsigned char*record,u64 size,void*(*copy)(void*,const void*,u64),u32*port){
+ u32*f=(u32*)record;if(size<24||f[5]!=size-24||f[0]==0||f[1]==0)return 117;
+ void*(*make)(void*,long,void*,void*)=need(cf_lib,"CFDictionaryCreateMutable");void*keys=need(cf_lib,"kCFTypeDictionaryKeyCallBacks"),*values=need(cf_lib,"kCFTypeDictionaryValueCallBacks");
+ void*(*create)(void*)=need(surface_lib,"IOSurfaceCreate");void*(*base)(void*)=need(surface_lib,"IOSurfaceGetBaseAddress");u64(*row)(void*)=need(surface_lib,"IOSurfaceGetBytesPerRow");u64(*total)(void*)=need(surface_lib,"IOSurfaceGetAllocSize");
+ int(*lock)(void*,u32,u32*)=need(surface_lib,"IOSurfaceLock");int(*unlock)(void*,u32,u32*)=need(surface_lib,"IOSurfaceUnlock");u32(*mach_port)(void*)=need(surface_lib,"IOSurfaceCreateMachPort");void(*release)(void*)=need(cf_lib,"CFRelease");
+ if(!make||!keys||!values||!create||!base||!row||!total||!lock||!unlock||!mach_port||!release)return 116;
+ void*d=make(0,0,keys,values);if(!d)return 116;
+ if(surface_number(d,need(surface_lib,"kIOSurfaceWidth"),f[0])||surface_number(d,need(surface_lib,"kIOSurfaceHeight"),f[1])||surface_number(d,need(surface_lib,"kIOSurfaceBytesPerRow"),f[2])
+  ||surface_number(d,need(surface_lib,"kIOSurfacePixelFormat"),f[3])||surface_number(d,need(surface_lib,"kIOSurfaceBytesPerElement"),f[4])||surface_number(d,need(surface_lib,"kIOSurfaceAllocSize"),f[5]))return 116;
+ void*s=create(d);release(d);if(!s)return 118;
+ if(row(s)!=f[2]||total(s)<f[5])return 119;
+ u32 seed=0;if(lock(s,0,&seed))return 119;copy(base(s),record+24,f[5]);unlock(s,0,&seed);
+ *port=mach_port(s);return *port?0:120;
+}
+int main(void){
+ void *(*dlopen_)(const char*,int)=(void*)N_dlopen;sym=(void*)N_dlsym;
+ void *lib=dlopen_("/usr/lib/libSystem.B.dylib",1),*qc=dlopen_("/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",1);if(!lib||!qc)return 90;
+ cf_lib=dlopen_("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",1);surface_lib=dlopen_("/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface",1);if(!cf_lib||!surface_lib)return 90;
+ void*(*copy_)(void*,const void*,u64)=need(lib,"memcpy");if(!copy_)return 91;
+ int(*open_)(const char*,int,...)=need(lib,"open");long(*read_)(int,void*,u64)=need(lib,"read");int(*close_)(int)=need(lib,"close");
+ void*(*alloc)(u64,u64)=need(lib,"calloc");void(*free_)(void*)=need(lib,"free");void*(*clear_)(void*,int,u64)=need(lib,"memset");int(*sleep_)(u32)=need(lib,"usleep");u32*task=need(lib,"mach_task_self_");
+ int(*vm_alloc)(u32,u64*,u64,int)=need(lib,"vm_allocate");int(*vm_free)(u32,u64,u64)=need(lib,"vm_deallocate");
+ int(*entry)(u32,u64*,u64,int,u32*,u32)=need(lib,"mach_make_memory_entry_64");int(*insert)(u32,u32,u32,u32)=need(lib,"mach_port_insert_right");
+ int(*mach)(void*,int,u32,u32,u32,u32,u32)=need(lib,"mach_msg");void(*start)(void)=need(qc,"CARenderServerStart");void*(*newctx)(void*)=need(qc,"CARenderContextNew");
+ u32(*ctxport)(void*)=need(qc,"CARenderContextGetServerPort");u32(*ctxid)(void*)=need(qc,"CARenderContextGetId");u32(*seed)(void*)=need(qc,"CARenderContextGetCommitSeed");void*(*root)(void*)=need(qc,"CARenderContextGetRootLayer");
+ double(*now)(void)=need(qc,"CACurrentMediaTime");void*callbacks=need(qc,"kCARenderSoftwareCallbacks");void*(*make)(void*,void*,long)=need(qc,"CARenderOGLNew");
+ void(*dest)(void*,void*,long,u64,void*,long,int,int,int,int)=need(qc,"CARenderSoftwareSetDestination");void*(*begin)(void*,u64,double,void*,unsigned,void*)=need(qc,"CARenderUpdateBegin");
+ void(*add)(void*,void*)=need(qc,"CARenderUpdateAddContext");void(*added)(void*)=need(qc,"CARenderUpdateAddedAllContexts");void(*rect)(void*,const Rect*)=need(qc,"CARenderUpdateAddRect");void(*render)(void*,void*)=need(qc,"CARenderOGLRender");void(*finish)(void*)=need(qc,"CARenderUpdateFinish");
+ if(!open_||!read_||!close_||!alloc||!free_||!clear_||!sleep_||!task||!vm_alloc||!vm_free||!entry||!insert||!mach||!start||!newctx||!ctxport||!ctxid||!seed||!root||!now||!callbacks||!make||!dest||!begin||!add||!added||!rect||!render||!finish)return 91;
+ start();void*ctx=newctx(0);if(!ctx)return 92;u32 port=ctxport(ctx);if(!port||insert(*task,port,port,20))return 93;
+ void*renderer=make(callbacks,0,0);if(!renderer)return 94;
+ unsigned char*pixels=alloc(WIDTH*HEIGHT,4);void*storage=alloc(1,1<<20);void*stamp=alloc(1,128);unsigned char*message=alloc(1,8*1024*1024+8192);
+ if(!pixels||!storage||!stamp||!message)return 95;
+ Rect bounds={0,0,WIDTH,HEIGHT};dest(renderer,pixels,WIDTH*4,32,0,0,0,0,WIDTH,HEIGHT);
+ void *behind_native=0;
+#if BEHIND_ENABLED
+ /* A configured compositor backing, drawn by original Apple CALayer code on
+  * its own real context. It is NOT an invented Xcode view or button. */
+ void *objc=dlopen_("/usr/lib/libobjc.A.dylib",1),*cg=dlopen_("/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",1);
+ void*(*sel)(const char*)=need(objc,"sel_registerName");void*(*cls)(const char*)=need(objc,"objc_getClass");void*send=need(objc,"objc_msgSend");void*(*rgb)(double,double,double,double)=need(cg,"CGColorCreateSRGB");
+ if(!objc||!cg||!sel||!cls||!send||!rgb)return 111;
+ #define M0(o,n) ((void*(*)(void*,void*))send)(o,sel(n))
+ #define M1(o,n,a) ((void*(*)(void*,void*,void*))send)(o,sel(n),a)
+ typedef struct {double x,y;} Point;
+ M0(cls("CATransaction"),"begin");void*behind=M0(cls("CALayer"),"layer");
+ ((void(*)(void*,void*,Rect))send)(behind,sel("setBounds:"),bounds);
+ ((void(*)(void*,void*,Point))send)(behind,sel("setPosition:"),(Point){WIDTH/2.0,HEIGHT/2.0});
+ M1(behind,"setBackgroundColor:",rgb(BEHIND_GREY,BEHIND_GREY,BEHIND_GREY,1.0));
+ void*behind_context=M0(cls("CAContext"),"localContext");if(!behind_context)return 112;M1(behind_context,"setLayer:",behind);
+ M0(cls("CATransaction"),"commit");M0(cls("CATransaction"),"flush");behind_native=M0(behind_context,"renderContext");if(!behind_native)return 113;
+#endif
+ void(*show)(void*)=need(qc,"CARenderShow");
+#if DAMAGE_ONLY
+ Rect(*changed)(void*)=need(qc,"CARenderUpdateGetBounds");if(!changed)return 116;
+ int drawn_once=0;
+#endif
+ value("LIVE_NATIVE_CONTEXT=",ctxid(ctx));say("LIVE_READY\n");u32 expected=1,source_context=0;u64 retained_source_bytes=0;
+ for(;;){
+  int fd=open_("/codex-live/next.bin",0);if(fd<0){sleep_(POLL_PACKET_US);continue;}
+  u32 h[8];long got=read_(fd,h,sizeof(h));if(got!=sizeof(h)){close_(fd);return 96;}
+  if(h[0]!=0x4d524341||(h[1]!=1&&h[1]!=2)){close_(fd);return 97;}
+  if(h[2]==0){close_(fd);say("LIVE_DONE\n");return 42;}
+  if(h[2]<expected){close_(fd);sleep_(POLL_PACKET_US);continue;}
+  if(h[2]!=expected||h[5]!=WIDTH||h[6]!=HEIGHT||h[7]<1||h[7]>128){close_(fd);return 98;}
+  if(source_context&&source_context!=h[4])return 99;source_context=h[4];
+  u64 addr[128],size[128];u32 kind[128];
+  for(u32 i=0;i<h[7];i++){
+   u32 item[2];if(read_(fd,item,8)!=8||item[0]>4||!item[1]||item[1]>64*1024*1024)return 100;
+   if(item[0]==0||item[0]==3){retained_source_bytes+=(item[1]+16383u)&~16383u;if(retained_source_bytes>512ul*1024*1024){say("LIVE_RETAINED_MEMORY_LIMIT\n");return 110;}}
+   kind[i]=item[0];size[i]=item[1];addr[i]=0;if(vm_alloc(*task,&addr[i],size[i],1))return 101;
+   u64 n=0;while(n<size[i]){long r=read_(fd,(void*)(addr[i]+n),size[i]-n);if(r<=0)return 102;n+=r;}
+  }
+  u32 patches=0;
+  if(h[1]==2){
+   if(read_(fd,&patches,4)!=4||patches>256)return 114;
+   for(u32 i=0;i<patches;i++){u32 offset;if(read_(fd,&offset,4)!=4||offset+4>size[0]||*(u32*)(addr[0]+offset)!=source_context)return 115;*(u32*)(addr[0]+offset)=ctxid(ctx);}
+  }
+  close_(fd);value("LIVE_PORTAL_RELOCATIONS=",patches);u32 previous=seed(ctx);u32*mh=(u32*)message;unsigned char*d;
+  mh[2]=port;mh[3]=0;mh[4]=0;
+  if(kind[0]==2){
+   /* r53: 40002 can carry descriptors, as a complex message: header, count, descriptors, then the stream. Its id is then at +4, not +8. */
+   u32 extra=h[7]-1;if(size[0]<12||size[0]>8*1024*1024)return 103;mh[0]=(extra?0x80000000u:0)|19;mh[5]=40002;d=message+24;
+   if(extra){mh[6]=extra;d=message+28;
+    for(u32 i=1;i<h[7];i++){
+     if(kind[i]==1){*(u64*)d=addr[i];d[8]=0;d[9]=1;d[10]=0;d[11]=1;*(u32*)(d+12)=size[i];d+=16;}
+     else if(kind[i]==0){u64 n=size[i];u32 e=0;if(entry(*task,&n,addr[i],0x400003,&e,0))return 105;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
+     else if(kind[i]==3){u32 e=0;int stop=surface_port((unsigned char*)addr[i],size[i],copy_,&e);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
+     else if(kind[i]==4){u32 e=0;int stop=sync_port(*task,&e,lib);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=18u<<16;d+=12;}
+     else return 106;
+    }
+   }
+   for(u64 i=0;i<size[0];i++)d[i]=((unsigned char*)addr[0])[i];
+   *(u32*)(d+(extra?4:8))=ctxid(ctx);d+=size[0];
+  }else{
+   if(kind[0]!=1||size[0]<8)return 104;*(u32*)(addr[0]+4)=ctxid(ctx);
+   mh[0]=0x80000000u|19;mh[5]=40003;mh[6]=h[7];d=message+28;
+   for(u32 i=0;i<h[7];i++){
+    if(kind[i]==1){*(u64*)d=addr[i];d[8]=0;d[9]=1;d[10]=0;d[11]=1;*(u32*)(d+12)=size[i];d+=16;}
+    else if(kind[i]==0){u64 n=size[i];u32 e=0;if(entry(*task,&n,addr[i],0x400003,&e,0))return 105;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
+    else if(kind[i]==3){u32 e=0;int stop=surface_port((unsigned char*)addr[i],size[i],copy_,&e);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
+    else if(kind[i]==4){u32 e=0;int stop=sync_port(*task,&e,lib);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=18u<<16;d+=12;}
+    else return 106;
+   }
+  }
+  mh[1]=(u32)((d-message+3)&~3ul);int sent=mach(message,1,mh[1],0,0,0,0);if(sent){value("LIVE_SEND_ERROR=",sent);return 107;}
+  u32 current=previous;for(int i=0;i<20000000/POLL_SEED_US&&current==previous;i++){sleep_(POLL_SEED_US);current=seed(ctx);} /* The same 20 s limit, however often it looks. */
+  if(current==previous){say("LIVE_COMMIT_TIMEOUT\n");return 108;}
+  say("LIVE_APPLIED=");number(h[2]);say(",");number(h[3]);say(",");number(source_context);say(",");number(current);say(",");number(root(ctx)!=0);say("\n");
+  if(root(ctx)){
+#if DAMAGE_ONLY
+   /* Only what real QuartzCore itself says changed, as real -[CARenderer updateBounds] reports it, over the pixels it drew last time. The first frame draws everything. */
+   {void*u=begin(storage,1<<20,now(),stamp,0,&bounds);if(!u)return 109;add(u,ctx);if(behind_native)add(u,behind_native);added(u);
+    Rect c=changed(u);
+    if(!drawn_once){rect(u,&bounds);drawn_once=1;c=bounds;}
+    if(c.w>0&&c.h>0){render(renderer,u);say("LIVE_DAMAGE=");number((u64)c.x);say(",");number((u64)c.y);say(",");number((u64)c.w);say(",");number((u64)c.h);say("\n");}else say("LIVE_NO_DAMAGE\n");
+    finish(u);
+   }
+#else
+   for(int pass=0;pass<FRAMES_PER_COMMIT;pass++){
+    if(pass)sleep_(100000);
+    /* Scratch clearing executes original Apple libc, never our own raster code. */
+    clear_(pixels,0,WIDTH*HEIGHT*4);
+    void*u=begin(storage,1<<20,now(),stamp,0,&bounds);if(!u)return 109;add(u,ctx);if(behind_native)add(u,behind_native);added(u);rect(u,&bounds);render(renderer,u);finish(u);
+   }
+#endif
+#if DUMP_NATIVE_TREE
+   if(show)show(root(ctx));
+#endif
+   say("LIVE_FRAME=");number(h[2]);say(",");number(h[3]);say(",");number(source_context);say(",");number(current);say(",");number((u64)pixels);say("\n");
+  }
+  /* Receipt follows completed drawing; next.bin is only advanced on this marker. */
+  say("LIVE_ACK=");number(h[2]);say("\n");expected++;
+  /* QuartzCore retained any live shared entry; do not free its guest pages here.
+   * OOL virtual-copy source pages can be released once commit seed advanced. */
+  for(u32 i=0;i<h[7];i++)if(kind[i]!=0)vm_free(*task,addr[i],size[i]);
+ }
+}

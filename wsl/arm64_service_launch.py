@@ -1,0 +1,103 @@
+"""Launching an embedded XPC service as a real child process, on the first lookup of its name. Opt-in: child tasks must be on.
+
+A real launchd holds a service's receive right before the service runs: a client can look the name up and send at once, and the service
+takes the right, with whatever waits in it, when it checks in. So does this. The executable comes from the service's real bundle, unmodified.
+
+Only names in MACRUN_LAUNCH_SERVICES (comma separated) launch. Each child is another guest of about 800 MB, and real Xcode looks up other embedded services on its way to its window
+(measured on r61: com.apple.ViewBridgeAuxiliary), which it goes on without when they are unavailable. Any other name gets the same unavailable answer as before.
+
+The whole XPCService dictionary goes to the service, so real libxpc in the service enforces _AllowedClients itself, through real code-signing evaluation of its client: measured in the rehearsal, with
+_xpc_support_evaluate_connection. Nothing here answers that check for it. _RoleAccount is launchd's alone and is not applied: this guest runs everything as root, so a service runs as root whichever role it names.
+"""
+import os,plistlib
+from arm64_process import ExecRequest,_CURRENT_PROCESS
+
+
+def service_environment(name,inherited):
+    """What launchd gives a service. XPC_SERVICE_NAME and XPC_FLAGS are real launchd's names; the rest is inherited from this guest's own environment, which is an inference about what such a service reads."""
+    env=dict(inherited)
+    env.update(XPC_SERVICE_NAME=name,XPC_FLAGS='0x0')
+    return env
+
+
+def start(launchd,name,guest,host,argv,environment,xpcservice):
+    """Hold the receive right as launchd does, and start the real executable. In the forked child, spawn_child raises ExecRequest, and it leaves through the normal exec path."""
+    k=launchd.kernel
+    known=launchd.__dict__.setdefault('launched_services',{})
+    port=k.new_port('guest',receive=True,send=True,checked_in=True);k._port(port)
+    known[name]=dict(port=port,path=guest,checked_in=False,xpcservice=xpcservice)
+    launchd.services[name]=port
+    event=dict(kind='bootstrap',action='launch service',name=name,path=guest);k.record(event)
+    _CURRENT_PROCESS.get().spawn_child(0,ExecRequest(host,guest,argv,environment),event)
+    known[name]['pid']=event.get('childPid')
+    return port
+
+
+def allowed(launchd,name):
+    if name not in os.environ.get('MACRUN_LAUNCH_SERVICES','').split(','):return False
+    process=_CURRENT_PROCESS.get()
+    return process is not None and process.spawn_children
+
+
+def daemon_plist(kernel,name):
+    """The real launchd plist claiming this Mach name, or None. Usually the file has the name's own name. The real icon agent's does not: com.apple.iconservices is claimed by com.apple.iconservices.iconservicesagent.plist, so the folder is read as launchd reads it, by what each plist claims."""
+    folder=kernel.host_path('/System/Library/LaunchDaemons')
+    if folder is None or not os.path.isdir(folder):return None
+    named=os.path.join(folder,f'{name}.plist')
+    if os.path.isfile(named):return named
+    for entry in sorted(os.listdir(folder)):
+        if not entry.endswith('.plist'):continue
+        path=os.path.join(folder,entry)
+        with open(path,'rb') as stream:job=plistlib.load(stream)
+        if name in job.get('MachServices',{}):return path
+    return None
+
+
+def job_claims_event(launchd,pid,stream):
+    """Whether the launched daemon with this pid has this event stream under LaunchEvents in its real plist."""
+    for name,entry in launchd.__dict__.get('launched_services',{}).items():
+        if entry.get('pid')!=pid:continue
+        plist=daemon_plist(launchd.kernel,name)
+        if plist is None:return False
+        with open(plist,'rb') as file:return stream in plistlib.load(file).get('LaunchEvents',{})
+    return False
+
+
+def launch_daemon(launchd,name):
+    """A real system daemon, from its real launchd plist, on the first lookup of a name that plist claims. The port, or None if it is not on the list or has no plist here. _RoleAccount-like settings, UserName here, are not applied: this guest runs everything as root."""
+    k=launchd.kernel
+    known=launchd.__dict__.get('launched_services',{})
+    if name in known:return known[name]['port']
+    if not allowed(launchd,name):return None
+    plist=daemon_plist(k,name)
+    if plist is None:return None
+    with open(plist,'rb') as stream:job=plistlib.load(stream)
+    if name not in job.get('MachServices',{}):raise ValueError(f'launchd plist for {name} does not claim that name: {sorted(job.get("MachServices",{}))}')
+    arguments=job.get('ProgramArguments') or [job['Program']]
+    host=k.host_path(arguments[0])
+    if host is None or not os.path.isfile(host):raise ValueError(f'daemon {name}: no executable at {arguments[0]}')
+    # A job's other names: real launchd holds a receive right for each before the job runs, and runs the job once. Real lsd's plist claims 13. Each is taken when the job checks in to that name, and clients may look any of them up meanwhile.
+    k_known=launchd.__dict__.setdefault('launched_services',{})
+    siblings=[other for other in job['MachServices'] if other!=name and other not in k_known]
+    for other in siblings:
+        port=k.new_port('guest',receive=True,send=True,checked_in=True);k._port(port)
+        k_known[other]=dict(port=port,path=arguments[0],checked_in=False,xpcservice={});launchd.services[other]=port
+    port=start(launchd,name,arguments[0],host,tuple(arguments),dict(job.get('EnvironmentVariables',{})),{})
+    for other in siblings:k_known[other]['pid']=k_known[name].get('pid')
+    return port
+
+
+def launch(launchd,name,service):
+    """The port a client gets for this service, or None if it cannot be launched here."""
+    k=launchd.kernel
+    known=launchd.__dict__.setdefault('launched_services',{})
+    if name in known:return known[name]['port']
+    if not allowed(launchd,name):return None
+    bundle=service['bundle']
+    host_bundle=k.host_path(bundle)
+    if host_bundle is None:raise ValueError(f'XPC service {name}: bundle {bundle} has no host path')
+    with open(os.path.join(host_bundle,'Contents','Info.plist'),'rb') as stream:info=plistlib.load(stream)
+    guest=f"{bundle}/Contents/MacOS/{info['CFBundleExecutable']}"
+    host=k.host_path(guest)
+    if host is None or not os.path.isfile(host):raise ValueError(f'XPC service {name}: no executable at {guest}')
+    return start(launchd,name,guest,host,(guest,),service_environment(name,getattr(k,'guest_environment',None) or {}),info.get('XPCService',{}))

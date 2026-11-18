@@ -1,0 +1,279 @@
+"""Mach messages between guest tasks, each in its own host process. Opt-in: ProcessSupport(spawn_children=True).
+
+Each kernel keeps its own port names. A right whose port lives in another task is a local proxy: a guest port with no
+receive right that carries link and remote. Sending to it moves the message over a host socket, where the owner delivers it
+through its normal queue, so the receiving thread, kqueue and trailer paths are the ordinary ones. Audit tokens are the
+sender's own. Contract: xnu ipc_kmsg.c and ipc_right.c, for what a task sees; the transport is ours and no message is invented.
+
+Not carried yet, and what happens: a voucher is dropped (the receiver sees none, recorded). A copied memory entry is carried by value;
+a shared memory entry, whose pages would have to be live on both sides, and other kernel objects stop by name. A moved receive right with waiters or a port set stops by name. A full remote queue
+does not hold the sender back. Notifications addressed to a port in another task are dropped.
+"""
+import os,pickle,select,struct,time
+from arm64_ipc import Message,Right
+
+class Link:
+    """The connection to one other task. proxies: their port name -> our proxy name. exported: our port name -> [send, send-once] held there."""
+    # The WindowServer stand-in's pages for a connecting client. It makes them and never writes them after (read in arm64_windowserver.py), so a copy shows what sharing would. Each process has its own copy of the one a client may write, 'state-table control': nothing here reads a client's writes to it.
+    UNCHANGING_SERVER_PAGES=('connection shared state','server state','server state extension','state-table control','state table','state-table extension')
+    def __init__(self,world,sock,label):
+        self.world=world;self.kernel=world.kernel;self.sock=sock;self.label=label;self.proxies={};self.exported={}
+        self.inbox=b'';self.closed=False;sock.setblocking(False)
+    # ----- bytes ---------------------------------------------------------------------------------------
+    def send(self,*item):
+        if self.closed:return
+        data=pickle.dumps(item,protocol=5);data=struct.pack('<I',len(data))+data
+        while data:
+            # Both sides may be sending, so keep reading while the socket is full. What is read waits for the next poll.
+            readable,writable,_=select.select([self.sock],[self.sock],[])
+            if readable and not self.fill():return
+            if writable:
+                try:data=data[self.sock.send(data):]
+                except BlockingIOError:pass
+                except OSError:self.closed=True;return
+    def fill(self):
+        try:
+            chunk=self.sock.recv(1<<20)
+        except BlockingIOError:return True
+        except OSError:chunk=b''
+        if not chunk:self.closed=True;return False
+        self.inbox+=chunk;return True
+    def poll(self):
+        while not self.closed and select.select([self.sock],[],[],0)[0]:
+            if not self.fill():break
+        while len(self.inbox)>=4:
+            size=struct.unpack_from('<I',self.inbox)[0]
+            if len(self.inbox)<4+size:break
+            item=pickle.loads(self.inbox[4:4+size]);self.inbox=self.inbox[4+size:]
+            getattr(self,'on_'+item[0])(*item[1:])
+        if self.closed and not self.inbox:self.world.lost(self)
+    # ----- rights leaving ------------------------------------------------------------------------------
+    def export(self,right):
+        """Right has been consumed by the sender, so transit_refs (and send_transit) already count it."""
+        if right is None:return None
+        k=self.kernel;name=right.name;port=k.ports[name]
+        if right.kind==16:return self.export_receive(name,port)
+        if right.kind not in (17,18):raise ValueError(f'Cross-task right kind {right.kind} is not implemented')
+        if port.get('link') is self and port.get('remote') is not None:
+            # It goes home: the proxy's own count stays until released; this in-transit copy ends here.
+            port['transit_refs']-=1
+            if right.kind==17:port['send_transit']-=1
+            else:port['link_onces']-=1
+            return ('yours',port['remote'],right.kind)
+        if port['kind']=='memory_object' and right.kind==17 and ('snapshot' in port or port.get('role') in self.UNCHANGING_SERVER_PAGES or self.is_session_page(port)):return self.export_memory_copy(name,port)
+        if port['kind']=='task_id_token' and right.kind==17:
+            # A token only names the task that made it. Real SkyLight sends one when connecting to the WindowServer, from real iconservicesd or its agent. Using one, in any task, stops by name until something implements it, so the far side's copy names only where it came from.
+            port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
+            if port['urefs']<=0 and port['transit_refs']<=0:self.kernel.remove_port(name,port)
+            return ('token',)
+        if port['kind'] not in ('guest','service'):raise ValueError(f"Cross-task transfer of a {port['kind']} right is not implemented, for {name:#x}: role {port.get('role')!r}, size {port.get('size')}, fields {sorted(port)}, kind {right.kind}, sending to {self.label!r}")
+        self.exported.setdefault(name,[0,0])[right.kind==18]+=1
+        return ('mine',name,right.kind)
+    @staticmethod
+    def is_session_page(port):
+        """The LaunchServices stand-in's session page. It does change: the front application at +80 and a change count at +32. A child's copy keeps the values from when it connected and sees no later change. First asker: real iconservicesd or its agent, faceless, which inferred to be harmless; a child that needs the live values would need truly shared pages. Logged on each copy."""
+        role=str(port.get('role'));return role.startswith('launchservices session ') and role.endswith(' info page')
+    def export_memory_copy(self,name,port):
+        """A copied named entry, MAP_MEM_VM_COPY: its bytes were fixed when it was made and nothing writes them, so carrying them is what sharing the object would show. The receiver gets its own object. Measured asker: real libxpc's large data values, for real IconServices."""
+        k=self.kernel;port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
+        fields={key:port[key] for key in ('snapshot','size','data_offset','protection') if key in port}
+        if 'snapshot' not in fields:
+            import ctypes
+            fields['snapshot']=ctypes.string_at(port['region'].address+port.get('region_shift',0),port['size']);fields['data_offset']=0
+        fields['role']=f"{port.get('role','memory entry')}, from another task"
+        if port['urefs']<=0 and port['transit_refs']<=0:k.remove_port(name,port)
+        k.record(dict(kind='task-link',action='memory entry copied',bytes=len(fields['snapshot']),role=port.get('role')))
+        return ('memory',fields)
+    def export_receive(self,name,port):
+        """MOVE_RECEIVE: this name becomes a proxy for the port's new home. Until the new name is known, sends to it wait in held."""
+        k=self.kernel;state=k.ipc_ports[name]
+        if port['kind']!='guest' or state['waiters'] or port.get('sets') or port.get('link'):
+            raise ValueError(f'Cross-task move of receive right {name:#x} with waiters or a port set is not implemented')
+        port['transit_refs']-=1;port.pop('in_transit',None)
+        # What already waits in the port travels with the right, in order, as xnu moves a port with its queue: a client may send to a launched service before it checks in.
+        queued=list(state['queue']);state['queue'].clear()
+        # xnu keeps ip_pdrequest and ip_nsrequest in the port, so a moved right carries them: they fire when the new owner destroys the right or its last sender goes, not here. Measured asker: a client of real lsd, whose moved right held a port-destroyed request.
+        requests={key:self.export(port.pop(key)) for key in ('pdrequest','nsrequest') if port.get(key)}
+        if 'nsrequest' in requests:requests['nssync']=port.pop('nssync',0)
+        if 'pdrequest' in requests:port['request_moved']=True
+        port.update(link=self,remote=None,held=queued,link_sends=1,link_onces=port.get('send_once',0))
+        self.exported.pop(name,None)
+        # A connection port's label names its service, in the new home's names when the service lives there.
+        service=k.ports.get(port.get('service_parent')) or {}
+        return ('moved',name,state['qlimit'],port.get('make_send_count',0),service.get('remote') if service.get('link') is self else None,requests)
+    def forward(self,name,port,message):
+        """Called in place of delivery when the destination is a proxy."""
+        if port.get('remote') is None:port['held'].append(message);return
+        if message.destination_type==18:port['link_onces']-=1
+        if message.voucher:
+            self.kernel.ports[message.voucher.name]['transit_refs']-=1
+            self.kernel.record(dict(kind='task-link',action='voucher not carried',id=message.id))
+        descriptors=[]
+        for d in message.descriptors:
+            if d.get('kind')=='ool':descriptors.append(dict(kind='ool',data=d['data']))
+            else:descriptors.append(dict(kind='port',token=self.export(d['right'])))
+        self.send('msg',port['remote'],dict(bits=message.bits,id=message.id,body=bytes(message.body),aux=bytes(message.auxiliary),audit=bytes(message.sender_audit),
+                                           destination_type=message.destination_type,reply=self.export(message.reply),descriptors=descriptors))
+    def sweep(self):
+        """A proxy with no rights left: the owner stops counting them. A sender's message is always forwarded before this runs, so no-senders cannot overtake it."""
+        k=self.kernel
+        for remote,name in list(self.proxies.items()):
+            port=k.ports.get(name)
+            if port is None or port.get('link') is not self:counts=(port or {}).get('link_sends',0),(port or {}).get('link_onces',0)
+            elif port['urefs']>0 or port.get('send_once',0)>0 or port.get('transit_refs',0)>0:continue
+            else:counts=port.get('link_sends',0),port.get('link_onces',0);k.remove_port(name,port)
+            del self.proxies[remote]
+            self.send('release',remote,*counts)
+    # ----- rights arriving -----------------------------------------------------------------------------
+    def bring(self,token):
+        if token is None:return None
+        k=self.kernel;form=token[0]
+        if form=='yours':
+            _,name,kind=token;port=k._port(name)
+            if port is None or kind==18:
+                held=self.exported.get(name)
+                if held and kind==18:held[1]-=1 # The send-once came home; its transit count now belongs to the arriving right.
+                return Right(name,kind,kind)
+            port['transit_refs']=port.get('transit_refs',0)+1
+            port['send_transit']=port.get('send_transit',0)+1
+            return Right(name,17,17)
+        if form=='moved':return self.bring_receive(*token[1:])
+        if form=='token':
+            name=k.new_port('task_id_token',from_task=self.label);port=k.ports[name]
+            port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
+            return Right(name,17,17)
+        if form=='memory':
+            name=k.new_port('memory_object',**token[1]);port=k.ports[name]
+            port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
+            return Right(name,17,17)
+        _,remote,kind=token
+        name=self.proxies.get(remote)
+        if name is None:
+            name=k.new_port('guest',receive=False,send=False,link=self,remote=remote,link_sends=0,link_onces=0,transit_refs=0,send_transit=0);k.ports[name]['urefs']=0
+            k._port(name);self.proxies[remote]=name
+        port=k.ports[name];port['transit_refs']+=1
+        if kind==17:port['send_transit']+=1;port['link_sends']+=1
+        else:port['link_onces']+=1
+        return Right(name,kind,kind)
+    def bring_receive(self,remote,qlimit,make_send_count,service=None,requests=()):
+        k=self.kernel;name=self.proxies.pop(remote,None)
+        if name is not None:
+            port=k.ports[name]
+            for field in ('link','remote'):port.pop(field,None)
+            self.exported.setdefault(name,[0,0])[0]+=port.pop('link_sends',0);self.exported[name][1]+=port.pop('link_onces',0)
+        else:
+            name=k.new_port('guest',receive=False,send=False);k.ports[name]['urefs']=0;k._port(name);port=k.ports[name]
+        # The old home's proxy holds one send until it lets go, so no-senders waits for it.
+        self.exported.setdefault(name,[0,0])[0]+=1
+        port['send_transit']=port.get('send_transit',0)+1
+        port['transit_refs']=port.get('transit_refs',0)+2 # That hold, and the right arriving now.
+        port['make_send_count']=make_send_count;k.ipc_ports[name]['qlimit']=qlimit
+        if service is not None:port['service_parent']=service
+        for key,value in dict(requests).items():port[key]=value if key=='nssync' else self.bring(value)
+        self.send('bind',remote,name)
+        return Right(name,16,16)
+    # ----- wire events ---------------------------------------------------------------------------------
+    def on_msg(self,target,fields):
+        k=self.kernel;port=k._port(target)
+        reply=self.bring(fields['reply']);descriptors=[]
+        for d in fields['descriptors']:
+            if d['kind']=='ool':descriptors.append(dict(kind='ool',data=d['data'],right=None));continue
+            right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name,disposition=right.kind,right=right))
+        if fields['destination_type']==18:
+            held=self.exported.get(target)
+            if held:held[1]-=1
+            if port is not None:port['transit_refs']=port.get('transit_refs',0)-1
+        if port is None or port['kind']=='dead':
+            k.record(dict(kind='task-link',action='message to a dead port dropped',id=fields['id'],target=hex(target)));return
+        message=Message(fields['bits'],target,reply.name if reply else 0,None,fields['id'],fields['body'],descriptors,reply,fields['destination_type'],fields['audit'],auxiliary=fields['aux'])
+        if port.get('link') is not None:port['link'].forward(target,port,message)
+        elif port['kind']=='service':k._service(port,target,message)
+        else:k._enqueue(target,message)
+    def on_release(self,name,sends,onces):
+        k=self.kernel;port=k.ports.get(name);held=self.exported.get(name)
+        if held:
+            held[0]-=sends;held[1]-=onces
+            if held==[0,0]:del self.exported[name]
+        if port is None:return
+        port['send_transit']=port.get('send_transit',0)-sends
+        port['transit_refs']=port.get('transit_refs',0)-sends-onces
+        k._check_no_senders(name)
+    def on_bind(self,old,new):
+        port=self.kernel.ports.get(old)
+        if port is None:return
+        port['remote']=new;self.proxies[new]=old
+        for message in port.pop('held',[]):self.forward(old,port,message)
+    def on_dead(self,remote):
+        name=self.proxies.pop(remote,None)
+        if name is not None:self.proxy_died(name)
+    def proxy_died(self,name):
+        """The real port is gone: what this task holds is a dead name, and a dead-name request fires. xnu ipc_port_dnnotify."""
+        k=self.kernel;port=k.ports.get(name)
+        if port is None:return
+        for field in ('link','remote','held'):port.pop(field,None)
+        # xnu would hand the right to the port-destroyed request when its owner dies. The right, its queue and the request were all in the process that ended, so here it dies. Not measured as needed; recorded where it happens.
+        if port.pop('request_moved',None):k.record(dict(kind='task-link',action='moved right with a port-destroyed request died with its task, not handed back',name=hex(name)))
+        request=port.pop('request',None);port.update(kind='dead',receive=False,send=False)
+        if request:k._fire_request(request['right'],72,name)
+
+class TaskWorld:
+    """The links of one kernel. Adds polling at trap entry and while every thread is idle; a run with no world pays nothing."""
+    IDLE_SLICE=0.02
+    def __init__(self,kernel):
+        self.kernel=kernel;self.links=[];k=kernel
+        kernel.task_world=self
+        expire=k._expire;idle=k.expire_earliest_deadline;remove=k.remove_port
+        def poll_then_expire():
+            self.poll();expire()
+        def poll_when_idle():
+            live=[link for link in self.links if not link.closed]
+            if not live:return idle()
+            # Measured, r78: with a real service alive beside real Xcode, this wait was the only idle path, and a click sat in the input folder unread.
+            if os.environ.get('MACRUN_INPUT_DIR'):
+                from arm64_window_input import poll_input
+                if poll_input(k):return
+            now=time.monotonic_ns();waits=[t.deadline for t in k.threads.values() if t.state=='blocked' and t.deadline is not None]
+            timer=k.timers.next_deadline()
+            if timer is not None:waits.append(timer)
+            soonest=min(waits) if waits else None
+            if soonest is not None and soonest<=now:return idle()
+            budget=k.idle_budget_end
+            if budget is not None and now>budget:raise ValueError('Run time budget ended while every thread was idle, waiting for another task')
+            pause=self.IDLE_SLICE if soonest is None else min(self.IDLE_SLICE,(soonest-now)/1e9)
+            select.select([link.sock for link in live],[],[],pause)
+            self.poll()
+        def remove_and_tell(name,port):
+            had_receive=port.get('receive');result=remove(name,port)
+            # A port-destroyed request kept the port alive: its proxies still lead to it.
+            if had_receive and not port.get('in_transit') and not port.get('link'):
+                for link in self.links:
+                    if name in link.exported:
+                        link.send('dead',name);del link.exported[name]
+            return result
+        k._expire=poll_then_expire;k.expire_earliest_deadline=poll_when_idle;k.remove_port=remove_and_tell
+    def add(self,sock,label):
+        link=Link(self,sock,label);self.links.append(link);return link
+    def poll(self):
+        for link in list(self.links):
+            link.poll()
+            if not link.closed:link.sweep()
+        process=self.kernel.__dict__.get('process_support')
+        if process is not None:process.poll_children()
+    def lost(self,link):
+        """The other task's process ended: every right into it is dead, and every right it held is released."""
+        if link not in self.links:return
+        self.links.remove(link);k=self.kernel;link.sock.close()
+        for name in list(link.proxies.values()):link.proxy_died(name)
+        link.proxies.clear()
+        for name,(sends,onces) in list(link.exported.items()):
+            port=k.ports.get(name)
+            if port is None:continue
+            port['send_transit']=port.get('send_transit',0)-sends
+            port['transit_refs']=port.get('transit_refs',0)-sends-onces
+            k._check_no_senders(name)
+        link.exported.clear()
+        k.record(dict(kind='task-link',action='other task ended',label=link.label))
+    def close_sockets(self):
+        """In a forked child: these belong to the parent's kernel."""
+        for link in self.links:link.sock.close()
+        self.links=[]

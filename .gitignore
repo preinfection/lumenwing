@@ -1,0 +1,8 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.claude/
+*.whl
+tests/.fixture-cache/
+tests/fixtures/
