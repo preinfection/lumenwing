@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""Experimental ARM64 Mach-O execution and an opt-in limited import bridge.
+Not a macOS runtime: only limited dyld fixups and selected bridge calls work;
+general Objective-C/Swift, threads and frameworks are not implemented.
+Unicorn is isolated under /root/macrun-tools/arm64-deps. Unsupported operations
+fail explicitly. This backend is never selected automatically by macrun.
+"""
+import argparse, importlib.util, json, os, struct, sys
+from pathlib import Path
+sys.path.insert(0,'/root/macrun-tools/arm64-deps')
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_INTR, UC_PROT_ALL, UcError
+from unicorn.arm64_const import UC_ARM64_REG_PC,UC_ARM64_REG_SP,UC_ARM64_REG_LR,UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_X3,UC_ARM64_REG_X16,UC_ARM64_REG_NZCV,UC_CPU_ARM64_MAX
+
+HERE=Path(__file__).resolve().parent
+sys.path.insert(0,str(HERE))
+from arm64_process import process_entrypoint,attach_current_process,current_argv0
+import arm64_scout
+spec=importlib.util.spec_from_file_location('macho_audit',HERE/'xcode-audit.py')
+audit=importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
+PAGE=4096; MAX_MEMORY=256*1024*1024
+# Separate from dyld handles, bundled image slides, stack and Mach bootstrap data.
+GUEST_HEAP=0x540000000000
+
+class ExecutionBlocked(ValueError):
+    def __init__(self,message,result):
+        super().__init__(message); self.result=result
+
+def stack_frames(uc,limit=24):
+    """Frame-pointer walk. Links are plain addresses in unsigned-PAC mode."""
+    from unicorn import arm64_const as register_constants
+    frames=[];fp=uc.reg_read(register_constants.UC_ARM64_REG_FP)
+    for _ in range(limit):
+        if not fp or fp&15:break
+        try:parent,link=struct.unpack('<QQ',bytes(uc.mem_read(fp,16)))
+        except UcError:break
+        frames.append(dict(frame=hex(fp),caller=hex(link)))
+        if parent<=fp or parent-fp>2*1024*1024:break
+        fp=parent
+    return frames
+
+def thread_stacks(uc,kernel):
+    """Where each guest thread off the CPU is, from its saved context: pc, lr and a frame-pointer walk."""
+    import arm64_threads
+    from unicorn import arm64_const as register_constants
+    order=list(arm64_threads.CONTEXT); report=[]
+    for thread in kernel.threads.values():
+        context=thread.context
+        if context is None: continue
+        value=lambda register:context[order.index(register)]
+        fp=value(register_constants.UC_ARM64_REG_FP); frames=[]
+        for _ in range(32):
+            if not fp or fp&15: break
+            try: parent,link=struct.unpack('<QQ',bytes(uc.mem_read(fp,16)))
+            except UcError: break
+            frames.append(hex(link))
+            if parent<=fp: break
+            fp=parent
+        report.append(dict(thread=thread.ident,state=thread.state,pc=hex(value(UC_ARM64_REG_PC)),lr=hex(value(UC_ARM64_REG_LR)),frames=frames))
+    return report
+
+def blocked_context(uc,pager,bridge):
+    """Registers and frames at the stop, recorded instead of being inferred afterwards."""
+    from unicorn import arm64_const as register_constants
+    context=dict(registers={f'x{i}':hex(uc.reg_read(getattr(register_constants,'UC_ARM64_REG_X'+str(i)))) for i in range(29)},
+                 fp=hex(uc.reg_read(register_constants.UC_ARM64_REG_FP)),lr=hex(uc.reg_read(UC_ARM64_REG_LR)),sp=hex(uc.reg_read(UC_ARM64_REG_SP)),frames=stack_frames(uc))
+    if pager is not None: context['lastMemoryFault']=pager.last_fault
+    # What each register points at, for a stop that is about a value in memory rather than a call. Only memory already mapped is read: this changes no paging.
+    pointed={}
+    for name,value in context['registers'].items():
+        address=int(value,16)&((1<<48)-1)
+        if address<0x10000 or value in pointed: continue
+        try: pointed[value]=bytes(uc.mem_read(address,96)).hex()
+        except UcError: pass
+    context['memoryAt']=pointed
+    if bridge is not None: context['callbackDepth']=len(bridge.callbacks.frames)
+    return context
+
+def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host_bridge=False,arguments=None,environment=None,shared_cache=None,unsigned_pac=False,memory_mb=256,guest_heap_mb=None,native_runtime=False,count_blocks=False,instruction_limit=None):
+    # Native runtime mode has no per-instruction hook, so far larger budgets are meaningful.
+    if native_runtime and not (shared_cache and unsigned_pac): raise ValueError('Native runtime mode requires a shared cache and unsigned-PAC mode')
+    if instructions<1 or instructions>(10**13 if native_runtime else 5000000) or timeout_us<1 or timeout_us>(172800000000 if native_runtime else 30000000): raise ValueError('Invalid execution budget')
+    # Native malloc reserves large virtual regions. Mappings commit lazily on the host, so in that
+    # mode the budget bounds guest address space more than host memory, and needs more room.
+    if not isinstance(memory_mb,int) or not 16<=memory_mb<=(32768 if native_runtime else 1024): raise ValueError('Invalid mapped-memory budget')
+    arm64_scout.require_no_input()
+    memory_limit=memory_mb*1024*1024
+    if host_bridge and library_root is None: raise ValueError('Host bridge requires an explicit library root')
+    if shared_cache and not host_bridge: raise ValueError('Shared cache requires the explicit host bridge')
+    if unsigned_pac and not shared_cache: raise ValueError('Unsigned-PAC mode requires an explicit shared cache')
+    if guest_heap_mb is not None and (not shared_cache or not isinstance(guest_heap_mb,int) or not 1<=guest_heap_mb<=256):
+        raise ValueError('A guest heap region requires a shared cache and 1..256 MiB')
+    path=Path(path)
+    slices=audit.read_macho(path)
+    # A real system daemon is universal, with an arm64e slice: taken as the loader's Image takes a library's, only in unsigned-PAC mode.
+    usable=[s for s in slices or [] if s['arch']=='arm64' and (not s['arm64e'] or unsigned_pac)]
+    # Real trustd holds arm64e subtypes 2 and 12. Subtype 12 opens with an instruction this CPU model does not have; a real Mac without that feature takes subtype 2 too.
+    if len(usable)>1: usable=[min(usable,key=lambda s:s['cpuSubtype']&0xffffff)]
+    if len(usable)!=1 or (len(slices)!=1 and not unsigned_pac): raise ValueError('This experiment requires a thin ARM64 Mach-O executable')
+    image=usable[0]
+    if image['fileType']!=2 or image['encrypted']: raise ValueError('Expected an unencrypted Mach-O executable')
+    if image['libraries'] and library_root is None: raise ValueError('Dynamic imports require an ARM64 Darwin runtime/ABI bridge, which is not implemented')
+    with path.open('rb') as file:
+        slice_base=0;magic=file.read(4)
+        if magic in audit.FATS: # The slice this image is, by the same search as arm64_dyld's Image. The commands below read the slice alone.
+            endian,wide=audit.FATS[magic];count=struct.unpack(endian+'I',audit.read_at(file,4,4))[0];stride=32 if wide else 20
+            entries=audit.read_at(file,8,count*stride)
+            for index in range(count):
+                values=struct.unpack_from(endian+('IIQQII' if wide else 'IIIII'),entries,index*stride)
+                if values[0]==0x100000c and (values[1]&0xffffff)==(image['cpuSubtype']&0xffffff):slice_base=values[2];break
+            else:raise ValueError('The ARM64 slice was not found in the universal executable')
+        header=audit.read_at(file,slice_base,32); ncmds,command_size=struct.unpack_from('<II',header,16)
+        commands=audit.read_at(file,slice_base+32,command_size); offset=0; segments=[]; entryoff=None
+        for _ in range(ncmds):
+            command,size=struct.unpack_from('<II',commands,offset); data=commands[offset:offset+size]
+            if command==0x19:
+                if size<72: raise ValueError('Truncated segment header')
+                vmaddr,vmsize,fileoff,filesize,maxprot,initprot=struct.unpack_from('<QQQQII',data,24)
+                if filesize>vmsize or fileoff+filesize>path.stat().st_size: raise ValueError('Invalid segment file range')
+                if initprot: segments.append((vmaddr,vmsize,fileoff,filesize,initprot))
+            elif command==0x80000028:
+                if size<24: raise ValueError('Truncated LC_MAIN')
+                entryoff=struct.unpack_from('<Q',data,8)[0]
+            offset+=size
+        if entryoff is None: raise ValueError('LC_MAIN is required by the probe backend')
+        total=sum(((vmaddr%PAGE+vmsize+PAGE-1)//PAGE)*PAGE for vmaddr,vmsize,*_ in segments)
+        if total>memory_limit: raise ValueError('Probe exceeds mapped-memory budget')
+        machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM); entry=None
+        import arm64_mach; arm64_mach.cache_mem_regions(machine)
+        # Real ARM64e libraries use LSE atomics and LDAPR, absent from the default
+        # model. PAC keys stay disabled, so MAX still neither signs nor authenticates.
+        if unsigned_pac: machine.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
+        import arm64_fast_memory; arm64_fast_memory.install(machine) # Opt-in, MACRUN_FAST_MEMORY=1: see that module.
+        for address,length,fileoff,filesize,protection in segments:
+            base=address&~(PAGE-1); size=((address-base+length+PAGE-1)//PAGE)*PAGE
+            if not size: continue
+            machine.mem_map(base,size,UC_PROT_ALL)
+            if filesize:
+                file.seek(slice_base+fileoff); data=file.read(filesize)
+                if len(data)!=filesize: raise ValueError('Truncated segment bytes')
+                machine.mem_write(address,data)
+            machine.mem_protect(base,size,protection&7)
+            if fileoff<=entryoff<fileoff+filesize and protection&4: entry=address+entryoff-fileoff
+        if entry is None: raise ValueError('Entry point is outside executable segment data')
+    stack=0x7000000000; stack_size=2*1024*1024; sentinel=0x7fff00000000
+    machine.mem_map(stack,stack_size); machine.mem_map(sentinel,PAGE)
+    machine.reg_write(UC_ARM64_REG_SP,stack+stack_size-16); machine.reg_write(UC_ARM64_REG_LR,sentinel)
+    if arguments is None and os.environ.get('MACRUN_GUEST_ARGS'):arguments=os.environ['MACRUN_GUEST_ARGS'].split() # Opt-in: launch arguments for the main image, such as -Key value settings. A child's come from its own spawn.
+    argv=[current_argv0(str(path)),*(arguments or [])]; argument_pointers=[]; position=stack
+    if len(argv)>4096: raise ValueError('Argument count exceeds budget')
+    for argument in argv:
+        if '\0' in argument: raise ValueError('Arguments cannot contain NULL')
+        data=argument.encode('utf8')+b'\0'
+        if position+len(data)>stack+stack_size//2: raise ValueError('Arguments exceed stack budget')
+        argument_pointers.append(position); machine.mem_write(position,data); position+=len(data)
+    argv_pointer=(position+7)&~7
+    machine.mem_write(argv_pointer,struct.pack('<'+'Q'*(len(argv)+1),*argument_pointers,0))
+    position=argv_pointer+(len(argv)+1)*8; environment_pointers=[]
+    guest_environment=dict(environment or {})
+    if environment is None and os.environ.get('MACRUN_GUEST_ENV'):guest_environment.update(item.split('=',1) for item in os.environ['MACRUN_GUEST_ENV'].split()) # Opt-in: NAME=value pairs for the main image, such as Apple's __CFPREFERENCES_AVOID_DAEMON=1.
+    if len(guest_environment)>4096: raise ValueError('Environment entry count exceeds budget')
+    for key,value in guest_environment.items():
+        if not isinstance(key,str) or not isinstance(value,str) or '=' in key or '\0' in key+value:
+            raise ValueError('Invalid guest environment entry')
+        data=(key+'='+value).encode('utf8')+b'\0'
+        if position+len(data)>stack+stack_size//2: raise ValueError('Environment exceeds stack budget')
+        environment_pointers.append(position); machine.mem_write(position,data); position+=len(data)
+    environment_pointer=(position+7)&~7
+    machine.mem_write(environment_pointer,struct.pack('<'+'Q'*(len(environment_pointers)+1),*environment_pointers,0))
+    # The apple[] vector that exec provides: libc takes its stack guard from here and
+    # libmalloc/libplatform their entropy. Values are fresh random, as the kernel's are.
+    def entropy(count): return ','.join(hex(int.from_bytes(os.urandom(8),'little')) for _ in range(count))
+    apple_strings=[f'executable_path={path}',f'stack_guard={entropy(4)}',f'malloc_entropy={entropy(2)}',f'ptr_munge={entropy(1)}']
+    position=environment_pointer+(len(environment_pointers)+1)*8; apple_pointers=[]
+    for apple_string in apple_strings:
+        data=apple_string.encode('utf8')+b'\0'
+        if position+len(data)>stack+stack_size//2: raise ValueError('Apple vector exceeds stack budget')
+        apple_pointers.append(position); machine.mem_write(position,data); position+=len(data)
+    apple_pointer=(position+7)&~7
+    machine.mem_write(apple_pointer,struct.pack('<'+'Q'*(len(apple_pointers)+1),*apple_pointers,0))
+    machine.reg_write(UC_ARM64_REG_X0,len(argv)); machine.reg_write(UC_ARM64_REG_X1,argv_pointer)
+    machine.reg_write(UC_ARM64_REG_X2,environment_pointer); machine.reg_write(UC_ARM64_REG_X3,apple_pointer)
+    result=dict(backend='experimental-unicorn-arm64',status='running',exitCode=None,stdout='',stderr='',instructions=0,guestInstructions=0,libraries=[],hostBridge=bool(host_bridge),entry=hex(entry))
+    streams={1:bytearray(),2:bytearray()}
+    bridge=loader=cache=pager=None; execution_entry=entry
+    try:
+        if host_bridge:
+            if shared_cache:
+                from dyld_cache import Cache,Pager
+                from arm64_cache_bridge import CacheBridge
+                cache=Cache(shared_cache); pager=Pager(cache,machine,memory_limit-total,unsigned_pac)
+                heap_region=None
+                if guest_heap_mb:
+                    # Charged to the same budget as cache pages; never mapped lazily.
+                    heap_size=guest_heap_mb*1024*1024; pager.budget.claim(heap_size)
+                    try: machine.mem_map(GUEST_HEAP,heap_size)
+                    except Exception:
+                        pager.budget.release(heap_size); raise
+                    heap_region=(GUEST_HEAP,heap_size)
+                bridge=CacheBridge(machine,streams,cache,pager,environment,heap_region=heap_region,native_runtime=native_runtime)
+                # High-frequency C functions are counted so they cannot exhaust the
+                # bounded trace; every failure of one is still traced.
+                if not native_runtime: bridge.quiet_calls=frozenset(CacheBridge.FUNCTIONS)
+                result['nativeRuntime']=native_runtime
+                result.update(sharedCache=str(cache.path),unsignedPointerEmulation=unsigned_pac)
+            else:
+                from arm64_bridge import HostBridge
+                bridge=HostBridge(machine,streams,environment)
+            result['hostCalls']=bridge.events; result['objcRegistrations']=bridge.registrations
+            result['tlsRegistrations']=bridge.tls_registrations
+            result['guestCallbacks']=bridge.callbacks.events
+        from arm64_dyld import Loader
+        loader=Loader(machine,path,library_root or path.parent,total,bridge,cache)
+        loader.initializer_arguments=(len(argv),argv_pointer,environment_pointer,apple_pointer,0)
+        loader.initialize(); result['libraries']=loader.library_paths
+        from arm64_ipc import IPCKernel as MachVM # Mach VM plus guest threads (bsdthread, ulock, psynch, semaphores)
+        def reserved_vm():
+            ranges=[(r.start,r.start+r.span) for r in loader.image_pager.ranges]
+            if cache is not None:ranges.extend((r.address,r.address+r.size) for r in cache.mappings)
+            return ranges
+        kernel=MachVM(machine,loader.memory_budget,getattr(bridge,'read',None),reserved_vm)
+        kernel.captured_streams=streams # So a dup of 1 or 2 keeps writing to the same captured bytes.
+        from arm64_trace_paths import capture_missing_paths,capture_windowserver_requests
+        capture_missing_paths(kernel,result)
+        capture_windowserver_requests(kernel,result)
+        from arm64_trace_paths import capture_scouting;capture_scouting(kernel,result)
+        attach_current_process(kernel)
+        result['machTraps']=kernel.events
+        kernel.main_header=loader.main_header(); kernel.main_path=str(loader.main.path)
+        if library_root is not None:
+            roots=[library_root] if isinstance(library_root,(str,Path)) else list(library_root)
+            apps=[p for p in path.resolve().parents if p.suffix=='.app']
+            writable=os.environ.get('MACRUN_WRITABLE_ROOT')
+            if writable: # Opt-in: a fresh home for this run, first in the view, holding only what a Mac lets this process write. A new account, with nothing invented in it.
+                real=os.path.realpath(writable)
+                if os.path.exists(real) and os.listdir(real) and not os.environ.get('MACRUN_WRITABLE_ROOT_SHARED'):raise ValueError(f'MACRUN_WRITABLE_ROOT {real} is not empty: each run starts a fresh home')
+                # Inferred: the folder libSystem computes for root, measured in r39; a real dirhelper would make it.
+                # private/var/root/Library/Containers: real FinderKit asks for it (r75), and a real Mac's home has it, made there by containermanagerd, which does not run here. Empty.
+                for name in ('Library/Preferences','private/var/root','private/var/root/Library/Containers','private/tmp','private/var/tmp','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0'):os.makedirs(os.path.join(real,name),exist_ok=True)
+                if not os.environ.get('MACRUN_WRITABLE_ROOT_SHARED'):os.symlink('private/var',os.path.join(real,'var'));os.symlink('private/tmp',os.path.join(real,'tmp')) # A child uses its parent's.
+                kernel.writable_root=real;roots=[real,*roots];result['writableRoot']=real
+            kernel.file_roots=([Path(r) for r in roots],apps[-1] if apps else None) # Same outermost bundle as the Loader.
+        if cache is not None:
+            program=argv[0].encode('utf8')
+            result['machBootstrap']=kernel.bootstrap(cache,pager,dict(argc=len(argv),argv=argv_pointer,envp=environment_pointer,
+                progname=argument_pointers[0]+program.rfind(b'/')+1))
+        if bridge is not None:
+            from arm64_callbacks import Sequence
+            if native_runtime:
+                # dyld's initializer call: (argc, argv, envp, apple, vars). libSystem runs first and
+                # registers objc4, then everything else is scheduled with callbacks available.
+                loader.initializer_arguments=(len(argv),argv_pointer,environment_pointer,apple_pointer,kernel.program_vars(cache,loader.main_header(),bridge.alloc))
+                def remaining_initializers():
+                    calls=loader.take_initializers()
+                    return Sequence(calls) if calls else None
+                bridge.callbacks.schedule(Sequence(loader.take_initializers(),result=remaining_initializers),entry)
+                execution_entry=machine.reg_read(UC_ARM64_REG_PC)
+            else:
+                pending=loader.take_initializers()
+                if cache is not None:
+                    # Real libc initialization comes before anything that depends on libc.
+                    pending.insert(0,kernel.native_libc_init(cache,loader.main_header(),bridge.alloc,apple_pointer))
+                if pending:
+                    bridge.callbacks.schedule(Sequence(pending),entry)
+                    execution_entry=machine.reg_read(UC_ARM64_REG_PC)
+    except (OSError,ValueError,struct.error,UcError) as exc:
+        result.update(status='blocked',error=str(exc),pc=hex(entry))
+        if loader is not None:
+            result['libraries']=loader.library_paths; result['unavailableWeakLibraries']=loader.unavailable_weak_libraries
+            result['loaderState']=dict(loader.operation,fixedImages=len(loader.fixed))
+        if loader is not None: loader.close()
+        if cache is not None: cache.close()
+        raise ExecutionBlocked(str(exc),result) from exc
+    def code(uc,address,size,user):
+        result['instructions']+=1
+        if runner.intercept(address): return
+        result['guestInstructions']+=1
+        instruction=struct.unpack('<I',bytes(uc.mem_read(address,4)))[0]
+        if cache is not None:
+            import arm64_pac
+            if arm64_pac.handle(uc,address,instruction,unsigned_pac): return
+        if instruction&0xffe0001f!=0xd4000001: return
+        system_call(uc,address,instruction)
+    def interrupt(uc,number,user):
+        # EXCP_SWI leaves PC just past the svc. Any other CPU exception is a guest fault to report.
+        address=uc.reg_read(UC_ARM64_REG_PC)-4
+        if number==1: # EXCP_UDEF leaves PC on the instruction.
+            import arm64_pac
+            pc=address+4; word=struct.unpack('<I',bytes(uc.mem_read(pc,4)))[0]
+            if arm64_pac.is_pacga(word):
+                runner.defer(lambda:arm64_pac.execute_pacga(uc,pc,word)); return
+        if number!=2: raise ValueError(f'Guest CPU exception {number} at or near {address+4:#x}; no recovery was synthesized')
+        result['systemCalls']=result.get('systemCalls',0)+1
+        system_call(uc,address,struct.unpack('<I',bytes(uc.mem_read(address,4)))[0])
+    def intercept(uc,address,size,user): runner.intercept(address)
+    def crash_messages():
+        """Messages in each loaded image's __crash_info section, crashreporter_annotations_t { version, message, signature, backtrace, message2 }:
+        what Apple's code recorded for the crash reporter just before aborting."""
+        found=[]
+        for image in loader.images:
+            for label,start,size,flags in getattr(image,'sections',()):
+                if label!='__crash_info' or size<40: continue
+                try:
+                    version,message,signature,backtrace,second=struct.unpack('<5Q',bridge.read(start,40))
+                    for pointer in (message,second):
+                        if pointer: found.append(dict(image=str(image.path),message=bridge.cstring(pointer,4096).decode('utf8','replace')))
+                except (ValueError,UcError,struct.error): continue
+        return found
+    def sliced(call):
+        # After the kernel call returned, outside the CPU: the one place a long-running thread gives way. See arm64_threads.py.
+        def run():
+            call()
+            preempt=getattr(kernel,'preempt_if_due',None)
+            if preempt is not None:preempt()
+        return run
+    def system_call(uc,address,instruction):
+        if (instruction>>5)&0xffff!=0x80: raise ValueError('Unsupported ARM supervisor call')
+        number=uc.reg_read(UC_ARM64_REG_X16)
+        if number&(1<<63):
+            signed_number=number-(1<<64)
+            # A Mach trap fails before it changes anything, so a live run may pause and retry it. Not the message traps, whose rights are already consumed; their services and routines retry inside.
+            runner.defer(sliced(lambda:arm64_scout.guarded_trap(kernel,signed_number,address,lambda:kernel.trap(signed_number,address))),retry_safe=signed_number not in (-31,-32,-47));return
+        if number in kernel.BSD_SYSCALLS:
+            runner.defer(sliced(lambda:arm64_scout.guarded_bsd(kernel,number,address,lambda:kernel.bsd_trap(number,address))),retry_safe=True);return
+        if number in kernel.TIME_TRAPS:
+            runner.defer(sliced(lambda:kernel.time_trap(number,address)),retry_safe=True);return
+        if number==1:
+            result['exitCode']=uc.reg_read(UC_ARM64_REG_X0)&255; uc.emu_stop(); return
+        if number==328 and uc.reg_read(UC_ARM64_REG_X1)&0xffffffff==6 and bridge is not None and native_runtime:
+            # __pthread_kill(thread, SIGABRT): abort() ending the process, with the guest's own reason. Other signals still stop as unsupported.
+            result['guestAbort']=crash_messages()
+            raise ValueError('Guest called abort(): '+('; '.join(item['message'] for item in result['guestAbort'])[:1500] or 'no crash message was recorded'))
+        if number in (4,397): # write, write_nocancel
+            fd=uc.reg_read(UC_ARM64_REG_X0); ptr=uc.reg_read(UC_ARM64_REG_X1); count=uc.reg_read(UC_ARM64_REG_X2)
+            flags=uc.reg_read(UC_ARM64_REG_NZCV)&~(1<<29)
+            if fd not in streams or fd in kernel.files: # A descriptor 1 or 2 set up by a spawn's file actions is that file, not the captured stream.
+                # A file opened in the writable home, else EBADF.
+                written,error=kernel.write_file(fd,uc.mem_read(ptr,count)) if count<=1<<30 else (0,27) # A real file: real Xcode's plugin cache is 3.3 MB. EFBIG past 1 GB, this kernel's own limit.
+                uc.reg_write(UC_ARM64_REG_X0,error or written)
+                if error: flags|=1<<29
+            else:
+                if count>1024*1024: raise ValueError('Probe write exceeds buffer budget')
+                if len(streams[fd])+count>4*1024*1024: raise ValueError('Probe output exceeds budget')
+                streams[fd].extend(uc.mem_read(ptr,count)); uc.reg_write(UC_ARM64_REG_X0,count)
+            uc.reg_write(UC_ARM64_REG_NZCV,flags); uc.reg_write(UC_ARM64_REG_PC,address+4); return
+        if number in (121,412): # writev, writev_nocancel: the same streams as write, gathered from struct iovec { base, length }.
+            fd=uc.reg_read(UC_ARM64_REG_X0); vector=uc.reg_read(UC_ARM64_REG_X1); count=uc.reg_read(UC_ARM64_REG_X2)&0xffffffff
+            flags=uc.reg_read(UC_ARM64_REG_NZCV)&~(1<<29); error=0; data=bytearray()
+            if not 1<=count<=1024: error=22 # EINVAL: xnu's writev bounds, UIO_MAXIOV.
+            elif (fd not in streams or fd in kernel.files) and not kernel.files.get(fd,{}).get('writable'): error=9 # EBADF, as for write: other descriptors here are read-only.
+            else:
+                try:
+                    for base,length in struct.iter_unpack('<QQ',bytes(uc.mem_read(vector,count*16))):
+                        limit=1024*1024 if fd in streams else 1<<30 # Output streams keep the probe budget; a real file does not.
+                        if length>limit or len(data)+length>limit: raise ValueError('Probe write exceeds buffer budget')
+                        if length: data.extend(uc.mem_read(base,length))
+                except UcError: error=14 # EFAULT
+            if not error and (fd not in streams or fd in kernel.files): # A file in the writable home; a read-only descriptor is EBADF inside write_file.
+                written,error=kernel.write_file(fd,data)
+            elif not error:
+                if len(streams[fd])+len(data)>4*1024*1024: raise ValueError('Probe output exceeds budget')
+                streams[fd].extend(data); written=len(data)
+            if error: uc.reg_write(UC_ARM64_REG_X0,error); flags|=1<<29
+            else: uc.reg_write(UC_ARM64_REG_X0,written)
+            uc.reg_write(UC_ARM64_REG_NZCV,flags); uc.reg_write(UC_ARM64_REG_PC,address+4); return
+        if arm64_scout.enabled():
+            def answer():
+                arm64_scout.note(kernel,'syscall',f'{number}: no such syscall here',f'errno {arm64_scout.ENOSYS}',address);kernel.bsd_finish(address,arm64_scout.ENOSYS,True)
+            runner.defer(answer,retry_safe=True);return
+        from unicorn import arm64_const as register_constants
+        result['unimplementedSystemCall']=dict(number=number,pc=hex(address),caller=hex(uc.reg_read(UC_ARM64_REG_LR)),arguments=[hex(uc.reg_read(getattr(register_constants,'UC_ARM64_REG_X'+str(i)))) for i in range(8)])
+        result['unimplementedSystemCall']['frames']=stack_frames(uc)
+        if runner.live is not None:
+            # Raised outside the CPU, so a live run can pause here too and find the handler on its retry.
+            def after_fix():
+                if number not in kernel.BSD_SYSCALLS:raise ValueError(f'Unsupported Darwin syscall {number}; no success was synthesized')
+                result.pop('unimplementedSystemCall',None);kernel.bsd_trap(number,address)
+            runner.defer(after_fix,retry_safe=True);return
+        raise ValueError(f'Unsupported Darwin syscall {number}; no success was synthesized')
+    from arm64_runner import Runner
+    runner=Runner(machine,bridge); runner.use_count=(not native_runtime) if instruction_limit is None else instruction_limit
+    if os.environ.get('MACRUN_LIVE_DIR') and native_runtime:
+        # A live development run. Its trace carries liveReloads; arm64_live says what that does and does not change.
+        from arm64_live import LiveSession
+        def live_snapshot():
+            report=dict(blockedContext=blocked_context(machine,pager,bridge),machTraps=kernel.events[-40:],windowServerRequests=result.get('windowServerRequests'),pc=hex(machine.reg_read(UC_ARM64_REG_PC)))
+            if loader is not None:
+                report['failedDlopens']=loader.failed_opens[-6:];report['libraries']=len(loader.library_paths)
+                report['serviceLookups']=list(getattr(getattr(kernel,'launchd',None),'service_lookups',{}).values())
+                report['diskImageBases']=[dict(path=str(i.path),slide=hex(i.slide),base=hex(min(vm for vm,size,off,length,prot in i.segments if prot)+i.slide)) for i in loader.images if hasattr(i,'segments') and not hasattr(i,'cache')]
+            return report
+        runner.live=LiveSession(os.environ['MACRUN_LIVE_DIR'],live_snapshot,result,kernel)
+        kernel.live_session=runner.live # arm64_ipc._call_handler: a service's stop pauses too.
+    if native_runtime:
+        # No per-instruction hook: thunks and dyld entries stop the CPU exactly, the CPU model runs
+        # PAC instructions natively (keys off) and svc arrives as an interrupt. Unicorn's count argument
+        # adds such a hook, measured 35x slower (outputs/claude-2/speed/), so native runs pass none:
+        # only timeout_us stops them, unless a caller opts back in with instruction_limit=True.
+        machine.hook_add(UC_HOOK_CODE,intercept,begin=bridge.CODE,end=bridge.CODE+bridge.CODE_SIZE-1)
+        for address in bridge.calls:
+            if not bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE: machine.hook_add(UC_HOOK_CODE,intercept,begin=address,end=address)
+        machine.hook_add(UC_HOOK_INTR,interrupt)
+        result['instructionsCounted']=False
+        if count_blocks:
+            # Native mode's instruction measure: slows the run, so never time a run that uses it. Whole blocks are counted, so a
+            # block cut short by a fault or a stop counts in full, and each one that a stop re-enters counts again.
+            def block(uc,address,size,user): result['instructions']+=size//4
+            machine.hook_add(UC_HOOK_BLOCK,block); result['instructionsCounted']='executed translation blocks'
+    else: machine.hook_add(UC_HOOK_CODE,code)
+    try:
+        if native_runtime:
+            import time;kernel.idle_budget_end=time.monotonic_ns()+timeout_us*1000
+        runner.run(execution_entry,sentinel,result,instructions,timeout_us)
+        # A spawned child's main returned: as a Mac's start code does, call real libSystem exit(), which flushes stdio and runs atexit. Without it, a real tool's printf output is lost (measured, real xcode-select). Only a spawned child, so other runs end as before.
+        process=kernel.__dict__.get('process_support')
+        if process is not None and process.child_report is not None and result['exitCode'] is None and machine.reg_read(UC_ARM64_REG_PC)==sentinel and cache is not None:
+            machine.reg_write(UC_ARM64_REG_LR,sentinel)
+            runner.run(cache.lookup('/usr/lib/libSystem.B.dylib','_exit'),sentinel,result,instructions,timeout_us) # x0 still holds main's return value.
+        if result['exitCode'] is None:
+            if bridge is not None and bridge.exit_code is not None: result['exitCode']=bridge.exit_code
+            elif machine.reg_read(UC_ARM64_REG_PC)==sentinel: result['exitCode']=machine.reg_read(UC_ARM64_REG_X0)&255
+            else: raise ValueError('Probe stopped without completion (instruction/time budget)')
+        result['status']='completed'
+    except (OSError,ValueError,struct.error,UcError) as exc:
+        paging_error=pager.error if pager is not None else None
+        if paging_error is None and loader is not None: paging_error=loader.image_pager.error
+        cause=paging_error if isinstance(exc,UcError) and paging_error is not None else exc
+        message=f'ARM64 execution failed: {cause}' if isinstance(cause,UcError) else str(cause)
+        result.update(status='blocked',error=message)
+        result['blockedContext']=blocked_context(machine,pager,bridge)
+        raise ExecutionBlocked(message,result) from exc
+    finally:
+        result['stdout']=streams[1].decode('utf8','replace'); result['stderr']=streams[2].decode('utf8','replace')
+        import resource; result['hostPeakRSSMiB']=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024
+        result['pc']=hex(machine.reg_read(UC_ARM64_REG_PC))
+        result['mappedMachVMBytes']=kernel.mapped_bytes
+        result['commpageReads']=dict(kernel.commpage_reads)
+        if loader is not None:
+            # Covers cache and image pages, Mach VM, the heap and bootstrap pages. The
+            # stack, the sentinel and the bridge's fixed mappings are not charged.
+            result['memoryBudget']=dict(limitBytes=loader.memory_budget.limit,usedBytes=loader.memory_budget.used)
+            result['libraries']=loader.library_paths; result['unavailableWeakLibraries']=loader.unavailable_weak_libraries
+            result['loaderState']=dict(loader.operation,fixedImages=len(loader.fixed))
+            result['failedDlopens']=loader.failed_opens; result['failedDlsyms']=loader.failed_lookups
+            result['serviceLookups']=list(getattr(getattr(kernel,'launchd',None),'service_lookups',{}).values())
+            # Where each on-disk image was placed, so its frames can be named from fact. Cached images are found through the cache itself.
+            result['diskImageBases']=[dict(path=str(i.path),slide=hex(i.slide),base=hex(min(vm for vm,size,off,length,prot in i.segments if prot)+i.slide)) for i in loader.images if hasattr(i,'segments') and not hasattr(i,'cache')]
+            result['delayedLibraries']=sorted(str(path) for path in loader.delayed)
+            result['functionVariants']=getattr(loader,'function_variants',[])
+            if bridge is not None:
+                result['registeredObjCImages']=len(bridge.objc.images); result['registeredObjCClasses']=len(bridge.objc.names)
+                result['ignoredObjCCategories']=bridge.objc.ignored_categories
+                result['duplicateObjCClasses']=bridge.objc.duplicate_classes
+            result['mappedImageBytes']=total+loader.image_pager.mapped_bytes
+            loader.close()
+        if pager is not None: result['mappedCacheBytes']=pager.mapped_bytes
+        result['machTrapsDropped']=kernel.events_dropped
+        if bridge is not None: result['guestCallbacksDropped']=bridge.callbacks.events_dropped
+        if hasattr(kernel,'thread_report'):
+            result['guestThreads']=kernel.thread_report(); result['guestThreadStacks']=thread_stacks(machine,kernel)
+        if bridge is not None and hasattr(bridge,'heap'):
+            result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
+            result['nativeObjCCallbacks']=bridge.native_objc_callbacks
+            result['recentHostCalls']=list(bridge.recent)[-64:]
+        if cache is not None: cache.close()
+    return result
+
+run_image=process_entrypoint(run_image)
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__); parser.add_argument('binary'); parser.add_argument('--library-root',action='append',help='ordered library root; repeat for several (first match wins)')
+    parser.add_argument('--host-bridge',action='store_true'); parser.add_argument('--trace',type=Path)
+    parser.add_argument('--shared-cache'); parser.add_argument('--unsigned-pac',action='store_true')
+    parser.add_argument('--memory-mb',type=int,default=256)
+    parser.add_argument('--guest-heap-mb',type=int,help='map a dedicated guest malloc region of this size (shared cache only)')
+    parser.add_argument('--instructions',type=int,default=100000); parser.add_argument('--timeout-us',type=int,default=2000000)
+    parser.add_argument('--native-runtime',action='store_true',help="run Apple's libSystem, libobjc and frameworks natively; the loader stands in only for dyld")
+    parser.add_argument('--wall-seconds',type=int,help='stop at this wall time and still write the trace, naming where the host was. --timeout-us counts only time inside the CPU emulator')
+    parser.add_argument('--count-blocks',action='store_true',help='native mode: count instructions from executed blocks; slows the run, so do not time it')
+    parser.add_argument('--instruction-limit',action='store_true',default=None,help="native mode: enforce --instructions with Unicorn's count, measured 35x slower. Otherwise only --timeout-us stops a native run")
+    args=parser.parse_args()
+    if args.wall_seconds or args.trace:
+        import signal,traceback
+        def stopped_from_outside(number,frame):
+            # Runs between Python bytecodes, so a long stretch inside the emulator is only interrupted when it next returns.
+            where=' <- '.join(f'{item.name}:{item.lineno}' for item in reversed(traceback.extract_stack(frame)[-8:]))
+            cause=f'Wall-clock limit of {args.wall_seconds} s' if number==signal.SIGALRM else f'Signal {number} from outside this process'
+            error=ValueError(f'{cause} reached in {where}; this is a measurement limit, not a guest failure')
+            import arm64_runner
+            if arm64_runner.Runner.active is None:raise error
+            arm64_runner.Runner.active.stop_from_outside(error)
+        signal.signal(signal.SIGALRM,stopped_from_outside); signal.signal(signal.SIGTERM,stopped_from_outside)
+        if args.wall_seconds: signal.alarm(args.wall_seconds)
+    try:
+        result=run_image(args.binary,library_root=args.library_root,host_bridge=args.host_bridge,instructions=args.instructions,timeout_us=args.timeout_us,shared_cache=args.shared_cache,unsigned_pac=args.unsigned_pac,memory_mb=args.memory_mb,guest_heap_mb=args.guest_heap_mb,native_runtime=args.native_runtime,count_blocks=args.count_blocks,instruction_limit=args.instruction_limit)
+        if args.trace: args.trace.write_text(json.dumps(result,indent=2,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))+'\n')
+        print(json.dumps(result,indent=2,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))); return result['exitCode']
+    except (OSError,ValueError,struct.error,UcError) as exc:
+        if args.trace:
+            result=exc.result if isinstance(exc,ExecutionBlocked) else dict(status='blocked',error=str(exc),instructions=0)
+            args.trace.write_text(json.dumps(result,indent=2,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))+'\n')
+        print(str(exc),file=sys.stderr); return 2
+if __name__=='__main__': sys.exit(main())
