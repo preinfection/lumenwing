@@ -294,12 +294,164 @@ static int test_context_gstate_clip_style_gradient_pdf(void) {
     return 1;
 }
 
+typedef struct PathWalkBlock {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(const void *blk, const CGPathElement *elem);
+    void *descriptor;
+    int moves;
+    int lines;
+    int curves;
+    int closes;
+} PathWalkBlock;
+
+static void path_walk_invoke(const void *blk_raw, const CGPathElement *elem) {
+    PathWalkBlock *b = (PathWalkBlock *)blk_raw;
+    switch (elem->type) {
+    case kCGPathElementMoveToPoint:      b->moves++;  break;
+    case kCGPathElementAddLineToPoint:   b->lines++;  break;
+    case kCGPathElementAddCurveToPoint:  b->curves++; break;
+    case kCGPathElementCloseSubpath:     b->closes++; break;
+    default: break;
+    }
+}
+
+static size_t seq_get_bytes(void *info, void *buffer, size_t count) {
+    int *called = (int *)info;
+    if (*called) return 0;
+    *called = 1;
+    const char *msg = "SequentialCGData";
+    size_t n = strlen(msg);
+    if (n > count) n = count;
+    memcpy(buffer, msg, n);
+    return n;
+}
+
+static int test_image_path_font_region_shape(void) {
+    /* DataProvider */
+    int seq_state = 0;
+    CGDataProviderSequentialCallbacks cbs = { 0, seq_get_bytes, NULL, NULL, NULL };
+    CGDataProviderRef dp = CGDataProviderCreateSequential(&seq_state, &cbs);
+    CHECK(dp != NULL && seq_state == 1, "sequential data provider streamed");
+    CGAdditionsRelease(dp);
+
+    /* Image, ImageProvider, ImageBlockSet, Properties, File Export */
+    CHECK(CGImageGetTypeID() != 0, "CGImageGetTypeID");
+    CGImageRef img = CGAdditionsImageCreate(32, 24, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, NULL);
+    CHECK(img != NULL && CGImageGetData(img) != NULL, "image data non-null");
+    CHECK(CGImageGetByteOrderInfo(img) == kCGBitmapByteOrder32Big, "image byte order 32Big");
+    CFStringRef uti = CGImageGetUTType(img);
+    CHECK(uti != NULL && strcmp(CGAdditionsStringGetCString(uti), "public.png") == 0, "image UTType public.png");
+    CGAdditionsRelease((void *)uti);
+
+    CFStringRef pkey = CGAdditionsStringCreate("Author");
+    CFStringRef pval = CGAdditionsStringCreate("macrun");
+    CGImageSetProperty(img, pkey, pval);
+    CHECK(CGImageGetProperty(img, pkey) == pval, "image property round-trip");
+    CGAdditionsRelease((void *)pkey);
+    CGAdditionsRelease((void *)pval);
+
+    const char *tmp_img = "/tmp/cg_gap_stub_test_image.pam";
+    CHECK(CGImageWriteToFile(img, tmp_img) == true, "CGImageWriteToFile");
+    CFStringRef url_str = CGAdditionsStringCreate(tmp_img);
+    CGDataProviderRef url_dp = CGDataProviderCreateWithURL((CFURLRef)url_str);
+    CHECK(url_dp != NULL, "CGDataProviderCreateWithURL reads written file");
+    CGAdditionsRelease(url_dp);
+    CGAdditionsRelease((void *)url_str);
+
+    CGImageProviderRef prov = CGImageGetImageProvider(img);
+    CHECK(prov != NULL, "image provider");
+    CGImageBlockSetRef bset = CGImageProviderCopyImageBlockSetWithOptions(prov, NULL);
+    CHECK(bset != NULL && CGImageBlockSetGetCount(bset) == 1, "image block set count 1");
+    CHECK_NEAR(CGImageBlockSetGetSize(bset).width, 32.0, 1e-6, "block set width 32");
+    CGImageBlockRef blk0 = CGImageBlockSetGetImageBlock(bset, 0);
+    CHECK(blk0 != NULL && CGImageBlockGetData(blk0) != NULL, "image block 0 data");
+    CHECK(CGImageBlockGetBytesPerRow(blk0) == 128, "aligned 32*4 -> 128 bpr");
+    CGImageBlockSetRelease(bset);
+    CGAdditionsRelease(img);
+
+    /* Path RoundedRect + Block Walk + Binary Encode/Decode */
+    CHECK(CGPathGetTypeID() != 0, "CGPathGetTypeID");
+    CGPathRef rrect = CGPathCreateWithRoundedRect((CGRect){ { 10, 20 }, { 100, 60 } }, 8.0, 8.0, NULL);
+    CHECK(rrect != NULL && CGAdditionsPathGetElementCount(rrect) == 10, "rounded rect 10 path cmds");
+
+    PathWalkBlock pwb = { NULL, 0, 0, path_walk_invoke, NULL, 0, 0, 0, 0 };
+    CGPathApplyWithBlock(rrect, &pwb);
+    CHECK(pwb.moves == 1 && pwb.lines == 4 && pwb.curves == 4 && pwb.closes == 1,
+          "rounded rect: 1 move, 4 lines, 4 cubic corners, 1 close");
+
+    CFDataRef encoded = CGPathCreateEncodedData(rrect);
+    CHECK(encoded != NULL && CGAdditionsDataGetLength(encoded) > 8, "encoded path data");
+    CGPathRef decoded = CGPathCreateWithData(encoded);
+    CHECK(decoded != NULL && CGAdditionsPathGetElementCount(decoded) == 10, "decoded path round-trip");
+
+    CGAffineTransform scale2 = { 2.0, 0.0, 0.0, 2.0, 5.0, 5.0 };
+    CGMutablePathRef xformed = CGPathCreateMutableCopyByTransformingPath(decoded, &scale2);
+    CHECK(xformed != NULL && CGAdditionsPathGetElementCount(xformed) == 10, "transformed path");
+    CGAdditionsRelease(xformed);
+    CGAdditionsRelease((void *)decoded);
+    CGAdditionsRelease((void *)encoded);
+    CGAdditionsRelease((void *)rrect);
+
+    /* Font & GlyphBuilder */
+    CGFontRef font = CGAdditionsFontCreate("SFPro-Regular");
+    CHECK(font != NULL && CGFontGetIdentifier(font) >= 1000, "font identifier");
+    CGGlyph glyphs[2] = { 42, 43 };
+    uint32_t gids[2] = { 0, 0 };
+    CGFontGetGlyphIdentifiers(font, glyphs, 2, gids);
+    CHECK(gids[0] != 0 && gids[0] != gids[1], "distinct glyph identifiers");
+    CGPathRef gpath = CGFontCreateGlyphPath(font, NULL, 42);
+    CHECK(gpath != NULL && CGAdditionsPathGetElementCount(gpath) > 0, "glyph outline path");
+    CGAdditionsRelease((void *)gpath);
+
+    CGGlyphBuilderRef gb = CGGlyphBuilderCreate(font, NULL, 1);
+    const void *bitmaps[2] = { NULL, NULL };
+    CHECK(CGGlyphBuilderLockBitmaps(gb, glyphs, 2, bitmaps) && bitmaps[0] != NULL && bitmaps[1] != NULL,
+          "glyph builder lock bitmaps");
+    CGGlyphBuilderUnlockBitmaps(gb, bitmaps, 2);
+    CGGlyphBuilderRelease(gb);
+    CGAdditionsRelease(font);
+
+    /* CGRegion, Enumerator & shape_* algebra */
+    CGRegionRef reg_a = CGRegionCreateWithRect((CGRect){ { 0, 0 }, { 50, 50 } });
+    CGRegionRef reg_b = CGRegionCreateUnionWithRect(reg_a, (CGRect){ { 25, 25 }, { 75, 75 } });
+    CHECK(!CGRegionIsEmpty(reg_b) && CGRegionIsValid(reg_b), "region union valid");
+    CHECK_NEAR(CGRegionGetBoundingBox(reg_b).size.width, 100.0, 1e-6, "region bbox 0..100");
+    CHECK(CGRegionContainsRect(reg_b, (CGRect){ { 30, 30 }, { 40, 40 } }), "region contains inner rect");
+
+    CGRegionRef reg_inter = CGRegionCreateIntersectionWithRect(reg_b, (CGRect){ { 10, 10 }, { 30, 30 } });
+    CHECK(!CGRegionIsEmpty(reg_inter), "region intersection non-empty");
+
+    CGRegionEnumeratorRef ren = CGRegionEnumeratorCreate(reg_b, 0);
+    int rect_cnt = 0;
+    while (CGRegionEnumeratorGetNextRect(ren) != NULL) rect_cnt++;
+    CHECK(rect_cnt == 2, "enumerator yields 2 constituent rects");
+    CGRegionEnumeratorRelease(ren);
+    CGRegionRelease(reg_inter);
+    CGRegionRelease(reg_b);
+    CGRegionRelease(reg_a);
+
+    void *sh0 = shape_empty();
+    CHECK(shape_is_empty(sh0), "shape_empty");
+    void *sh1 = shape_alloc_bounds((CGRect){ { 0, 0 }, { 20, 30 } });
+    void *sh2 = shape_alloc_bounds((CGRect){ { 10, 10 }, { 40, 50 } });
+    void *shu = shape_union(sh1, sh2);
+    CHECK(!shape_is_empty(shu) && fabs(shape_bounds(shu).size.width - 50.0) < 1e-6, "shape_union bounds");
+    shape_free(shu);
+    shape_free(sh2);
+    shape_free(sh1);
+    shape_free(sh0);
+    return 1;
+}
+
 int main(void) {
     printf("=== CoreGraphics Gap-Stub Test Suite ===\n");
     RUN_SUITE(test_logging_and_constants);
     RUN_SUITE(test_geometry_and_alignment);
     RUN_SUITE(test_colorspace_and_color_transforms);
     RUN_SUITE(test_context_gstate_clip_style_gradient_pdf);
+    RUN_SUITE(test_image_path_font_region_shape);
     printf("----------------------------------------\n");
     printf("Suites passed: %d | Checks: %d total, %d failed\n",
            g_suites_passed, g_total_checks, g_failed_checks);
