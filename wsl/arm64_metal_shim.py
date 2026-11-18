@@ -886,8 +886,8 @@ def _build_protocol_table() -> dict[str, dict[str, SelectorSpec]]:
             *_prop_u64('depthPlane', 'setDepthPlane:', '3D texture Z slice'),
             *_prop_u64('loadAction', 'setLoadAction:', 'VkAttachmentLoadOp'),
             *_prop_u64('storeAction', 'setStoreAction:', 'VkAttachmentStoreOp'),
-            _sel('clearColor', '{MTLClearColor=dddd}@:', 'u64', 'VkClearColorValue'),
-            _sel('setClearColor:', 'v@:{MTLClearColor=dddd}', 'void', 'set VkClearColorValue'),
+            _sel('clearColor', '{MTLClearColor=dddd}@:', 'u64', 'VkClearColorValue', get='clearColor'),
+            _sel('setClearColor:', 'v@:{MTLClearColor=dddd}', 'void', 'set VkClearColorValue', set_='clearColor'),
             _sel('clearDepth', 'd@:', 'f64', 'VkClearDepthStencilValue.depth'),
             _sel('setClearDepth:', 'v@:d', 'void', 'set VkClearDepthStencilValue.depth'),
             *_prop_u64('clearStencil', 'setClearStencil:', 'VkClearDepthStencilValue.stencil'),
@@ -1056,6 +1056,7 @@ class MetalObject:
     device: int = 0
     state: dict[str, Any] = field(default_factory=dict)
     backing_buffer: ctypes.Array[ctypes.c_char] | None = field(default=None, repr=False)
+    vk_impl: Any = field(default=None, repr=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1076,6 +1077,7 @@ class MetalShim:
         *,
         vulkan_bridge: VulkanBridge | None = None,
         auto_probe_vulkan: bool = False,
+        enable_vulkan_driver: bool = True,
         logger: logging.Logger | None = None,
         log_sink: Callable[[MetalCallLogEntry], None] | None = None,
         guest_allocator: Callable[[bytes], int] | None = None,
@@ -1101,6 +1103,8 @@ class MetalShim:
         self.vulkan_bridge: VulkanBridge | None = None
         self._owns_vulkan_bridge = False
         self.vulkan_device: VulkanPhysicalDevice | None = None
+        self._enable_vulkan_driver = bool(enable_vulkan_driver)
+        self.vk_ctx: Any = None
 
         # Pre-register all protocol/descriptor class tokens so +alloc / +new /
         # class factory selectors work immediately.
@@ -1114,6 +1118,19 @@ class MetalShim:
 
     # -- Vulkan attachment --------------------------------------------------
 
+    def _init_vk_device_context(self) -> None:
+        if not self._enable_vulkan_driver or self.vulkan_bridge is None or self.vk_ctx is not None:
+            return
+        try:
+            try:
+                from metal_heap_impl import VulkanDeviceContext
+            except ImportError:
+                from wsl.metal_heap_impl import VulkanDeviceContext
+            self.vk_ctx = VulkanDeviceContext(self.vulkan_bridge)
+        except Exception as exc:
+            self.logger.debug('Logical VkDevice init unavailable, falling back to null driver: %s', exc)
+            self.vk_ctx = None
+
     def attach_vulkan(self, bridge: VulkanBridge, *, take_ownership: bool = False) -> VulkanPhysicalDevice | None:
         self.vulkan_bridge = bridge
         self._owns_vulkan_bridge = take_ownership
@@ -1121,6 +1138,7 @@ class MetalShim:
             self.vulkan_device = bridge.selected_device
         else:
             self.vulkan_device = bridge.initialize()
+        self._init_vk_device_context()
         return self.vulkan_device
 
     def try_probe_vulkan(self) -> VulkanPhysicalDevice | None:
@@ -1133,13 +1151,36 @@ class MetalShim:
         self.vulkan_bridge = bridge
         self._owns_vulkan_bridge = True
         self.vulkan_device = dev
+        self._init_vk_device_context()
         return dev
 
     def close(self) -> None:
+        if self.vk_ctx is not None:
+            for h_obj in list(self.handles.values()):
+                if h_obj.vk_impl is not None and hasattr(h_obj.vk_impl, 'destroy'):
+                    try:
+                        h_obj.vk_impl.destroy()
+                    except Exception:
+                        pass
+                    h_obj.vk_impl = None
+            try:
+                self.vk_ctx.close()
+            except Exception:
+                pass
+            self.vk_ctx = None
         if self._owns_vulkan_bridge and self.vulkan_bridge is not None:
             self.vulkan_bridge.close()
             self.vulkan_bridge = None
             self._owns_vulkan_bridge = False
+
+    def _resolve_string_arg(self, raw_arg: Any) -> str:
+        if isinstance(raw_arg, str):
+            return raw_arg
+        if isinstance(raw_arg, int) and raw_arg in self.handles:
+            obj = self.handles[raw_arg]
+            if 'text' in obj.state:
+                return str(obj.state['text'])
+        return str(raw_arg)
 
     # -- Handle & String Allocation -----------------------------------------
 
@@ -1674,6 +1715,9 @@ class MetalShim:
             return obj.handle
         if sel == 'release':
             obj.retain_count = max(0, obj.retain_count - 1)
+            if obj.retain_count == 0 and obj.vk_impl is not None and hasattr(obj.vk_impl, 'destroy'):
+                obj.vk_impl.destroy()
+                obj.vk_impl = None
             return 0
         if sel == 'autorelease':
             return obj.handle
@@ -1785,17 +1829,28 @@ class MetalShim:
             ):
                 if sel == 'newBufferWithLength:options:':
                     length, opts = max(0, int(args[0] or 0)), int(args[1] or 0)
-                    init_bytes = None
+                    src_ptr = None
                 else:
                     src_ptr, length, opts = args[0], max(0, int(args[1] or 0)), int(args[2] or 0)
-                    init_bytes = src_ptr if isinstance(src_ptr, (bytes, bytearray)) else None
+                init_bytes = src_ptr if isinstance(src_ptr, (bytes, bytearray, memoryview)) else None
                 alloc_sz = max(256, (max(1, length) + 255) & ~255)
                 storage = (opts >> 4) & 0xF
+                vk_buf = None
+                if self.vk_ctx is not None:
+                    try:
+                        from metal_buffer_impl import VulkanBufferImpl
+                    except ImportError:
+                        from wsl.metal_buffer_impl import VulkanBufferImpl
+                    if src_ptr is not None and isinstance(src_ptr, (bytes, bytearray, memoryview)):
+                        vk_buf = VulkanBufferImpl.from_bytes(self.vk_ctx, src_ptr, length, options=opts)
+                    else:
+                        vk_buf = VulkanBufferImpl.from_length(self.vk_ctx, length, options=opts)
+                    alloc_sz = vk_buf.allocated_size
                 buf = self._alloc_handle(
                     'MTLBuffer',
                     device=obj.handle,
-                    backing_size=max(1, length),
-                    initial_bytes=init_bytes,
+                    backing_size=max(1, length) if (vk_buf is None or self._guest_allocator is not None) else 0,
+                    initial_bytes=bytes(init_bytes) if init_bytes is not None else None,
                     state={
                         'length': length,
                         'allocatedSize': alloc_sz,
@@ -1804,6 +1859,11 @@ class MetalShim:
                         'cpuCacheMode': opts & 0xF,
                     },
                 )
+                if vk_buf is not None:
+                    buf.vk_impl = vk_buf
+                    if self._guest_allocator is None:
+                        buf.state['contents'] = vk_buf.contents
+                        buf.state['gpuAddress'] = vk_buf.gpu_address
                 return buf.handle
             if sel in (
                 'newTextureWithDescriptor:',
@@ -1818,12 +1878,106 @@ class MetalShim:
                 if sel == 'newSharedTextureWithDescriptor:':
                     tex_state['isShareable'] = True
                 tex = self._alloc_handle('MTLTexture', device=obj.handle, state=tex_state)
+                if self.vk_ctx is not None and desc_obj is not None:
+                    try:
+                        from metal_texture_impl import VulkanTextureImpl
+                    except ImportError:
+                        from wsl.metal_texture_impl import VulkanTextureImpl
+                    vk_tex = VulkanTextureImpl.from_descriptor(self.vk_ctx, tex_state)
+                    tex.vk_impl = vk_tex
+                    tex.state['allocatedSize'] = vk_tex.allocated_size
                 return tex.handle
             if sel == 'newHeapWithDescriptor:':
                 desc_obj = self.handles.get(int(args[0] or 0))
                 heap_sz = int(desc_obj.state.get('size', 1 << 20)) if desc_obj else (1 << 20)
-                heap = self._alloc_handle('MTLHeap', device=obj.handle, state={'size': max(4096, heap_sz)})
+                storage_m = int(desc_obj.state.get('storageMode', 2)) if desc_obj else 2
+                heap_t = int(desc_obj.state.get('type', 0)) if desc_obj else 0
+                heap = self._alloc_handle(
+                    'MTLHeap',
+                    device=obj.handle,
+                    state={'size': max(4096, heap_sz), 'storageMode': storage_m, 'type': heap_t},
+                )
+                if self.vk_ctx is not None and desc_obj is not None:
+                    try:
+                        from metal_heap_impl import VulkanHeapImpl
+                    except ImportError:
+                        from wsl.metal_heap_impl import VulkanHeapImpl
+                    heap.vk_impl = VulkanHeapImpl(
+                        self.vk_ctx,
+                        size=max(4096, heap_sz),
+                        storage_mode=storage_m,
+                        heap_type=heap_t,
+                    )
                 return heap.handle
+            if sel in ('newCommandQueue', 'newCommandQueueWithMaxCommandBufferCount:', 'newCommandQueueWithDescriptor:'):
+                q_obj = self._alloc_handle('MTLCommandQueue', device=obj.handle)
+                if self.vk_ctx is not None:
+                    try:
+                        from metal_command_impl import VulkanCommandQueueImpl
+                    except ImportError:
+                        from wsl.metal_command_impl import VulkanCommandQueueImpl
+                    q_obj.vk_impl = VulkanCommandQueueImpl(self.vk_ctx)
+                return q_obj.handle
+            if sel in ('newLibraryWithFile:error:', 'newLibraryWithURL:error:', 'newLibraryWithData:error:'):
+                if args and isinstance(args[-1], int):
+                    self._clear_guest_error_out(args[-1])
+                lib_obj = self._alloc_handle('MTLLibrary', device=obj.handle)
+                src_arg = args[0]
+                if self.vk_ctx is not None and (
+                    isinstance(src_arg, (str, bytes, bytearray, memoryview))
+                    or (isinstance(src_arg, int) and src_arg in self.handles and 'text' in self.handles[src_arg].state)
+                    or hasattr(src_arg, '__fspath__')
+                ):
+                    resolved_src = (
+                        self._resolve_string_arg(src_arg)
+                        if isinstance(src_arg, (str, int))
+                        else src_arg
+                    )
+                    try:
+                        from metal_pipeline_impl import VulkanLibraryImpl
+                    except ImportError:
+                        from wsl.metal_pipeline_impl import VulkanLibraryImpl
+                    vk_lib = VulkanLibraryImpl(self.vk_ctx, resolved_src)
+                    lib_obj.vk_impl = vk_lib
+                    lib_obj.state['functionNames'] = [self._alloc_nsstring(n) for n in vk_lib.function_names]
+                return lib_obj.handle
+            if sel in (
+                'newRenderPipelineStateWithDescriptor:error:',
+                'newRenderPipelineStateWithDescriptor:options:reflection:error:',
+            ):
+                if args and isinstance(args[-1], int):
+                    self._clear_guest_error_out(args[-1])
+                pso_obj = self._alloc_handle('MTLRenderPipelineState', device=obj.handle)
+                rp_desc_obj = self.handles.get(int(args[0] or 0))
+                if self.vk_ctx is not None and rp_desc_obj is not None:
+                    vs_h = int(rp_desc_obj.state.get('vertexFunction', 0) or 0)
+                    fs_h = int(rp_desc_obj.state.get('fragmentFunction', 0) or 0)
+                    vs_obj = self.handles.get(vs_h)
+                    fs_obj = self.handles.get(fs_h)
+                    if vs_obj is not None and fs_obj is not None and vs_obj.vk_impl is not None and fs_obj.vk_impl is not None:
+                        color_fmt = MTLPixelFormat.BGRA8Unorm
+                        blend_on = False
+                        c_arr_h = int(rp_desc_obj.state.get('colorAttachments', 0) or 0)
+                        c_arr_obj = self.handles.get(c_arr_h)
+                        if c_arr_obj is not None:
+                            c0_h = c_arr_obj.state.get('slots', {}).get(0, 0)
+                            c0_obj = self.handles.get(c0_h)
+                            if c0_obj is not None:
+                                color_fmt = int(c0_obj.state.get('pixelFormat', MTLPixelFormat.BGRA8Unorm))
+                                blend_on = bool(c0_obj.state.get('blendingEnabled', False))
+                        try:
+                            from metal_pipeline_impl import VulkanRenderPipelineStateImpl
+                        except ImportError:
+                            from wsl.metal_pipeline_impl import VulkanRenderPipelineStateImpl
+                        pso_obj.vk_impl = VulkanRenderPipelineStateImpl.from_shaders(
+                            self.vk_ctx,
+                            vertex_shader=vs_obj.vk_impl,
+                            fragment_shader=fs_obj.vk_impl,
+                            color_pixel_format=color_fmt,
+                            sample_count=int(rp_desc_obj.state.get('sampleCount', 1) or 1),
+                            blending_enabled=blend_on,
+                        )
+                return pso_obj.handle
             # Clear NSError** out-parameters for fallible factory methods
             if sel.endswith('error:') and args:
                 err_arg = args[-1]
@@ -1838,20 +1992,35 @@ class MetalShim:
                 device=obj.device,
                 state={'commandQueue': obj.handle, 'retainedReferences': retained},
             )
+            if obj.vk_impl is not None:
+                cb.vk_impl = obj.vk_impl.command_buffer()
             return cb.handle
 
         # 6. MTLCommandBuffer lifecycle & encoder creation
         if obj.kind == 'MTLCommandBuffer':
             if sel == 'enqueue':
+                if obj.vk_impl is not None:
+                    obj.vk_impl.enqueue()
                 if obj.state.get('status') == MTLCommandBufferStatus.NotEnqueued:
                     obj.state['status'] = MTLCommandBufferStatus.Enqueued
                 return 0
             if sel == 'commit':
-                obj.state['status'] = MTLCommandBufferStatus.Completed
+                if obj.vk_impl is not None and obj.vk_impl._active_encoders:
+                    obj.vk_impl.commit()
+                    obj.state['status'] = MTLCommandBufferStatus.Committed
+                else:
+                    obj.state['status'] = MTLCommandBufferStatus.Completed
                 return 0
-            if sel in ('waitUntilScheduled', 'waitUntilCompleted'):
+            if sel == 'waitUntilScheduled':
+                if obj.vk_impl is not None and obj.vk_impl._active_encoders:
+                    obj.vk_impl.wait_until_scheduled()
                 if obj.state.get('status', 0) >= MTLCommandBufferStatus.Committed:
                     obj.state['status'] = MTLCommandBufferStatus.Completed
+                return 0
+            if sel == 'waitUntilCompleted':
+                if obj.vk_impl is not None and obj.vk_impl._active_encoders:
+                    obj.vk_impl.wait_until_completed()
+                obj.state['status'] = MTLCommandBufferStatus.Completed
                 return 0
             if sel == 'addScheduledHandler:':
                 obj.state.setdefault('scheduledHandlers', []).append(args[0])
@@ -1868,24 +2037,118 @@ class MetalShim:
                     device=obj.device,
                     state={'commandBuffer': obj.handle},
                 )
+                if obj.vk_impl is not None:
+                    if spec.factory_kind == 'MTLRenderCommandEncoder':
+                        pass_desc = self.handles.get(int(args[0] or 0))
+                        if pass_desc is not None:
+                            c_arr = self.handles.get(int(pass_desc.state.get('colorAttachments', 0) or 0))
+                            c0 = self.handles.get(c_arr.state.get('slots', {}).get(0, 0)) if c_arr is not None else None
+                            tex_obj = self.handles.get(int(c0.state.get('texture', 0) or 0)) if c0 is not None else None
+                            if c0 is not None and tex_obj is not None and tex_obj.vk_impl is not None:
+                                enc.vk_impl = obj.vk_impl.render_command_encoder(
+                                    color_texture=tex_obj.vk_impl,
+                                    load_action=int(c0.state.get('loadAction', MTLLoadAction.DontCare)),
+                                    store_action=int(c0.state.get('storeAction', MTLStoreAction.Store)),
+                                    clear_color=c0.state.get('clearColor', (0.0, 0.0, 0.0, 1.0)),
+                                    mip_level=int(c0.state.get('level', 0)),
+                                    slice_index=int(c0.state.get('slice', 0)),
+                                )
+                    elif spec.factory_kind == 'MTLBlitCommandEncoder':
+                        enc.vk_impl = obj.vk_impl.blit_command_encoder()
                 obj.state.setdefault('encoders', []).append(enc.handle)
                 return enc.handle
 
-        # 7. Encoders (endEncoding, draw/dispatch/blit counters)
+        # 7. Encoders (endEncoding, state bindings, draw/dispatch/blit)
         if sel == 'endEncoding':
+            if obj.vk_impl is not None and hasattr(obj.vk_impl, 'end_encoding'):
+                obj.vk_impl.end_encoding()
             obj.state['encodingState'] = 'ended'
             return 0
-        if obj.kind == 'MTLRenderCommandEncoder' and sel.startswith('draw'):
-            obj.state['drawCalls'] = int(obj.state.get('drawCalls', 0)) + 1
-            return 0
+        if obj.kind == 'MTLRenderCommandEncoder':
+            if obj.vk_impl is not None:
+                if sel == 'setRenderPipelineState:':
+                    pso_obj = self.handles.get(int(args[0] or 0))
+                    if pso_obj is not None and pso_obj.vk_impl is not None:
+                        obj.vk_impl.set_render_pipeline_state(pso_obj.vk_impl)
+                elif sel == 'setViewport:' and isinstance(args[0], (tuple, list)) and len(args[0]) >= 6:
+                    obj.vk_impl.set_viewport(*args[0][:6])
+                elif sel == 'setScissorRect:' and isinstance(args[0], (tuple, list)) and len(args[0]) >= 4:
+                    obj.vk_impl.set_scissor_rect(*args[0][:4])
+                elif sel == 'setVertexBuffer:offset:atIndex:':
+                    b_obj = self.handles.get(int(args[0] or 0))
+                    if b_obj is not None and b_obj.vk_impl is not None:
+                        obj.vk_impl.set_vertex_buffer(b_obj.vk_impl, int(args[1] or 0), int(args[2] or 0))
+                elif sel == 'setFragmentBuffer:offset:atIndex:':
+                    b_obj = self.handles.get(int(args[0] or 0))
+                    if b_obj is not None and b_obj.vk_impl is not None:
+                        obj.vk_impl.set_fragment_buffer(b_obj.vk_impl, int(args[1] or 0), int(args[2] or 0))
+                elif sel == 'setVertexTexture:atIndex:':
+                    t_obj = self.handles.get(int(args[0] or 0))
+                    if t_obj is not None and t_obj.vk_impl is not None:
+                        obj.vk_impl.set_vertex_texture(t_obj.vk_impl, int(args[1] or 0))
+                elif sel == 'setFragmentTexture:atIndex:':
+                    t_obj = self.handles.get(int(args[0] or 0))
+                    if t_obj is not None and t_obj.vk_impl is not None:
+                        obj.vk_impl.set_fragment_texture(t_obj.vk_impl, int(args[1] or 0))
+            if sel.startswith('draw'):
+                if obj.vk_impl is not None and sel in (
+                    'drawPrimitives:vertexStart:vertexCount:',
+                    'drawPrimitives:vertexStart:vertexCount:instanceCount:',
+                    'drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:',
+                ):
+                    prim = int(args[0] or 0)
+                    vstart = int(args[1] or 0)
+                    vcount = int(args[2] or 0)
+                    icount = int(args[3] or 1) if len(args) >= 4 else 1
+                    binst = int(args[4] or 0) if len(args) >= 5 else 0
+                    obj.vk_impl.draw_primitives(prim, vstart, vcount, icount, binst)
+                obj.state['drawCalls'] = int(obj.state.get('drawCalls', 0)) + 1
+                return 0
         if obj.kind == 'MTLComputeCommandEncoder' and sel.startswith('dispatch'):
             obj.state['dispatchCalls'] = int(obj.state.get('dispatchCalls', 0)) + 1
             return 0
-        if obj.kind == 'MTLBlitCommandEncoder' and sel.startswith(('copyFrom', 'fillBuffer', 'generateMipmaps')):
-            obj.state['blitCalls'] = int(obj.state.get('blitCalls', 0)) + 1
-            return 0
+        if obj.kind == 'MTLBlitCommandEncoder':
+            if obj.vk_impl is not None:
+                if sel == 'copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:':
+                    sb = self.handles.get(int(args[0] or 0))
+                    db = self.handles.get(int(args[2] or 0))
+                    if sb is not None and db is not None and sb.vk_impl is not None and db.vk_impl is not None:
+                        obj.vk_impl.copy_from_buffer(sb.vk_impl, int(args[1] or 0), db.vk_impl, int(args[3] or 0), int(args[4] or 0))
+                elif sel == 'synchronizeResource:':
+                    res_obj = self.handles.get(int(args[0] or 0))
+                    if res_obj is not None and res_obj.vk_impl is not None:
+                        obj.vk_impl.synchronize_resource(res_obj.vk_impl)
+            if sel.startswith(('copyFrom', 'fillBuffer', 'generateMipmaps', 'synchronize')):
+                obj.state['blitCalls'] = int(obj.state.get('blitCalls', 0)) + 1
+                return 0
 
         # 8. Resource / Heap / Texture / CAMetalLayer specialized methods
+        if obj.kind == 'MTLBuffer' and sel == 'didModifyRange:' and obj.vk_impl is not None:
+            rng = args[0]
+            if isinstance(rng, (tuple, list)) and len(rng) >= 2:
+                obj.vk_impl.did_modify_range(int(rng[0]), int(rng[1]))
+            else:
+                obj.vk_impl.did_modify_range(0, obj.vk_impl.length)
+            return 0
+        if obj.kind == 'MTLTexture' and obj.vk_impl is not None:
+            if sel == 'replaceRegion:mipmapLevel:withBytes:bytesPerRow:':
+                obj.vk_impl.replace_region(args[0], int(args[1] or 0), args[2], int(args[3] or 0))
+                return 0
+            if sel == 'replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:':
+                obj.vk_impl.replace_region(
+                    args[0], int(args[1] or 0), args[3], int(args[4] or 0),
+                    slice_index=int(args[2] or 0), bytes_per_image=int(args[5] or 0),
+                )
+                return 0
+            if sel == 'getBytes:bytesPerRow:fromRegion:mipmapLevel:':
+                obj.vk_impl.get_bytes(args[0], int(args[1] or 0), args[2], int(args[3] or 0))
+                return 0
+            if sel == 'getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:':
+                obj.vk_impl.get_bytes(
+                    args[0], int(args[1] or 0), args[3], int(args[4] or 0),
+                    slice_index=int(args[5] or 0), bytes_per_image=int(args[2] or 0),
+                )
+                return 0
         if sel == 'setPurgeableState:':
             prev = int(obj.state.get('purgeableState', MTLPurgeableState.NonVolatile))
             req = int(args[0] or MTLPurgeableState.KeepCurrent)
@@ -1913,35 +2176,59 @@ class MetalShim:
             )
             return self._alloc_handle('MTLTexture', device=obj.device, state=tex_state).handle
         if obj.kind == 'MTLHeap':
+            if sel == 'usedSize' and obj.vk_impl is not None:
+                return obj.vk_impl.used_size
             if sel == 'maxAvailableSizeWithAlignment:':
+                if obj.vk_impl is not None:
+                    return obj.vk_impl.max_available_size_with_alignment(int(args[0] or 256))
                 return max(0, int(obj.state.get('size', 0)) - int(obj.state.get('usedSize', 0)))
             if sel in ('newBufferWithLength:options:', 'newBufferWithLength:options:offset:'):
                 length, opts = max(0, int(args[0] or 0)), int(args[1] or 0)
-                offset = int(args[2] or 0) if sel.endswith('offset:') else int(obj.state.get('usedSize', 0))
+                explicit_off = int(args[2]) if sel.endswith('offset:') else None
+                offset = explicit_off if explicit_off is not None else int(obj.state.get('usedSize', 0))
                 obj.state['usedSize'] = int(obj.state.get('usedSize', 0)) + length
+                vk_buf = obj.vk_impl.new_buffer(length, opts, offset=explicit_off) if obj.vk_impl is not None else None
                 buf = self._alloc_handle(
                     'MTLBuffer',
                     device=obj.device,
-                    backing_size=max(1, length),
-                    state={'length': length, 'allocatedSize': max(256, length), 'resourceOptions': opts, 'heap': obj.handle, 'heapOffset': offset},
+                    backing_size=max(1, length) if (vk_buf is None or self._guest_allocator is not None) else 0,
+                    state={
+                        'length': length,
+                        'allocatedSize': vk_buf.allocated_size if vk_buf is not None else max(256, length),
+                        'resourceOptions': opts,
+                        'heap': obj.handle,
+                        'heapOffset': vk_buf.heap_offset if vk_buf is not None else offset,
+                    },
                 )
+                if vk_buf is not None:
+                    buf.vk_impl = vk_buf
+                    if self._guest_allocator is None:
+                        buf.state['contents'] = vk_buf.contents
                 return buf.handle
             if sel in ('newTextureWithDescriptor:', 'newTextureWithDescriptor:offset:'):
                 desc_obj = self.handles.get(int(args[0] or 0))
                 tex_state = self._texture_state_from_descriptor(desc_obj)
+                explicit_off = int(args[1]) if sel.endswith('offset:') else None
                 tex_state['heap'] = obj.handle
-                tex_state['heapOffset'] = int(args[1] or 0) if sel.endswith('offset:') else int(obj.state.get('usedSize', 0))
-                return self._alloc_handle('MTLTexture', device=obj.device, state=tex_state).handle
+                tex_state['heapOffset'] = explicit_off if explicit_off is not None else int(obj.state.get('usedSize', 0))
+                tex = self._alloc_handle('MTLTexture', device=obj.device, state=tex_state)
+                if obj.vk_impl is not None and desc_obj is not None:
+                    tex.vk_impl = obj.vk_impl.new_texture(tex_state, offset=explicit_off)
+                    tex.state['allocatedSize'] = tex.vk_impl.allocated_size
+                return tex.handle
         if obj.kind == 'CAMetalLayer' and sel == 'nextDrawable':
             dev_handle = int(obj.state.get('device') or self._ensure_default_device().handle)
             draw_id = int(obj.state.get('nextDrawableID', 1))
             obj.state['nextDrawableID'] = draw_id + 1
             pf = int(obj.state.get('pixelFormat', MTLPixelFormat.BGRA8Unorm))
-            tex = self._alloc_handle(
-                'MTLTexture',
-                device=dev_handle,
-                state={'pixelFormat': pf, 'width': 1280, 'height': 720, 'usage': MTLTextureUsage.RenderTarget},
-            )
+            tex_state = {'pixelFormat': pf, 'width': 1280, 'height': 720, 'usage': MTLTextureUsage.RenderTarget}
+            tex = self._alloc_handle('MTLTexture', device=dev_handle, state=tex_state)
+            if self.vk_ctx is not None:
+                try:
+                    from metal_texture_impl import VulkanTextureImpl
+                except ImportError:
+                    from wsl.metal_texture_impl import VulkanTextureImpl
+                tex.vk_impl = VulkanTextureImpl.from_descriptor(self.vk_ctx, tex_state)
             drawable = self._alloc_handle(
                 'MTLDrawable',
                 device=dev_handle,
@@ -1960,6 +2247,9 @@ class MetalShim:
                     device=obj.device,
                     state={'name': fn_name_arg if isinstance(fn_name_arg, int) else self._alloc_nsstring(str(fn_name_arg))},
                 )
+                if obj.vk_impl is not None:
+                    resolved_fn = self._resolve_string_arg(fn_name_arg)
+                    fn_obj.vk_impl = obj.vk_impl.new_function(resolved_fn)
                 return fn_obj.handle
         if obj.kind == 'MTLArgumentEncoder' and sel == 'constantDataAtIndex:':
             if 'inlineConstants' not in obj.state:
