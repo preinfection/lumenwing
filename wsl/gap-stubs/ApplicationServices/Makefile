@@ -1,0 +1,34 @@
+CC := clang
+CFLAGS := -O2 -Wall -Wextra -std=c11 -fPIC
+LDFLAGS_SHARED := -shared -lpthread
+LDFLAGS_TEST := -L. -Wl,-rpath,'$$ORIGIN' -lpthread
+
+SHARED_SO := ApplicationServices_additions.so
+LIB_SO := libApplicationServices_additions.so
+LIB_DYLIB := libApplicationServices_additions.dylib
+OBJS := additions.o
+
+.PHONY: all test check clean
+
+all: $(SHARED_SO) $(LIB_SO) $(LIB_DYLIB) test_additions
+
+additions.o: additions.c ApplicationServices_additions.h
+	$(CC) $(CFLAGS) -c additions.c -o $@
+
+$(SHARED_SO): $(OBJS)
+	$(CC) $(OBJS) $(LDFLAGS_SHARED) -o $@
+
+$(LIB_SO): $(SHARED_SO)
+	cp -f $(SHARED_SO) $@
+
+$(LIB_DYLIB): $(SHARED_SO)
+	cp -f $(SHARED_SO) $@
+
+test_additions: test_additions.c ApplicationServices_additions.h $(SHARED_SO)
+	$(CC) $(CFLAGS) test_additions.c ./$(SHARED_SO) $(LDFLAGS_TEST) -o $@
+
+test check: all
+	./test_additions
+
+clean:
+	rm -f $(OBJS) $(SHARED_SO) $(LIB_SO) $(LIB_DYLIB) test_additions

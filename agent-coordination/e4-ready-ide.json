@@ -1,0 +1,6 @@
+{
+    "status": "ready",
+    "frameworks": ["IDEFoundation", "IDEKit", "DNTDocumentationSupport"],
+    "stubbed_at": "2026-11-18",
+    "branch": "feat/ide-shim-trinity-2026-11"
+}

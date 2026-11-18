@@ -1,0 +1,130 @@
+{
+  "benchmarks": [
+    {
+      "suite": "isolated_unicorn",
+      "workload": "alloc + retain + 2x release (100k cycles)",
+      "iterations": 100000,
+      "totalCalls": 400000,
+      "emulatedMedianMs": 265.448,
+      "thunkedMedianMs": 145.942,
+      "emulatedNsPerCall": 663.62,
+      "thunkedNsPerCall": 364.85,
+      "speedup": 1.82,
+      "emulatedRunsMs": [
+        265.448,
+        267.981,
+        238.703
+      ],
+      "thunkedRunsMs": [
+        145.942,
+        142.485,
+        158.284
+      ]
+    },
+    {
+      "suite": "isolated_unicorn",
+      "workload": "swift_retain + swift_release pair",
+      "iterations": 100000,
+      "totalCalls": 200000,
+      "emulatedMedianMs": 47.587,
+      "thunkedMedianMs": 60.294,
+      "emulatedNsPerCall": 237.93,
+      "thunkedNsPerCall": 301.47,
+      "speedup": 0.79,
+      "emulatedRunsMs": [
+        47.862,
+        47.587,
+        47.227
+      ],
+      "thunkedRunsMs": [
+        48.934,
+        62.233,
+        60.294
+      ]
+    },
+    {
+      "suite": "isolated_unicorn",
+      "workload": "isUniquelyReferenced + getObjectType",
+      "iterations": 100000,
+      "totalCalls": 200000,
+      "emulatedMedianMs": 47.232,
+      "thunkedMedianMs": 63.61,
+      "emulatedNsPerCall": 236.16,
+      "thunkedNsPerCall": 318.05,
+      "speedup": 0.74,
+      "emulatedRunsMs": [
+        47.232,
+        45.89,
+        48.809
+      ],
+      "thunkedRunsMs": [
+        76.184,
+        63.61,
+        62.738
+      ]
+    },
+    {
+      "suite": "isolated_unicorn",
+      "workload": "swift_dynamicCast (upcast) + release",
+      "iterations": 100000,
+      "totalCalls": 200000,
+      "emulatedMedianMs": 94.268,
+      "thunkedMedianMs": 206.698,
+      "emulatedNsPerCall": 471.34,
+      "thunkedNsPerCall": 1033.49,
+      "speedup": 0.46,
+      "emulatedRunsMs": [
+        81.596,
+        94.268,
+        95.689
+      ],
+      "thunkedRunsMs": [
+        235.721,
+        206.698,
+        206.498
+      ]
+    },
+    {
+      "suite": "dyld_shared_cache_libswiftCore",
+      "workload": "Real libswiftCore+malloc: 100k alloc+retain+2x release",
+      "iterations": 100000,
+      "totalCalls": 500000,
+      "emulatedMedianMs": 676.235,
+      "thunkedMedianMs": 80.825,
+      "emulatedNsPerCall": 1352.47,
+      "thunkedNsPerCall": 161.65,
+      "speedup": 8.37,
+      "emulatedRunsMs": [
+        458.273,
+        1275.414,
+        676.235
+      ],
+      "thunkedRunsMs": [
+        52.313,
+        80.825,
+        114.998
+      ]
+    },
+    {
+      "suite": "dyld_shared_cache_libswiftCore",
+      "workload": "Real libswiftCore: 100k cast+conforms+getType+isUnique",
+      "iterations": 100000,
+      "totalCalls": 500000,
+      "emulatedMedianMs": 73341.644,
+      "thunkedMedianMs": 715.353,
+      "emulatedNsPerCall": 146683.29,
+      "thunkedNsPerCall": 1430.71,
+      "speedup": 102.53,
+      "emulatedRunsMs": [
+        63889.805,
+        94002.409,
+        73341.644
+      ],
+      "thunkedRunsMs": [
+        715.353,
+        698.771,
+        796.121
+      ]
+    }
+  ]
+}
