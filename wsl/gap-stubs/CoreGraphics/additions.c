@@ -399,6 +399,13 @@ DEFINE_CG_CONST_STRING(kCGSUpdateIntervals,                     "kCGSUpdateInter
 DEFINE_CG_CONST_STRING(kCGSUpdatePreparationInterval,           "kCGSUpdatePreparationInterval");
 DEFINE_CG_CONST_STRING(kCGSUpdateRenderInterval,                "kCGSUpdateRenderInterval");
 DEFINE_CG_CONST_STRING(kCGDisplayShowDuplicateLowResolutionModes, "kCGDisplayShowDuplicateLowResolutionModes");
+DEFINE_CG_CONST_STRING(kCGDisplayStreamSourceRect,              "SourceRect");
+DEFINE_CG_CONST_STRING(kCGDisplayStreamDestinationRect,         "DestinationRect");
+DEFINE_CG_CONST_STRING(kCGDisplayStreamPreserveAspectRatio,     "PreserveAspectRatio");
+DEFINE_CG_CONST_STRING(kCGDisplayStreamColorSpace,              "ColorSpace");
+DEFINE_CG_CONST_STRING(kCGDisplayStreamMinimumFrameTime,        "MinimumFrameTime");
+DEFINE_CG_CONST_STRING(kCGDisplayStreamQueueDepth,              "QueueDepth");
+DEFINE_CG_CONST_STRING(kCGDisplayStreamYCbCrMatrix,             "YCbCrMatrix");
 
 __attribute__((constructor))
 static void cg_register_static_constants(void) {
@@ -424,7 +431,14 @@ static void cg_register_static_constants(void) {
         &s_obj_kCGSUpdateIntervals,
         &s_obj_kCGSUpdatePreparationInterval,
         &s_obj_kCGSUpdateRenderInterval,
-        &s_obj_kCGDisplayShowDuplicateLowResolutionModes
+        &s_obj_kCGDisplayShowDuplicateLowResolutionModes,
+        &s_obj_kCGDisplayStreamSourceRect,
+        &s_obj_kCGDisplayStreamDestinationRect,
+        &s_obj_kCGDisplayStreamPreserveAspectRatio,
+        &s_obj_kCGDisplayStreamColorSpace,
+        &s_obj_kCGDisplayStreamMinimumFrameTime,
+        &s_obj_kCGDisplayStreamQueueDepth,
+        &s_obj_kCGDisplayStreamYCbCrMatrix
     };
     pthread_mutex_lock(&g_obj_mutex);
     for (size_t i = 0; i < sizeof(statics) / sizeof(statics[0]); ++i) {

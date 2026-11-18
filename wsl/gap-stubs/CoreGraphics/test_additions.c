@@ -888,6 +888,166 @@ static int test_cgs_window_levels_alpha_and_onscreen_lists(void) {
     return 1;
 }
 
+typedef struct PDFScanCapture {
+    CGPDFBoolean got_bool;
+    CGPDFInteger got_int;
+    CGPDFReal    got_real;
+    char         got_name[32];
+    char         got_str[32];
+    int          ops_fired;
+} PDFScanCapture;
+
+static void pdf_op_rg_cb(CGPDFScannerRef sc, void *info) {
+    PDFScanCapture *cap = (PDFScanCapture *)info;
+    CGPDFArrayRef arr = NULL;
+    CGPDFStringRef sref = NULL;
+    const char *nm = NULL;
+    if (CGPDFScannerPopArray(sc, &arr) &&
+        CGPDFScannerPopString(sc, &sref) &&
+        CGPDFScannerPopName(sc, &nm) &&
+        CGPDFScannerPopNumber(sc, &cap->got_real) &&
+        CGPDFScannerPopInteger(sc, &cap->got_int) &&
+        CGPDFScannerPopBoolean(sc, &cap->got_bool)) {
+        snprintf(cap->got_name, sizeof(cap->got_name), "%s", nm ? nm : "");
+        snprintf(cap->got_str, sizeof(cap->got_str), "%s", sref ? (const char *)sref : "");
+        cap->ops_fired++;
+    }
+}
+
+static int test_calibrated_lab_devicen_and_typeids(void) {
+    CHECK(CGColorSpaceGetTypeID() != 0 && CGContextGetTypeID() != 0 && CGDataConsumerGetTypeID() != 0,
+          "ColorSpace/Context/DataConsumer TypeIDs");
+
+    CGFloat wp[3] = { 0.9505, 1.0, 1.0890 };
+    CGFloat bp[3] = { 0.0, 0.0, 0.0 };
+    CGFloat lab_range[4] = { -128.0, 127.0, -128.0, 127.0 };
+    CGFloat rgb_gamma[3] = { 1.0, 1.0, 1.0 };
+
+    CGColorSpaceRef lab = CGColorSpaceCreateLab(wp, bp, lab_range);
+    CHECK(lab != NULL && CGColorSpaceIsLabBased(lab) == true, "Lab color space created & IsLabBased");
+
+    CGColorSpaceRef cgray = CGColorSpaceCreateCalibratedGray(wp, bp, 2.2);
+    CHECK(cgray != NULL && CGColorSpaceGetProcessColorModel(cgray) == kCGColorSpaceModelMonochrome,
+          "CalibratedGray monochrome");
+
+    CGColorSpaceRef crgb = CGColorSpaceCreateCalibratedRGB(wp, bp, rgb_gamma, NULL);
+    CHECK(crgb != NULL && CGColorSpaceGetProcessColorModel(crgb) == kCGColorSpaceModelRGB,
+          "CalibratedRGB");
+
+    CGColorSpaceRef devn = CGColorSpaceCreateDeviceN(5, crgb, NULL);
+    CHECK(devn != NULL && CGAdditionsColorSpaceGetNumberOfComponents(devn) == 5, "DeviceN 5-channel");
+    CHECK(CGColorSpaceGetAlternateColorSpace(devn) == crgb, "DeviceN alternate space");
+
+    CGColorSpaceRef pq = CGColorSpaceCreateWithID(11);
+    CHECK(CGColorSpaceSupportsHighDynamicRange(pq) && !CGColorSpaceSupportsHighDynamicRange(cgray),
+          "CGColorSpaceSupportsHighDynamicRange");
+
+    CGAdditionsRelease(pq);
+    CGAdditionsRelease(devn);
+    CGAdditionsRelease(crgb);
+    CGAdditionsRelease(cgray);
+    CGAdditionsRelease(lab);
+    return 1;
+}
+
+static int test_pdf_rpn_scanner_and_operator_table(void) {
+    CGPDFOperatorTableRef tbl = CGPDFOperatorTableCreate();
+    CHECK(tbl != NULL, "CGPDFOperatorTableCreate");
+    CGPDFOperatorTableSetCallback(tbl, "TEST_OP", pdf_op_rg_cb);
+
+    CGPDFContentStreamRef cs = CGAdditionsPDFContentStreamCreateWithCommands(
+        "% PDF comment line\ntrue 42 3.25 /DeviceRGB (Hello PDF) [ 10 20 ] TEST_OP\n");
+    CHECK(cs != NULL, "CGAdditionsPDFContentStreamCreateWithCommands");
+    CFArrayRef streams = CGPDFContentStreamGetStreams(cs);
+    CHECK(streams != NULL, "CGPDFContentStreamGetStreams");
+    CGAdditionsRelease((void *)streams);
+
+    PDFScanCapture cap;
+    memset(&cap, 0, sizeof(cap));
+    CGPDFScannerRef sc = CGPDFScannerCreate(cs, tbl, &cap);
+    CHECK(sc != NULL && CGPDFScannerGetContentStream(sc) == cs, "CGPDFScannerCreate & GetContentStream");
+    CHECK(CGPDFScannerScan(sc) == true, "CGPDFScannerScan succeeded");
+    CHECK(cap.ops_fired == 1, "PDF operator callback fired once");
+    CHECK(cap.got_bool == 1 && cap.got_int == 42, "popped bool=true and int=42");
+    CHECK_NEAR(cap.got_real, 3.25, 1e-6, "popped real=3.25");
+    CHECK(strcmp(cap.got_name, "DeviceRGB") == 0, "popped /DeviceRGB");
+    CHECK(strcmp(cap.got_str, "Hello PDF") == 0, "popped (Hello PDF)");
+
+    CGPDFScannerRelease(sc);
+    CGPDFContentStreamRelease(cs);
+    CGPDFOperatorTableRelease(tbl);
+    return 1;
+}
+
+static int test_display_stream_lifecycle_and_constants(void) {
+    CHECK(kCGDisplayStreamSourceRect != NULL && kCGDisplayStreamDestinationRect != NULL &&
+          kCGDisplayStreamMinimumFrameTime != NULL && kCGDisplayStreamYCbCrMatrix != NULL,
+          "kCGDisplayStream* constants");
+    CHECK(CGDisplayStreamGetTypeID() != 0 && CGDisplayStreamUpdateGetTypeID() != 0,
+          "DisplayStream TypeIDs");
+
+    CGDisplayStreamRef ds = CGDisplayStreamCreate(1, 1280, 720, 0x42475241 /* 'BGRA' */, NULL, NULL);
+    CHECK(ds != NULL && CGDisplayStreamGetRunLoopSource(ds) != NULL, "CGDisplayStreamCreate + RunLoopSource");
+    CHECK(CGDisplayStreamStart(ds) == kCGErrorSuccess, "CGDisplayStreamStart");
+    CHECK(CGDisplayStreamStart(ds) == kCGErrorInvalidOperation, "double start rejected");
+    CHECK(CGDisplayStreamStop(ds) == kCGErrorSuccess, "CGDisplayStreamStop");
+    CHECK(CGDisplayStreamStop(ds) == kCGErrorInvalidOperation, "double stop rejected");
+    CGAdditionsRelease(ds);
+    return 1;
+}
+
+static int test_display_stream_update_merge_and_rects(void) {
+    CGDisplayStreamUpdateRef u1 = CGAdditionsDisplayStreamUpdateCreate(
+        (CGRect){ { 0, 0 }, { 100, 100 } }, 4.0, -2.0, 1);
+    CGDisplayStreamUpdateRef u2 = CGAdditionsDisplayStreamUpdateCreate(
+        (CGRect){ { 100, 100 }, { 50, 60 } }, 2.0, 5.0, 2);
+
+    CGDisplayStreamUpdateRef merged = CGDisplayStreamUpdateCreateMergedUpdate(u1, u2);
+    CHECK(merged != NULL, "CGDisplayStreamUpdateCreateMergedUpdate");
+    size_t rcnt = 0;
+    const CGRect *rects = CGDisplayStreamUpdateGetRects(merged, kCGDisplayStreamUpdateDirtyRects, &rcnt);
+    CHECK(rects != NULL && rcnt == 2, "merged update has 2 dirty rects");
+    CGFloat dx = 0.0, dy = 0.0;
+    CGDisplayStreamUpdateGetMovedRectsDelta(merged, &dx, &dy);
+    CHECK_NEAR(dx, 6.0, 1e-6, "merged move dx = 4 + 2 = 6");
+    CHECK_NEAR(dy, 3.0, 1e-6, "merged move dy = -2 + 5 = 3");
+    CHECK(CGDisplayStreamUpdateGetDropCount(merged) == 3, "merged drop count = 1 + 2 = 3");
+
+    CGAdditionsRelease((void *)merged);
+    CGAdditionsRelease((void *)u2);
+    CGAdditionsRelease((void *)u1);
+    return 1;
+}
+
+static int test_cgs_psn_window_properties_and_shadow(void) {
+    uint32_t psn[2] = { 0, 2 };
+    CGSConnectionID tcid = 0;
+    CHECK(CGSGetConnectionIDForPSN(1, psn, &tcid) == kCGErrorSuccess && tcid == 1U,
+          "CGSGetConnectionIDForPSN");
+
+    CFMachPortRef tap = CGEventTapCreateForPSN(psn, 0, 0, 0xFFULL, NULL, NULL);
+    CHECK(tap != NULL && CGEventTapIsEnabled(tap), "CGEventTapCreateForPSN");
+    CGAdditionsRelease(tap);
+
+    int32_t wcnt = 0;
+    CGWindowID wlist[8] = { 0 };
+    CHECK(CGSGetWindowCount(1, 0, &wcnt) == kCGErrorSuccess && wcnt >= 1, "CGSGetWindowCount");
+    CHECK(CGSGetWindowList(1, 0, 8, wlist, &wcnt) == kCGErrorSuccess && wlist[0] == 9U, "CGSGetWindowList");
+
+    CFStringRef title_key = CGAdditionsStringCreate("kCGSWindowTitle");
+    CFTypeRef title_val = NULL;
+    CHECK(CGSCopyWindowProperty(1, 9, title_key, &title_val) == kCGErrorSuccess && title_val != NULL,
+          "CGSCopyWindowProperty");
+    CHECK(strcmp(CGAdditionsStringGetCString((CFStringRef)title_val), "Xcode Workspace") == 0,
+          "window title property");
+    CGAdditionsRelease((void *)title_val);
+    CGAdditionsRelease((void *)title_key);
+
+    CHECK(CGSSetWindowShadowAndRimParameters(1, 9, 12.0f, 0.5f, 0, 4, 1U) == kCGErrorSuccess,
+          "CGSSetWindowShadowAndRimParameters");
+    return 1;
+}
+
 int main(void) {
     printf("=== CoreGraphics Gap-Stub Test Suite ===\n");
     RUN_SUITE(test_logging_and_constants);
@@ -908,6 +1068,11 @@ int main(void) {
     RUN_SUITE(test_image_hdr_and_path_decasteljau_boolean);
     RUN_SUITE(test_coredevice_displaymode_uuid_and_scroll);
     RUN_SUITE(test_cgs_window_levels_alpha_and_onscreen_lists);
+    RUN_SUITE(test_calibrated_lab_devicen_and_typeids);
+    RUN_SUITE(test_pdf_rpn_scanner_and_operator_table);
+    RUN_SUITE(test_display_stream_lifecycle_and_constants);
+    RUN_SUITE(test_display_stream_update_merge_and_rects);
+    RUN_SUITE(test_cgs_psn_window_properties_and_shadow);
     printf("----------------------------------------\n");
     printf("Suites passed: %d | Checks: %d total, %d failed\n",
            g_suites_passed, g_total_checks, g_failed_checks);

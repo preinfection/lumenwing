@@ -436,93 +436,92 @@ bool CGPDFScannerScan(CGPDFScannerRef scanner) {
 }
 CG_EXPORT(CGPDFScannerScan);
 
-static bool cg_pdf_pop_raw(CGPDFScannerRef scanner, CGPDFStackVal *out) {
-    if (!cg_obj_is_kind(scanner, CG_OBJ_PDF_SCANNER)) return false;
+static CGPDFStackVal *cg_pdf_pop_slot(CGPDFScannerRef scanner) {
+    if (!cg_obj_is_kind(scanner, CG_OBJ_PDF_SCANNER)) return NULL;
     CGPDFScannerImpl *sc = (CGPDFScannerImpl *)scanner;
-    if (sc->sp == 0) return false;
-    sc->last_popped = sc->stack[--sc->sp];
-    if (out) *out = sc->last_popped;
-    return true;
+    if (sc->sp == 0) return NULL;
+    return &sc->stack[--sc->sp];
 }
 
 bool CGPDFScannerPopObject(CGPDFScannerRef scanner, CGPDFObjectRef *value) {
     cg_stub_log("CGPDFScannerPopObject", "scanner=%p", (void *)scanner);
-    if (!cg_pdf_pop_raw(scanner, NULL)) return false;
-    if (value) *value = (CGPDFObjectRef)&((CGPDFScannerImpl *)scanner)->last_popped;
+    CGPDFStackVal *slot = cg_pdf_pop_slot(scanner);
+    if (!slot) return false;
+    if (value) *value = (CGPDFObjectRef)slot;
     return true;
 }
 CG_EXPORT(CGPDFScannerPopObject);
 
 bool CGPDFScannerPopBoolean(CGPDFScannerRef scanner, CGPDFBoolean *value) {
     cg_stub_log("CGPDFScannerPopBoolean", "scanner=%p", (void *)scanner);
-    CGPDFStackVal v;
-    if (!cg_pdf_pop_raw(scanner, &v) || v.kind != CG_PDF_TOK_BOOL) return false;
-    if (value) *value = v.bval;
+    CGPDFStackVal *slot = cg_pdf_pop_slot(scanner);
+    if (!slot || slot->kind != CG_PDF_TOK_BOOL) return false;
+    if (value) *value = slot->bval;
     return true;
 }
 CG_EXPORT(CGPDFScannerPopBoolean);
 
 bool CGPDFScannerPopInteger(CGPDFScannerRef scanner, CGPDFInteger *value) {
     cg_stub_log("CGPDFScannerPopInteger", "scanner=%p", (void *)scanner);
-    CGPDFStackVal v;
-    if (!cg_pdf_pop_raw(scanner, &v) || v.kind != CG_PDF_TOK_INT) return false;
-    if (value) *value = v.ival;
+    CGPDFStackVal *slot = cg_pdf_pop_slot(scanner);
+    if (!slot || slot->kind != CG_PDF_TOK_INT) return false;
+    if (value) *value = slot->ival;
     return true;
 }
 CG_EXPORT(CGPDFScannerPopInteger);
 
 bool CGPDFScannerPopNumber(CGPDFScannerRef scanner, CGPDFReal *value) {
     cg_stub_log("CGPDFScannerPopNumber", "scanner=%p", (void *)scanner);
-    CGPDFStackVal v;
-    if (!cg_pdf_pop_raw(scanner, &v) || (v.kind != CG_PDF_TOK_REAL && v.kind != CG_PDF_TOK_INT)) {
+    CGPDFStackVal *slot = cg_pdf_pop_slot(scanner);
+    if (!slot || (slot->kind != CG_PDF_TOK_REAL && slot->kind != CG_PDF_TOK_INT)) {
         return false;
     }
-    if (value) *value = v.rval;
+    if (value) *value = slot->rval;
     return true;
 }
 CG_EXPORT(CGPDFScannerPopNumber);
 
 bool CGPDFScannerPopName(CGPDFScannerRef scanner, const char **value) {
     cg_stub_log("CGPDFScannerPopName", "scanner=%p", (void *)scanner);
-    CGPDFStackVal v;
-    if (!cg_pdf_pop_raw(scanner, &v) || v.kind != CG_PDF_TOK_NAME) return false;
-    if (value) *value = ((const CGPDFScannerImpl *)scanner)->last_popped.sval;
+    CGPDFStackVal *slot = cg_pdf_pop_slot(scanner);
+    if (!slot || slot->kind != CG_PDF_TOK_NAME) return false;
+    if (value) *value = slot->sval;
     return true;
 }
 CG_EXPORT(CGPDFScannerPopName);
 
 bool CGPDFScannerPopString(CGPDFScannerRef scanner, CGPDFStringRef *value) {
     cg_stub_log("CGPDFScannerPopString", "scanner=%p", (void *)scanner);
-    CGPDFStackVal v;
-    if (!cg_pdf_pop_raw(scanner, &v) || v.kind != CG_PDF_TOK_STRING) return false;
-    if (value) *value = (CGPDFStringRef)((CGPDFScannerImpl *)scanner)->last_popped.sval;
+    CGPDFStackVal *slot = cg_pdf_pop_slot(scanner);
+    if (!slot || slot->kind != CG_PDF_TOK_STRING) return false;
+    if (value) *value = (CGPDFStringRef)slot->sval;
     return true;
 }
 CG_EXPORT(CGPDFScannerPopString);
 
 bool CGPDFScannerPopArray(CGPDFScannerRef scanner, CGPDFArrayRef *value) {
     cg_stub_log("CGPDFScannerPopArray", "scanner=%p", (void *)scanner);
-    CGPDFStackVal v;
-    if (!cg_pdf_pop_raw(scanner, &v) || v.kind != CG_PDF_TOK_ARRAY) return false;
-    if (value) *value = (CGPDFArrayRef)v.ptr;
+    CGPDFStackVal *slot = cg_pdf_pop_slot(scanner);
+    if (!slot || slot->kind != CG_PDF_TOK_ARRAY) return false;
+    if (value) *value = (CGPDFArrayRef)slot->ptr;
     return true;
 }
 CG_EXPORT(CGPDFScannerPopArray);
 
 bool CGPDFScannerPopDictionary(CGPDFScannerRef scanner, CGPDFDictionaryRef *value) {
     cg_stub_log("CGPDFScannerPopDictionary", "scanner=%p", (void *)scanner);
-    CGPDFStackVal v;
-    if (!cg_pdf_pop_raw(scanner, &v) || v.kind != CG_PDF_TOK_DICT) return false;
-    if (value) *value = (CGPDFDictionaryRef)v.ptr;
+    CGPDFStackVal *slot = cg_pdf_pop_slot(scanner);
+    if (!slot || slot->kind != CG_PDF_TOK_DICT) return false;
+    if (value) *value = (CGPDFDictionaryRef)slot->ptr;
     return true;
 }
 CG_EXPORT(CGPDFScannerPopDictionary);
 
 bool CGPDFScannerPopStream(CGPDFScannerRef scanner, CGPDFStreamRef *value) {
     cg_stub_log("CGPDFScannerPopStream", "scanner=%p", (void *)scanner);
-    CGPDFStackVal v;
-    if (!cg_pdf_pop_raw(scanner, &v) || v.kind != CG_PDF_TOK_STREAM) return false;
-    if (value) *value = (CGPDFStreamRef)v.ptr;
+    CGPDFStackVal *slot = cg_pdf_pop_slot(scanner);
+    if (!slot || slot->kind != CG_PDF_TOK_STREAM) return false;
+    if (value) *value = (CGPDFStreamRef)slot->ptr;
     return true;
 }
 CG_EXPORT(CGPDFScannerPopStream);

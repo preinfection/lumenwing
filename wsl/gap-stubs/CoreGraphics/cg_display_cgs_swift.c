@@ -1662,3 +1662,267 @@ CGError CGSGetWorkspaceWindowList(
     return CGSGetOnScreenWindowList(cid, 0, maxCount, outList, outCount);
 }
 CG_EXPORT(CGSGetWorkspaceWindowList);
+
+/* ============================================================================
+ * 7. Phase 9: Stateful CGDisplayStream, Update Merging & CGS Window Properties
+ * ============================================================================ */
+
+typedef struct CGDisplayStreamImpl {
+    CGObjectHeader     hdr;
+    CGDirectDisplayID  display;
+    size_t             out_width;
+    size_t             out_height;
+    int32_t            pixel_format;
+    bool               running;
+    void              *queue;
+    void              *handler;
+    CFRunLoopSourceRef rl_source;
+} CGDisplayStreamImpl;
+
+typedef struct CGDisplayStreamUpdateImpl {
+    CGObjectHeader hdr;
+    CGRect         rects[16];
+    size_t         rect_count;
+    CGFloat        move_dx;
+    CGFloat        move_dy;
+    size_t         drop_count;
+} CGDisplayStreamUpdateImpl;
+
+static void cg_display_stream_dtor(void *p) {
+    CGDisplayStreamImpl *ds = (CGDisplayStreamImpl *)p;
+    if (ds->rl_source) cg_obj_release((void *)ds->rl_source);
+}
+
+CFTypeID CGDisplayStreamGetTypeID(void) {
+    cg_stub_log("CGDisplayStreamGetTypeID", "");
+    return (CFTypeID)0x43474453ULL; /* 'CGDS' */
+}
+CG_EXPORT(CGDisplayStreamGetTypeID);
+
+CFTypeID CGDisplayStreamUpdateGetTypeID(void) {
+    cg_stub_log("CGDisplayStreamUpdateGetTypeID", "");
+    return (CFTypeID)0x43474455ULL; /* 'CGDU' */
+}
+CG_EXPORT(CGDisplayStreamUpdateGetTypeID);
+
+CGDisplayStreamRef CGDisplayStreamCreateWithDispatchQueue(
+    CGDirectDisplayID display, size_t outputWidth, size_t outputHeight,
+    int32_t pixelFormat, CFDictionaryRef properties, void *queue, void *handler)
+{
+    (void)properties;
+    cg_stub_log("CGDisplayStreamCreateWithDispatchQueue", "disp=%u %zux%zu fmt=0x%x",
+                display, outputWidth, outputHeight, pixelFormat);
+    if (outputWidth == 0 || outputHeight == 0) return NULL;
+    CGDisplayStreamImpl *ds = (CGDisplayStreamImpl *)cg_obj_alloc(
+        sizeof(CGDisplayStreamImpl), CG_OBJ_DISPLAY_STREAM, cg_display_stream_dtor);
+    if (!ds) return NULL;
+    ds->display = display ? display : 1U;
+    ds->out_width = outputWidth;
+    ds->out_height = outputHeight;
+    ds->pixel_format = pixelFormat;
+    ds->queue = queue;
+    ds->handler = handler;
+    ds->rl_source = (CFRunLoopSourceRef)cg_obj_alloc(
+        sizeof(CGObjectHeader) + 8, CG_OBJ_RUNLOOP_SOURCE, NULL);
+    return (CGDisplayStreamRef)ds;
+}
+CG_EXPORT(CGDisplayStreamCreateWithDispatchQueue);
+
+CGDisplayStreamRef CGDisplayStreamCreate(
+    CGDirectDisplayID display, size_t outputWidth, size_t outputHeight,
+    int32_t pixelFormat, CFDictionaryRef properties, void *handler)
+{
+    cg_stub_log("CGDisplayStreamCreate", "disp=%u %zux%zu", display, outputWidth, outputHeight);
+    return CGDisplayStreamCreateWithDispatchQueue(
+        display, outputWidth, outputHeight, pixelFormat, properties, NULL, handler);
+}
+CG_EXPORT(CGDisplayStreamCreate);
+
+CGError CGDisplayStreamStart(CGDisplayStreamRef displayStream) {
+    cg_stub_log("CGDisplayStreamStart", "ds=%p", (void *)displayStream);
+    if (!cg_obj_is_kind(displayStream, CG_OBJ_DISPLAY_STREAM)) return kCGErrorIllegalArgument;
+    CGDisplayStreamImpl *ds = (CGDisplayStreamImpl *)displayStream;
+    if (ds->running) return kCGErrorInvalidOperation;
+    ds->running = true;
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGDisplayStreamStart);
+
+CGError CGDisplayStreamStop(CGDisplayStreamRef displayStream) {
+    cg_stub_log("CGDisplayStreamStop", "ds=%p", (void *)displayStream);
+    if (!cg_obj_is_kind(displayStream, CG_OBJ_DISPLAY_STREAM)) return kCGErrorIllegalArgument;
+    CGDisplayStreamImpl *ds = (CGDisplayStreamImpl *)displayStream;
+    if (!ds->running) return kCGErrorInvalidOperation;
+    ds->running = false;
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGDisplayStreamStop);
+
+CFRunLoopSourceRef CGDisplayStreamGetRunLoopSource(CGDisplayStreamRef displayStream) {
+    cg_stub_log("CGDisplayStreamGetRunLoopSource", "ds=%p", (void *)displayStream);
+    if (!cg_obj_is_kind(displayStream, CG_OBJ_DISPLAY_STREAM)) return NULL;
+    return ((const CGDisplayStreamImpl *)displayStream)->rl_source;
+}
+CG_EXPORT(CGDisplayStreamGetRunLoopSource);
+
+CGDisplayStreamUpdateRef CGAdditionsDisplayStreamUpdateCreate(
+    CGRect dirtyRect, CGFloat moveDx, CGFloat moveDy, size_t dropCount)
+{
+    CGDisplayStreamUpdateImpl *up = (CGDisplayStreamUpdateImpl *)cg_obj_alloc(
+        sizeof(CGDisplayStreamUpdateImpl), CG_OBJ_DISPLAY_STREAM_UPDATE, NULL);
+    if (!up) return NULL;
+    CGRect r = CGRectStandardize(dirtyRect);
+    if (r.size.width > 0.0 && r.size.height > 0.0) {
+        up->rects[0] = r;
+        up->rect_count = 1;
+    }
+    up->move_dx = moveDx;
+    up->move_dy = moveDy;
+    up->drop_count = dropCount;
+    return (CGDisplayStreamUpdateRef)up;
+}
+
+const CGRect *CGDisplayStreamUpdateGetRects(
+    CGDisplayStreamUpdateRef updateRef,
+    CGDisplayStreamUpdateRectType rectType,
+    size_t *rectCount)
+{
+    cg_stub_log("CGDisplayStreamUpdateGetRects", "up=%p type=%d",
+                (const void *)updateRef, (int)rectType);
+    if (rectCount) *rectCount = 0;
+    if (!cg_obj_is_kind(updateRef, CG_OBJ_DISPLAY_STREAM_UPDATE)) return NULL;
+    const CGDisplayStreamUpdateImpl *up = (const CGDisplayStreamUpdateImpl *)updateRef;
+    if (rectType == kCGDisplayStreamUpdateMovedRects &&
+        fabs(up->move_dx) < 1e-9 && fabs(up->move_dy) < 1e-9) {
+        return NULL;
+    }
+    if (rectCount) *rectCount = up->rect_count;
+    return up->rect_count > 0 ? up->rects : NULL;
+}
+CG_EXPORT(CGDisplayStreamUpdateGetRects);
+
+void CGDisplayStreamUpdateGetMovedRectsDelta(
+    CGDisplayStreamUpdateRef updateRef, CGFloat *dx, CGFloat *dy)
+{
+    cg_stub_log("CGDisplayStreamUpdateGetMovedRectsDelta", "up=%p", (const void *)updateRef);
+    if (dx) *dx = 0.0;
+    if (dy) *dy = 0.0;
+    if (cg_obj_is_kind(updateRef, CG_OBJ_DISPLAY_STREAM_UPDATE)) {
+        const CGDisplayStreamUpdateImpl *up = (const CGDisplayStreamUpdateImpl *)updateRef;
+        if (dx) *dx = up->move_dx;
+        if (dy) *dy = up->move_dy;
+    }
+}
+CG_EXPORT(CGDisplayStreamUpdateGetMovedRectsDelta);
+
+size_t CGDisplayStreamUpdateGetDropCount(CGDisplayStreamUpdateRef updateRef) {
+    cg_stub_log("CGDisplayStreamUpdateGetDropCount", "up=%p", (const void *)updateRef);
+    if (cg_obj_is_kind(updateRef, CG_OBJ_DISPLAY_STREAM_UPDATE)) {
+        return ((const CGDisplayStreamUpdateImpl *)updateRef)->drop_count;
+    }
+    return 0;
+}
+CG_EXPORT(CGDisplayStreamUpdateGetDropCount);
+
+CGDisplayStreamUpdateRef CGDisplayStreamUpdateCreateMergedUpdate(
+    CGDisplayStreamUpdateRef firstUpdate, CGDisplayStreamUpdateRef secondUpdate)
+{
+    cg_stub_log("CGDisplayStreamUpdateCreateMergedUpdate", "u1=%p u2=%p",
+                (const void *)firstUpdate, (const void *)secondUpdate);
+    if (!firstUpdate && !secondUpdate) return NULL;
+    if (!firstUpdate) return (CGDisplayStreamUpdateRef)cg_obj_retain((void *)secondUpdate);
+    if (!secondUpdate) return (CGDisplayStreamUpdateRef)cg_obj_retain((void *)firstUpdate);
+
+    CGDisplayStreamUpdateImpl *m = (CGDisplayStreamUpdateImpl *)cg_obj_alloc(
+        sizeof(CGDisplayStreamUpdateImpl), CG_OBJ_DISPLAY_STREAM_UPDATE, NULL);
+    if (!m) return NULL;
+
+    const CGDisplayStreamUpdateImpl *u1 = cg_obj_is_kind(firstUpdate, CG_OBJ_DISPLAY_STREAM_UPDATE)
+        ? (const CGDisplayStreamUpdateImpl *)firstUpdate : NULL;
+    const CGDisplayStreamUpdateImpl *u2 = cg_obj_is_kind(secondUpdate, CG_OBJ_DISPLAY_STREAM_UPDATE)
+        ? (const CGDisplayStreamUpdateImpl *)secondUpdate : NULL;
+
+    if (u1) {
+        for (size_t i = 0; i < u1->rect_count && m->rect_count < 16; ++i) {
+            m->rects[m->rect_count++] = u1->rects[i];
+        }
+        m->move_dx += u1->move_dx;
+        m->move_dy += u1->move_dy;
+        m->drop_count += u1->drop_count;
+    }
+    if (u2) {
+        for (size_t i = 0; i < u2->rect_count && m->rect_count < 16; ++i) {
+            m->rects[m->rect_count++] = u2->rects[i];
+        }
+        m->move_dx += u2->move_dx;
+        m->move_dy += u2->move_dy;
+        m->drop_count += u2->drop_count;
+    }
+    return (CGDisplayStreamUpdateRef)m;
+}
+CG_EXPORT(CGDisplayStreamUpdateCreateMergedUpdate);
+
+/* EventTap for PSN + CGS Window/Connection Queries */
+CFMachPortRef CGEventTapCreateForPSN(
+    void *processSerialNumber, uint32_t place, uint32_t options,
+    uint64_t eventsOfInterest, void *callback, void *userInfo)
+{
+    (void)processSerialNumber;
+    cg_stub_log("CGEventTapCreateForPSN", "psn=%p events=0x%llx",
+                processSerialNumber, (unsigned long long)eventsOfInterest);
+    return CGSEventTapCreate(1, place, options, eventsOfInterest, callback, userInfo);
+}
+CG_EXPORT(CGEventTapCreateForPSN);
+
+CGError CGSGetConnectionIDForPSN(
+    CGSConnectionID cid, const void *psn, CGSConnectionID *outTargetCid)
+{
+    (void)cid; (void)psn;
+    cg_stub_log("CGSGetConnectionIDForPSN", "cid=%u psn=%p", cid, psn);
+    if (!outTargetCid) return kCGErrorIllegalArgument;
+    *outTargetCid = 1U;
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSGetConnectionIDForPSN);
+
+CGError CGSGetWindowCount(CGSConnectionID cid, CGSConnectionID targetCid, int32_t *outCount) {
+    cg_stub_log("CGSGetWindowCount", "cid=%u target=%u", cid, targetCid);
+    return CGSGetOnScreenWindowCount(cid, targetCid, outCount);
+}
+CG_EXPORT(CGSGetWindowCount);
+
+CGError CGSGetWindowList(
+    CGSConnectionID cid, CGSConnectionID targetCid, int32_t maxCount,
+    CGWindowID *outList, int32_t *outCount)
+{
+    cg_stub_log("CGSGetWindowList", "cid=%u target=%u max=%d", cid, targetCid, maxCount);
+    return CGSGetOnScreenWindowList(cid, targetCid, maxCount, outList, outCount);
+}
+CG_EXPORT(CGSGetWindowList);
+
+CGError CGSCopyWindowProperty(
+    CGSConnectionID cid, CGWindowID wid, CFStringRef key, CFTypeRef *outValue)
+{
+    cg_stub_log("CGSCopyWindowProperty", "cid=%u wid=%u", cid, wid);
+    if (!outValue) return kCGErrorIllegalArgument;
+    char kbuf[64] = { 0 };
+    const char *ks = cg_bridge_string_get_cstr(key, kbuf, sizeof(kbuf));
+    if (ks && strstr(ks, "Title")) {
+        *outValue = (CFTypeRef)cg_bridge_string_create("Xcode Workspace");
+    } else {
+        *outValue = (CFTypeRef)cg_bridge_string_create("");
+    }
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSCopyWindowProperty);
+
+CGError CGSSetWindowShadowAndRimParameters(
+    CGSConnectionID cid, CGWindowID wid, float stdDev, float density,
+    int32_t offsetX, int32_t offsetY, uint32_t flags)
+{
+    cg_stub_log("CGSSetWindowShadowAndRimParameters",
+                "cid=%u wid=%u stdDev=%g density=%g off=(%d,%d) flags=0x%x",
+                cid, wid, stdDev, density, offsetX, offsetY, flags);
+    return kCGErrorSuccess;
+}
+CG_EXPORT(CGSSetWindowShadowAndRimParameters);
