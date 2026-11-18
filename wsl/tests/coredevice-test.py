@@ -167,9 +167,77 @@ class CoreDeviceShimTests(unittest.TestCase):
         self.assertFalse(dispatch_objc_selector(dvt, "invalidateAssertion:", aid))
 
     def test_11_selector_coverage_table_completeness(self) -> None:
-        self.assertGreaterEqual(len(OBJC_SELECTOR_MAP), 45)
+        self.assertGreaterEqual(len(OBJC_SELECTOR_MAP), 80)
         import arm64_thunks_init  # noqa: F401
         self.assertTrue(coredevice_shim.register_coredevice_thunks())
+
+    def test_12_token_copy_equality_and_transport_selectors(self) -> None:
+        tok = DeviceToken()
+        cloned = dispatch_objc_selector(tok, "copyWithZone:", None)
+        self.assertTrue(dispatch_objc_selector(tok, "isEqualToToken:", cloned))
+        self.assertEqual(dispatch_objc_selector(tok, "transportType"), "wired")
+        self.assertFalse(dispatch_objc_selector(tok, "isWireless"))
+        self.assertEqual(dispatch_objc_selector(tok, "dictionaryRepresentation")["udid"], DEFAULT_IPHONE_UDID)
+
+    def test_13_local_device_hardware_storage_and_battery_selectors(self) -> None:
+        dev = LocalDevice()
+        self.assertEqual(dispatch_objc_selector(dev, "serialNumber"), "F2L16PRO27X")
+        self.assertEqual(dispatch_objc_selector(dev, "deviceClass"), "iPhone")
+        self.assertEqual(dispatch_objc_selector(dev, "deviceColor"), "natural-titanium")
+        self.assertGreater(dispatch_objc_selector(dev, "totalDiskCapacity"), dispatch_objc_selector(dev, "availableDiskCapacity"))
+        self.assertAlmostEqual(dispatch_objc_selector(dev, "batteryLevel"), 0.94)
+        self.assertTrue(dispatch_objc_selector(dev, "isBatteryCharging"))
+        self.assertFalse(dispatch_objc_selector(dev, "isPasscodeLocked"))
+        self.assertEqual(dispatch_objc_selector(dev, "supportedDeviceFamilies"), [1])
+
+    def test_14_remote_device_file_push_pull_debugserver_and_screenshot(self) -> None:
+        rdev = RemoteDevice()
+        pushed = dispatch_objc_selector(rdev, "pushFileAtPath:toDestinationPath:", "/tmp/a.txt", "/Documents/a.txt")
+        self.assertGreater(pushed["bytesTransferred"], 0)
+        pulled = dispatch_objc_selector(rdev, "pullFileAtRemotePath:toLocalPath:", "/Documents/a.txt", "/tmp/back.txt")
+        self.assertIsNotNone(pulled)
+        self.assertIsNone(dispatch_objc_selector(rdev, "pullFileAtRemotePath:toLocalPath:", "/missing", "/tmp/m"))
+
+        dbg = dispatch_objc_selector(rdev, "startDebugServerForBundleID:", "com.preinfection.App")
+        self.assertEqual(dbg["protocol"], "gdb-remote")
+        png = dispatch_objc_selector(rdev, "takeScreenshotWithFormat:", "png")
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_15_device_hub_register_remove_and_platform_filtering(self) -> None:
+        hub = DeviceHubClient()
+        self.assertEqual(len(dispatch_objc_selector(hub, "wiredDevices")), 1)
+        self.assertEqual(len(dispatch_objc_selector(hub, "wirelessDevices")), 0)
+        self.assertEqual(len(dispatch_objc_selector(hub, "devicesForPlatform:", "com.apple.platform.iphoneos")), 1)
+
+        extra = RemoteDevice(LocalDevice(udid="00008130-SECOND", coredevice_uuid="11111111-2222-3333-4444-555555555555"))
+        extra.local.connection_type = "wifi"
+        self.assertTrue(dispatch_objc_selector(hub, "registerDevice:", extra))
+        self.assertEqual(len(dispatch_objc_selector(hub, "wirelessDevices")), 1)
+        self.assertEqual(dispatch_objc_selector(hub, "refreshDevices"), 2)
+        self.assertTrue(dispatch_objc_selector(hub, "removeDeviceWithIdentifier:", "00008130-SECOND"))
+        self.assertEqual(dispatch_objc_selector(hub, "refreshDevices"), 1)
+
+    def test_16_dvt_eligibility_screenshot_logs_transfer_and_debug_session(self) -> None:
+        hub = DeviceHubClient()
+        dvt = DVTCoreDeviceServicesClient(hub)
+        self.assertEqual(len(dispatch_objc_selector(dvt, "eligibleRunDestinations")), 1)
+        self.assertEqual(len(dispatch_objc_selector(dvt, "ineligibleRunDestinations")), 0)
+
+        hub.unpairDeviceWithIdentifier_(DEFAULT_IPHONE_UDID)
+        self.assertEqual(len(dispatch_objc_selector(dvt, "ineligibleRunDestinations")), 1)
+        hub.pairDeviceWithIdentifier_(DEFAULT_IPHONE_UDID)
+
+        png = dispatch_objc_selector(dvt, "copyScreenshotFromDevice:error:", DEFAULT_IPHONE_UDID)
+        self.assertTrue(png and png.startswith(b"\x89PNG"))
+        logs = dispatch_objc_selector(dvt, "fetchDeviceLogsForDevice:error:", DEFAULT_IPHONE_UDID)
+        self.assertEqual(len(logs), 2)
+        xfer = dispatch_objc_selector(
+            dvt, "transferFileAtURL:toDevice:destinationPath:error:",
+            "file:///tmp/test.xctestconfiguration", DEFAULT_IPHONE_UDID, "/tmp/test.xctestconfiguration"
+        )
+        self.assertIsNotNone(xfer)
+        dbg = dispatch_objc_selector(dvt, "startDebugSessionForBundleID:onDevice:error:", "com.apple.Preferences", DEFAULT_IPHONE_UDID)
+        self.assertEqual(dbg["status"], "listening")
 
 
 if __name__ == "__main__":

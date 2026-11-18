@@ -189,6 +189,46 @@ class CoreDeviceXPCHubTests(unittest.TestCase):
         self.assertEqual(decoded["devices"][0]["udid"], DEFAULT_IPHONE_UDID)
         self.assertEqual(decoded["devices"][0]["name"], "iPhone 16 Pro")
 
+    def test_09_xpc_file_push_and_pull_roundtrip(self) -> None:
+        push = self.xpc_hub.dispatch(
+            "com.apple.dt.CoreDeviceService",
+            {"command": "pushFile", "sourcePath": "/tmp/payload.plist", "destinationPath": "/Documents/payload.plist"},
+        )
+        self.assertEqual(push["status"], "ok")
+        pull = self.xpc_hub.dispatch(
+            "com.apple.dt.CoreDeviceService",
+            {"command": "pullFile", "remotePath": "/Documents/payload.plist", "localPath": "/tmp/out.plist"},
+        )
+        self.assertEqual(pull["status"], "ok")
+        self.assertEqual(pull["pull"]["contentTag"], "staged:/tmp/payload.plist")
+
+    def test_10_xpc_screenshot_and_debug_server(self) -> None:
+        shot = self.xpc_hub.dispatch("com.apple.coredevice.deviced", {"command": "takeScreenshot"})
+        self.assertEqual(shot["status"], "ok")
+        self.assertTrue(shot["pngBytes"].startswith(b"\x89PNG"))
+
+        dbg = self.xpc_hub.dispatch(
+            "com.apple.dt.CoreDeviceService",
+            {"command": "startDebugServer", "bundleID": "com.preinfection.App"},
+        )
+        self.assertEqual(dbg["status"], "ok")
+        self.assertEqual(dbg["debugSession"]["protocol"], "gdb-remote")
+
+    def test_11_xpc_diagnostics_and_battery_status(self) -> None:
+        diag = self.xpc_hub.dispatch("com.apple.coredevice.deviced", {"command": "copyDiagnostics"})
+        self.assertEqual(diag["status"], "ok")
+        self.assertGreaterEqual(len(diag["logPaths"]), 2)
+
+        bat = self.xpc_hub.dispatch("com.apple.coredevice.deviced", {"command": "batteryStatus"})
+        self.assertEqual(bat["status"], "ok")
+        self.assertEqual(bat["batteryLevel"], 94)
+        self.assertTrue(bat["isCharging"])
+
+    def test_12_unregistered_service_returns_xpc_124(self) -> None:
+        miss = self.xpc_hub.dispatch("com.apple.nonexistent.service", {"command": "ping"})
+        self.assertEqual(miss["status"], "error")
+        self.assertEqual(miss["error"], 124)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
