@@ -15,8 +15,8 @@ from dataclasses import dataclass
 NDR=bytes((0,0,0,0,1,0,0,0))
 SETEXEC=0x40
 CLOEXEC_DEFAULT=0x4000 # POSIX_SPAWN_CLOEXEC_DEFAULT
-_CURRENT_PROCESS=contextvars.ContextVar('arm64_process',default=None)
-_CURRENT_ARGV0=contextvars.ContextVar('arm64_argv0',default=None)
+_CURRENT_PROCESS=globals().get('_CURRENT_PROCESS') or contextvars.ContextVar('arm64_process',default=None)
+_CURRENT_ARGV0=globals().get('_CURRENT_ARGV0') or contextvars.ContextVar('arm64_argv0',default=None)
 
 def process_entrypoint(function):
     """Optional process injection without changing the runner's public signature."""
@@ -71,7 +71,7 @@ class ProcessSupport:
         if self.spawn_children:self.attach_world(kernel)
         kernel.other_task_paths=getattr(self,'other_task_paths',{})
         kernel.files=self.files;kernel.next_descriptor=self.next_descriptor;kernel.signal_mask=self.signal_mask
-        original=kernel.bsd_trap
+        original=kernel.bsd_trap if 'bsd_trap' in vars(kernel) else (lambda number,pc,k=kernel:type(k).bsd_trap(k,number,pc))
         kernel.BSD_SYSCALLS=kernel.BSD_SYSCALLS|{59,244}|({7,400} if self.spawn_children else set())
         def trap(number,pc):
             args=[kernel.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(8)]
@@ -569,6 +569,15 @@ def main():
     execute=runtime.run_image
     runtime.run_image=lambda path,**options:run_exec_chain(execute,path,**options)
     return runtime.main()
+
+_live_proc=_CURRENT_PROCESS.get()
+if _live_proc is not None and getattr(_live_proc,'kernel',None) is not None:
+    _k=_live_proc.kernel
+    for _cell in getattr(vars(_k).get('bsd_trap'),'__closure__',None) or ():
+        try:_val=_cell.cell_contents
+        except ValueError:continue
+        if getattr(_val,'__self__',None) is _k and getattr(getattr(_val,'__func__',None),'__name__',None)=='bsd_trap':
+            _cell.cell_contents=lambda n,p,k=_k:type(k).bsd_trap(k,n,p)
 
 if __name__=='__main__':
     import sys
