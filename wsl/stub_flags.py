@@ -1,0 +1,2 @@
+
+MACRUN_IDE_STUB = 1
