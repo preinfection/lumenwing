@@ -79,4 +79,15 @@ class Chain(unittest.TestCase):
         calls=[];self.loader.load_each_dependency=calls.append
         partial=image(self.root/'near/Partial',libraries=['@rpath/A']);self.loader.load_chain=[partial]
         self.loader.finish_incomplete(partial);self.assertEqual(calls,[])
+    def test_already_loaded_rpath_dylib_matches_by_install_name_before_disk(self):
+        loaded_path=(self.root/'far/SWBProjectModel.framework/SWBProjectModel').resolve()
+        loaded_path.parent.mkdir(parents=True);loaded_path.write_bytes(b'x')
+        dup_path=(self.root/'other/SWBProjectModel.framework/SWBProjectModel').resolve()
+        dup_path.parent.mkdir(parents=True);dup_path.write_bytes(b'y')
+        loaded=image(loaded_path);loaded.info['install_name']='@rpath/SWBProjectModel.framework/SWBProjectModel'
+        self.loader.images=[self.loader.main,loaded];self.loader.cache={loaded_path:loaded}
+        self.loader.load_chain=[self.near]
+        self.assertEqual(self.loader.resolve('@rpath/SWBProjectModel.framework/SWBProjectModel',self.near),loaded_path)
+        self.loader.load_chain=[self.far]
+        self.assertEqual(self.loader.resolve('@rpath/SWBProjectModel.framework/SWBProjectModel',self.far),loaded_path)
 if __name__=='__main__':unittest.main(verbosity=2)
