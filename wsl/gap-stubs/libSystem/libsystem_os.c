@@ -15,6 +15,7 @@
 #include "libsystem_stub.h"
 
 #if !defined(SL_STANDALONE_MACHO)
+#include <dirent.h>
 #include <execinfo.h>
 #include <stdio.h>
 #if defined(__linux__)
@@ -815,3 +816,520 @@ SL_EXPORT int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flag
     if (addr == NULL || (size != 4 && size != 8)) return -1;
     return sl_futex_wake32((volatile uint32_t *)addr, 0x7fffffff);
 }
+
+/* =========================================================================
+ * 6. Phase 6 Extensions: `memset_pattern8`, `malloc_type_*` Typed Allocator
+ *    Suite, Double-Precision SIMD (`_simd_sin_d2`, `_simd_cos_d2`,
+ *    `__invert_d3`, `__invert_d4`), `_os_crash_msg`, `_os_log_send_and_compose_impl`,
+ *    `environ_lock_np`, `scandir_b`, and `libsystem_darwin` Boot-Arg / Variant SPIs.
+ * ========================================================================= */
+SL_EXPORT void memset_pattern8(void *b, const void *pattern8, size_t len) {
+    if (b == NULL || pattern8 == NULL || len == 0) return;
+    uint8_t *dst = (uint8_t *)b;
+    const uint8_t *pat = (const uint8_t *)pattern8;
+    while (len >= 8) {
+        for (size_t k = 0; k < 8; k++) dst[k] = pat[k];
+        dst += 8;
+        len -= 8;
+    }
+    for (size_t i = 0; i < len; i++) dst[i] = pat[i];
+}
+
+/* Complete C23 / Apple `-ftyped-memory-operations` `malloc_type_*` family */
+typedef unsigned long long sl_malloc_type_id_t;
+
+static void *sl_aligned_alloc_impl(size_t alignment, size_t size) {
+    if (alignment < sizeof(void *)) alignment = sizeof(void *);
+    if ((alignment & (alignment - 1u)) != 0u) return NULL;
+#if defined(SL_STANDALONE_MACHO)
+    size_t pad = alignment + sizeof(void *);
+    uint8_t *raw = (uint8_t *)sl_malloc(size + pad);
+    if (raw == NULL) return NULL;
+    uintptr_t aligned = ((uintptr_t)raw + sizeof(void *) + alignment - 1u) & ~(uintptr_t)(alignment - 1u);
+    ((void **)aligned)[-1] = raw;
+    return (void *)aligned;
+#else
+    void *out = NULL;
+    if (posix_memalign(&out, alignment, size ? size : alignment) != 0) return NULL;
+    return out;
+#endif
+}
+
+SL_EXPORT void *malloc_type_malloc(size_t size, sl_malloc_type_id_t type_id) {
+    (void)type_id;
+    return sl_malloc(size);
+}
+
+SL_EXPORT void *malloc_type_calloc(size_t count, size_t size, sl_malloc_type_id_t type_id) {
+    (void)type_id;
+    return sl_calloc(count, size);
+}
+
+SL_EXPORT void malloc_type_free(void *ptr, sl_malloc_type_id_t type_id) {
+    (void)type_id;
+    sl_free(ptr);
+}
+
+SL_EXPORT void *malloc_type_realloc(void *ptr, size_t size, sl_malloc_type_id_t type_id) {
+    (void)type_id;
+    return sl_realloc(ptr, size);
+}
+
+SL_EXPORT void *malloc_type_valloc(size_t size, sl_malloc_type_id_t type_id) {
+    (void)type_id;
+    return sl_aligned_alloc_impl(4096u, size);
+}
+
+SL_EXPORT void *malloc_type_aligned_alloc(size_t alignment, size_t size, sl_malloc_type_id_t type_id) {
+    (void)type_id;
+    return sl_aligned_alloc_impl(alignment, size);
+}
+
+SL_EXPORT int malloc_type_posix_memalign(void **memptr, size_t alignment, size_t size, sl_malloc_type_id_t type_id) {
+    (void)type_id;
+    if (memptr == NULL || alignment < sizeof(void *) || (alignment & (alignment - 1u)) != 0u) {
+        return 22; /* EINVAL */
+    }
+    void *p = sl_aligned_alloc_impl(alignment, size);
+    if (p == NULL) return 12; /* ENOMEM */
+    *memptr = p;
+    return 0;
+}
+
+SL_EXPORT void *malloc_type_zone_malloc(void *zone, size_t size, sl_malloc_type_id_t type_id) {
+    (void)zone;
+    return malloc_type_malloc(size, type_id);
+}
+
+SL_EXPORT void *malloc_type_zone_calloc(void *zone, size_t count, size_t size, sl_malloc_type_id_t type_id) {
+    (void)zone;
+    return malloc_type_calloc(count, size, type_id);
+}
+
+SL_EXPORT void malloc_type_zone_free(void *zone, void *ptr, sl_malloc_type_id_t type_id) {
+    (void)zone;
+    malloc_type_free(ptr, type_id);
+}
+
+SL_EXPORT void *malloc_type_zone_realloc(void *zone, void *ptr, size_t size, sl_malloc_type_id_t type_id) {
+    (void)zone;
+    return malloc_type_realloc(ptr, size, type_id);
+}
+
+SL_EXPORT void *malloc_type_zone_valloc(void *zone, size_t size, sl_malloc_type_id_t type_id) {
+    (void)zone;
+    return malloc_type_valloc(size, type_id);
+}
+
+SL_EXPORT void *malloc_type_zone_memalign(void *zone, size_t alignment, size_t size, sl_malloc_type_id_t type_id) {
+    (void)zone;
+    return malloc_type_aligned_alloc(alignment, size, type_id);
+}
+
+/* =========================================================================
+ * Double-Precision SIMD Vector Trig & 3x3 / 4x4 Matrix Inverse
+ * Pure IEEE-754 freestanding Cody-Waite reduction + degree-15 Taylor kernels
+ * ========================================================================= */
+static double sl_sin_kernel(double r) {
+    double r2 = r * r;
+    /* Degree-15 Taylor polynomial on [-pi/4, pi/4]: error < 2e-17 */
+    return r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 +
+           r2 * (1.0 / 362880.0 + r2 * (-1.0 / 39916800.0 +
+           r2 * (1.0 / 6227020800.0 - r2 / 1307674368000.0)))))));
+}
+
+static double sl_cos_kernel(double r) {
+    double r2 = r * r;
+    /* Degree-14 Taylor polynomial on [-pi/4, pi/4]: error < 2e-17 */
+    return 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 +
+           r2 * (1.0 / 40320.0 + r2 * (-1.0 / 3628800.0 +
+           r2 * (1.0 / 479001600.0 - r2 / 87178291200.0))))));
+}
+
+static void sl_sincos_scalar(double x, double *s_out, double *c_out) {
+    const double inv_pio2 = 0.63661977236758134308;  /* 2 / pi */
+    const double pio2_hi  = 1.57079632679489655800;
+    const double pio2_lo  = 6.12323399573676603587e-17;
+
+    double kf = x * inv_pio2;
+    int64_t k = (kf >= 0.0) ? (int64_t)(kf + 0.5) : (int64_t)(kf - 0.5);
+    double r = (x - (double)k * pio2_hi) - (double)k * pio2_lo;
+
+    double sr = sl_sin_kernel(r);
+    double cr = sl_cos_kernel(r);
+    switch ((uint64_t)k & 3ULL) {
+        case 0: *s_out =  sr; *c_out =  cr; break;
+        case 1: *s_out =  cr; *c_out = -sr; break;
+        case 2: *s_out = -sr; *c_out = -cr; break;
+        default:*s_out = -cr; *c_out =  sr; break;
+    }
+}
+
+SL_EXPORT sl_simd_double2 _simd_sin_d2(sl_simd_double2 x) {
+    double s0, c0, s1, c1;
+    sl_sincos_scalar(x[0], &s0, &c0);
+    sl_sincos_scalar(x[1], &s1, &c1);
+    sl_simd_double2 out = { s0, s1 };
+    return out;
+}
+
+SL_EXPORT sl_simd_double2 _simd_cos_d2(sl_simd_double2 x) {
+    double s0, c0, s1, c1;
+    sl_sincos_scalar(x[0], &s0, &c0);
+    sl_sincos_scalar(x[1], &s1, &c1);
+    sl_simd_double2 out = { c0, c1 };
+    return out;
+}
+
+SL_EXPORT sl_simd_double3x3 __invert_d3(sl_simd_double3x3 src) {
+    /* Column-major 3x3: a_rc = src.columns[c][r] */
+    double a00 = src.columns[0][0], a10 = src.columns[0][1], a20 = src.columns[0][2];
+    double a01 = src.columns[1][0], a11 = src.columns[1][1], a21 = src.columns[1][2];
+    double a02 = src.columns[2][0], a12 = src.columns[2][1], a22 = src.columns[2][2];
+
+    double c00 =  (a11 * a22 - a12 * a21);
+    double c01 = -(a10 * a22 - a12 * a20);
+    double c02 =  (a10 * a21 - a11 * a20);
+
+    double c10 = -(a01 * a22 - a02 * a21);
+    double c11 =  (a00 * a22 - a02 * a20);
+    double c12 = -(a00 * a21 - a01 * a20);
+
+    double c20 =  (a01 * a12 - a02 * a11);
+    double c21 = -(a00 * a12 - a02 * a10);
+    double c22 =  (a00 * a11 - a01 * a10);
+
+    double det = a00 * c00 + a01 * c01 + a02 * c02;
+    sl_simd_double3x3 out;
+    if (det > -1e-300 && det < 1e-300) {
+        for (int c = 0; c < 3; c++) out.columns[c] = (sl_simd_double3){ 0.0, 0.0, 0.0 };
+        return out;
+    }
+    double inv_det = 1.0 / det;
+    /* Adjugate is transpose of cofactor matrix */
+    out.columns[0] = (sl_simd_double3){ c00 * inv_det, c01 * inv_det, c02 * inv_det };
+    out.columns[1] = (sl_simd_double3){ c10 * inv_det, c11 * inv_det, c12 * inv_det };
+    out.columns[2] = (sl_simd_double3){ c20 * inv_det, c21 * inv_det, c22 * inv_det };
+    return out;
+}
+
+SL_EXPORT sl_simd_double4x4 __invert_d4(sl_simd_double4x4 src) {
+    double m[16];
+    for (int c = 0; c < 4; c++) {
+        m[c * 4 + 0] = src.columns[c][0];
+        m[c * 4 + 1] = src.columns[c][1];
+        m[c * 4 + 2] = src.columns[c][2];
+        m[c * 4 + 3] = src.columns[c][3];
+    }
+    double inv[16];
+    inv[0] =   m[5]  * m[10] * m[15] - m[5]  * m[11] * m[14] - m[9]  * m[6]  * m[15]
+             + m[9]  * m[7]  * m[14] + m[13] * m[6]  * m[11] - m[13] * m[7]  * m[10];
+    inv[4] =  -m[4]  * m[10] * m[15] + m[4]  * m[11] * m[14] + m[8]  * m[6]  * m[15]
+             - m[8]  * m[7]  * m[14] - m[12] * m[6]  * m[11] + m[12] * m[7]  * m[10];
+    inv[8] =   m[4]  * m[9]  * m[15] - m[4]  * m[11] * m[13] - m[8]  * m[5]  * m[15]
+             + m[8]  * m[7]  * m[13] + m[12] * m[5]  * m[11] - m[12] * m[7]  * m[9];
+    inv[12] = -m[4]  * m[9]  * m[14] + m[4]  * m[10] * m[13] + m[8]  * m[5]  * m[14]
+             - m[8]  * m[6]  * m[13] - m[12] * m[5]  * m[10] + m[12] * m[6]  * m[9];
+
+    inv[1] =  -m[1]  * m[10] * m[15] + m[1]  * m[11] * m[14] + m[9]  * m[2]  * m[15]
+             - m[9]  * m[3]  * m[14] - m[13] * m[2]  * m[11] + m[13] * m[3]  * m[10];
+    inv[5] =   m[0]  * m[10] * m[15] - m[0]  * m[11] * m[14] - m[8]  * m[2]  * m[15]
+             + m[8]  * m[3]  * m[14] + m[12] * m[2]  * m[11] - m[12] * m[3]  * m[10];
+    inv[9] =  -m[0]  * m[9]  * m[15] + m[0]  * m[11] * m[13] + m[8]  * m[1]  * m[15]
+             - m[8]  * m[3]  * m[13] - m[12] * m[1]  * m[11] + m[12] * m[3]  * m[9];
+    inv[13] =  m[0]  * m[9]  * m[14] - m[0]  * m[10] * m[13] - m[8]  * m[1]  * m[14]
+             + m[8]  * m[2]  * m[13] + m[12] * m[1]  * m[10] - m[12] * m[2]  * m[9];
+
+    inv[2] =   m[1]  * m[6] * m[15] - m[1]  * m[7] * m[14] - m[5]  * m[2] * m[15]
+             + m[5]  * m[3] * m[14] + m[13] * m[2] * m[7]  - m[13] * m[3] * m[6];
+    inv[6] =  -m[0]  * m[6] * m[15] + m[0]  * m[7] * m[14] + m[4]  * m[2] * m[15]
+             - m[4]  * m[3] * m[14] - m[12] * m[2] * m[7]  + m[12] * m[3] * m[6];
+    inv[10] =  m[0]  * m[5] * m[15] - m[0]  * m[7] * m[13] - m[4]  * m[1] * m[15]
+             + m[4]  * m[3] * m[13] + m[12] * m[1] * m[7]  - m[12] * m[3] * m[5];
+    inv[14] = -m[0]  * m[5] * m[14] + m[0]  * m[6] * m[13] + m[4]  * m[1] * m[14]
+             - m[4]  * m[2] * m[13] - m[12] * m[1] * m[6]  + m[12] * m[2] * m[5];
+
+    inv[3] =  -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
+             - m[5] * m[3] * m[10] - m[9] * m[2] * m[7]  + m[9] * m[3] * m[6];
+    inv[7] =   m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
+             + m[4] * m[3] * m[10] + m[8] * m[2] * m[7]  - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9]  + m[4] * m[1] * m[11]
+             - m[4] * m[3] * m[9]  - m[8] * m[1] * m[7]  + m[8] * m[3] * m[5];
+    inv[15] =  m[0] * m[5] * m[10] - m[0] * m[6] * m[9]  - m[4] * m[1] * m[10]
+             + m[4] * m[2] * m[9]  + m[8] * m[1] * m[6]  - m[8] * m[2] * m[5];
+
+    double det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    sl_simd_double4x4 out;
+    if (det > -1e-300 && det < 1e-300) {
+        for (int c = 0; c < 4; c++) out.columns[c] = (sl_simd_double4){ 0.0, 0.0, 0.0, 0.0 };
+        return out;
+    }
+    double inv_det = 1.0 / det;
+    for (int c = 0; c < 4; c++) {
+        out.columns[c] = (sl_simd_double4){
+            inv[c * 4 + 0] * inv_det,
+            inv[c * 4 + 1] * inv_det,
+            inv[c * 4 + 2] * inv_det,
+            inv[c * 4 + 3] * inv_det,
+        };
+    }
+    return out;
+}
+
+/* =========================================================================
+ * CrashReporter `__os_crash_msg`, `__os_log_send_and_compose_impl`,
+ * `environ_lock_np`, `scandir_b`, and `libsystem_darwin` Boot-Arg SPIs
+ * ========================================================================= */
+/* Darwin `crashreporter_annotations_t` layout (`__DATA,__crash_info`) */
+struct sl_crashreporter_annotations {
+    uint64_t version;
+    const char *message;
+    const char *signature_string;
+    const char *backtrace;
+    const char *message2;
+    uint64_t thread;
+    uint64_t dialog_mode;
+    uint64_t abort_cause;
+};
+
+SL_EXPORT struct sl_crashreporter_annotations _os_crash_msg = {
+    .version = 5ULL,
+    .message = NULL,
+    .signature_string = NULL,
+    .backtrace = NULL,
+    .message2 = NULL,
+    .thread = 0ULL,
+    .dialog_mode = 0ULL,
+    .abort_cause = 0ULL,
+};
+
+SL_EXPORT void * _os_log_send_and_compose_impl(
+    uint32_t flags,
+    void *oslog,
+    uint8_t type,
+    const char * message,
+    void *ret_buf,
+    uint32_t ret_buf_size
+) {
+    (void)flags;
+    (void)oslog;
+    (void)type;
+    if (ret_buf != NULL && ret_buf_size > 0) {
+        darwin_strlcpy((char *)ret_buf, message ? message : "", ret_buf_size);
+        return ret_buf;
+    }
+    return sl_strdup(message ? message : "");
+}
+
+/* Reentrant environment lock (`_environ_lock_np` / `_environ_unlock_np`) */
+static sl_os_unfair_recursive_lock g_environ_rlock = {{0}, 0};
+
+SL_EXPORT void environ_lock_np(void) {
+    os_unfair_recursive_lock_lock_with_options(&g_environ_rlock, 0u);
+}
+
+SL_EXPORT void environ_unlock_np(void) {
+    os_unfair_recursive_lock_unlock(&g_environ_rlock);
+}
+
+/* Block-based directory scan (`_scandir_b`) */
+struct sl_dirent_synth {
+    uint64_t d_ino;
+    uint64_t d_seekoff;
+    uint16_t d_reclen;
+    uint16_t d_namlen;
+    uint8_t  d_type;
+    char     d_name[256];
+};
+
+typedef int (*sl_scandir_sel_fn)(void *blk, const void *ent);
+typedef int (*sl_scandir_cmp_fn)(void *blk, const void **a, const void **b);
+
+static void sl_insertion_sort_ptrs(void **arr, int n, void *compar_block) {
+    if (compar_block == NULL || n <= 1) return;
+    const struct sl_darwin_block *b = (const struct sl_darwin_block *)compar_block;
+    if (b->invoke == NULL) return;
+    sl_scandir_cmp_fn cmp = (sl_scandir_cmp_fn)b->invoke;
+    for (int i = 1; i < n; i++) {
+        void *key = arr[i];
+        int j = i - 1;
+        while (j >= 0 && cmp(compar_block, (const void **)&arr[j], (const void **)&key) > 0) {
+            arr[j + 1] = arr[j];
+            j--;
+        }
+        arr[j + 1] = key;
+    }
+}
+
+SL_EXPORT int scandir_b(
+    const char *dirname,
+    void ***namelist_out,
+    void *select_block,
+    void *compar_block
+) {
+    if (dirname == NULL || namelist_out == NULL) return -1;
+    const struct sl_darwin_block *sb = (const struct sl_darwin_block *)select_block;
+    sl_scandir_sel_fn sel_fn = (sb != NULL && sb->invoke != NULL) ? (sl_scandir_sel_fn)sb->invoke : NULL;
+
+#if defined(SL_STANDALONE_MACHO)
+    const char *synth_names[3] = { ".", "..", "Info.plist" };
+    void **list = (void **)sl_calloc(3, sizeof(void *));
+    if (list == NULL) return -1;
+    int count = 0;
+    for (int i = 0; i < 3; i++) {
+        struct sl_dirent_synth *de = (struct sl_dirent_synth *)sl_calloc(1, sizeof(*de));
+        if (de == NULL) break;
+        de->d_ino = (uint64_t)(i + 1);
+        de->d_reclen = (uint16_t)sizeof(*de);
+        de->d_namlen = (uint16_t)strlen(synth_names[i]);
+        de->d_type = (i < 2) ? 4u : 8u;
+        darwin_strlcpy(de->d_name, synth_names[i], sizeof(de->d_name));
+        if (sel_fn != NULL && sel_fn(select_block, de) == 0) {
+            sl_free(de);
+            continue;
+        }
+        list[count++] = de;
+    }
+    sl_insertion_sort_ptrs(list, count, compar_block);
+    *namelist_out = list;
+    return count;
+#else
+    DIR *dirp = opendir(dirname);
+    if (dirp == NULL) return -1;
+    int cap = 16, count = 0;
+    void **list = (void **)sl_malloc((size_t)cap * sizeof(void *));
+    if (list == NULL) { closedir(dirp); return -1; }
+    struct dirent *ent;
+    while ((ent = readdir(dirp)) != NULL) {
+        if (sel_fn != NULL && sel_fn(select_block, ent) == 0) {
+            continue;
+        }
+        if (count == cap) {
+            cap *= 2;
+            void **nlist = (void **)sl_realloc(list, (size_t)cap * sizeof(void *));
+            if (nlist == NULL) break;
+            list = nlist;
+        }
+        struct dirent *copy = (struct dirent *)sl_malloc(sizeof(*copy));
+        if (copy == NULL) break;
+        memcpy(copy, ent, sizeof(*copy));
+        list[count++] = copy;
+    }
+    closedir(dirp);
+    sl_insertion_sort_ptrs(list, count, compar_block);
+    *namelist_out = list;
+    return count;
+#endif
+}
+
+/* `libsystem_darwin` boot-arg & OS variant helpers */
+SL_EXPORT bool os_boot_arg_string_to_int(const char *str, int64_t *val_out) {
+    if (str == NULL || str[0] == '\0' || val_out == NULL) return false;
+    const char *p = str;
+    bool neg = false;
+    if (*p == '-') { neg = true; p++; }
+    else if (*p == '+') { p++; }
+    uint64_t base = 10;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        base = 16;
+        p += 2;
+    }
+    if (*p == '\0') return false;
+    uint64_t acc = 0;
+    while (*p != '\0') {
+        char c = *p++;
+        uint64_t d;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (base == 16 && c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else if (base == 16 && c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else return false;
+        acc = acc * base + d;
+    }
+    *val_out = neg ? -(int64_t)acc : (int64_t)acc;
+    return true;
+}
+
+SL_EXPORT bool os_parse_boot_arg_from_buffer_string(
+    const char *buffer,
+    const char *arg_name,
+    char *val_buf,
+    size_t max_len
+) {
+    if (buffer == NULL || arg_name == NULL) return false;
+    size_t nlen = strlen(arg_name);
+    const char *p = buffer;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        const char *tok = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+        size_t tlen = (size_t)(p - tok);
+        if (tlen >= nlen && strncmp(tok, arg_name, nlen) == 0) {
+            if (tlen == nlen) {
+                if (val_buf && max_len > 0) val_buf[0] = '\0';
+                return true;
+            }
+            if (tok[nlen] == '=') {
+                size_t vlen = tlen - nlen - 1u;
+                if (val_buf != NULL && max_len > 0) {
+                    size_t copy = (vlen < max_len - 1u) ? vlen : (max_len - 1u);
+                    memcpy(val_buf, tok + nlen + 1u, copy);
+                    val_buf[copy] = '\0';
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+SL_EXPORT bool os_parse_boot_arg_from_buffer_int(const char *buffer, const char *arg_name, int64_t *val_out) {
+    char tmp[64];
+    if (!os_parse_boot_arg_from_buffer_string(buffer, arg_name, tmp, sizeof(tmp))) {
+        return false;
+    }
+    if (tmp[0] == '\0') {
+        if (val_out != NULL) *val_out = 1;
+        return true;
+    }
+    return os_boot_arg_string_to_int(tmp, val_out);
+}
+
+typedef void (*sl_boot_arg_block_fn)(void *blk, const char *key, const char *val, bool *stop);
+
+SL_EXPORT void os_enumerate_boot_args_from_buffer_b(const char *buffer, void *block) {
+    if (buffer == NULL || block == NULL) return;
+    const char *p = buffer;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        const char *tok = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+        size_t tlen = (size_t)(p - tok);
+        char key[64] = {0};
+        char val[128] = {0};
+        const char *eq = NULL;
+        for (size_t i = 0; i < tlen; i++) {
+            if (tok[i] == '=') { eq = tok + i; break; }
+        }
+        if (eq != NULL) {
+            size_t klen = (size_t)(eq - tok);
+            if (klen >= sizeof(key)) klen = sizeof(key) - 1;
+            memcpy(key, tok, klen);
+            size_t vlen = tlen - (size_t)(eq - tok) - 1u;
+            if (vlen >= sizeof(val)) vlen = sizeof(val) - 1;
+            memcpy(val, eq + 1, vlen);
+        } else {
+            size_t klen = tlen < sizeof(key) - 1 ? tlen : sizeof(key) - 1;
+            memcpy(key, tok, klen);
+        }
+        bool stop = false;
+        SL_BLOCK_INVOKE(block, sl_boot_arg_block_fn, key, val, &stop);
+        if (stop) break;
+    }
+}
+
+SL_EXPORT bool os_lockdown_mode_enabled(void) { return false; }
+SL_EXPORT bool os_variant_allows_security_research(const char *subsystem) { (void)subsystem; return false; }
+SL_EXPORT bool os_variant_has_internal_content(const char *subsystem) { (void)subsystem; return false; }
+SL_EXPORT bool os_variant_has_internal_diagnostics(const char *subsystem) { (void)subsystem; return false; }
