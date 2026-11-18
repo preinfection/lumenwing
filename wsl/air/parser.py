@@ -318,6 +318,66 @@ def assemble_air_bitcode(llvm_ir_text: str, *, wrap_darwin: bool = True) -> byte
     return wrap_darwin_bitcode(bc) if wrap_darwin else bc
 
 
+def _inline_and_sroa_air_ir(ir_text: str) -> str:
+    """Inline helper functions and run SROA on struct `alloca`s via `opt-20`."""
+    defs = re.findall(r'^define\s+[^\n]*?@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*\(', ir_text, flags=re.M)
+    fn_names = [a or b for a, b in defs]
+    non_aux_fns = [n for n in fn_names if 'air.static_init' not in n and '_stitching_traits_impl' not in n and '_GLOBAL__sub_I_' not in n]
+    has_struct_alloca = 'alloca %' in ir_text or 'alloca {' in ir_text
+    if len(non_aux_fns) <= 1 and not has_struct_alloca:
+        return ir_text
+
+    try:
+        opt_bin = _find_llvm_tool('opt')
+    except RuntimeError:
+        return ir_text
+
+    # Find entry-point symbols referenced by `!air.vertex` / `!air.fragment` / `!air.kernel` / `!air.visible`
+    ep_syms: set[str] = set()
+    if re.search(r'^!air\.(?:vertex|fragment|kernel|visible)\s*=', ir_text, flags=re.M):
+        for m_md in re.finditer(r'^!\d+\s*=\s*!\{\s*ptr\s+@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*,', ir_text, flags=re.M):
+            ep_syms.add(m_md.group(1) or m_md.group(2))
+
+    orig_triple_m = re.search(r'^target triple = "([^"]*)"', ir_text, flags=re.M)
+    orig_triple = orig_triple_m.group(1) if orig_triple_m else ''
+    rewritten = re.sub(r'^target triple = ".*"', 'target triple = "aarch64-apple-macosx14.0.0"', ir_text, flags=re.M)
+
+    def _mark_alwaysinline(m: re.Match[str]) -> str:
+        line = m.group(0)
+        if 'air.static_init' in line or '_stitching_traits_impl' in line or '_GLOBAL__sub_I_' in line:
+            return line
+        m_sym = re.search(r'@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*\(', line)
+        if not m_sym:
+            return line
+        sym = m_sym.group(1) or m_sym.group(2)
+        is_internal = bool(re.match(r'^define\s+(?:internal|linkonce_odr|private)\b', line))
+        if not is_internal and (not ep_syms or sym in ep_syms):
+            return line
+        line = re.sub(r'\b(?:noinline|optnone|alwaysinline|inlinehint)\b', '', line)
+        if re.search(r'#\d+', line):
+            return re.sub(r'(#\d+)', r'alwaysinline \1', line, count=1)
+        return re.sub(r'\s*\{$', ' alwaysinline {', line)
+
+    while True:
+        nxt = re.sub(r'^(attributes #\d+ = \{[^}]*?)\b(?:noinline|optnone|alwaysinline|inlinehint)\b', r'\1', rewritten, flags=re.M)
+        if nxt == rewritten:
+            break
+        rewritten = nxt
+    rewritten = re.sub(r'^define\b[^\n]*\{', _mark_alwaysinline, rewritten, flags=re.M)
+
+    proc = subprocess.run(
+        [opt_bin, '-S', '-passes=always-inline,function(sroa)'],
+        input=rewritten.encode('utf-8'),
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return ir_text
+    out = proc.stdout.decode('utf-8', 'replace')
+    if orig_triple:
+        out = re.sub(r'^target triple = ".*"', f'target triple = "{orig_triple}"', out, flags=re.M)
+    return out
+
+
 def disassemble_air_bitcode(bitcode_bytes: bytes) -> str:
     """Disassemble AIR bitcode (`.air` / `.bc` / Darwin-wrapped) into LLVM-IR text."""
     unwrapped = unwrap_bitcode(bitcode_bytes)
@@ -330,7 +390,7 @@ def disassemble_air_bitcode(bitcode_bytes: bytes) -> str:
         for payload in (unwrapped, bitcode_bytes):
             proc = subprocess.run([llvm_dis, '-o', '-'], input=payload, capture_output=True)
             if proc.returncode == 0:
-                return proc.stdout.decode('utf-8', 'replace')
+                return _inline_and_sroa_air_ir(proc.stdout.decode('utf-8', 'replace'))
         err = proc.stderr.decode('utf-8', 'replace').strip()
         raise ValueError(f'llvm-dis failed on AIR bitcode: {err}')
 
@@ -748,6 +808,14 @@ def _parse_air_inputs(raw_inputs: Any) -> list[AIRInputBinding]:
         param_idx = int(entry[0]) if isinstance(entry[0], int) else len(inputs)
         raw_kind = str(entry[1]) if isinstance(entry[1], str) else ''
         kind = raw_kind[4:] if raw_kind.startswith('air.') else raw_kind
+        if 'air.buffer' in entry:
+            kind = 'buffer'
+        elif 'air.texture' in entry:
+            kind = 'texture'
+        elif 'air.sampler' in entry:
+            kind = 'sampler'
+        elif 'air.threadgroup' in entry:
+            kind = 'threadgroup'
 
         loc_idx = 0
         addr_space = 0

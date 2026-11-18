@@ -391,9 +391,17 @@ def _infer_texture_shape(arg_type_name: str, fn: AIRFunction, param_ssa: str) ->
     else:
         dim = DIM_2D
 
-    # Cross-check intrinsic calls using `param_ssa` in case metadata omitted `arg_type_name`
+    # Cross-check intrinsic calls using `param_ssa` (and `extractvalue` aliases) in case metadata omitted `arg_type_name`
+    derived_ssas = {param_ssa}
+    for blk in fn.blocks:
+        for inst in blk.instructions:
+            if inst.opcode == 'extractvalue' and inst.result:
+                for d in list(derived_ssas):
+                    if re.search(re.escape(d) + r'(?![A-Za-z0-9_.$])', inst.text):
+                        derived_ssas.add(inst.result)
+
     pat = re.compile(r'@air\.(?:sample|read|write|gather|get_\w+|is_null)_(?:texture|depth)_([A-Za-z0-9_]+?)(?:\.|\()')
-    ssa_pat = re.compile(re.escape(param_ssa) + r'(?![A-Za-z0-9_.$])')
+    ssa_pat = re.compile('(?:' + '|'.join(re.escape(d) for d in derived_ssas) + r')(?![A-Za-z0-9_.$])')
     for blk in fn.blocks:
         for inst in blk.instructions:
             if inst.opcode == 'call' and ssa_pat.search(inst.text):
@@ -812,6 +820,7 @@ class _AIRFunctionTranslator:
 
         inputs_by_param = {inp.param_index: inp for inp in self.ep.inputs}
         used_bindings: set[int] = set()
+        builtin_in_vars: dict[int, int] = {}
 
         for param in self.fn.params:
             inp = inputs_by_param.get(param.index)
@@ -826,7 +835,9 @@ class _AIRFunctionTranslator:
                         location_index=param.index,
                     )
 
-            if inp.kind in ('buffer', 'indirect_buffer', 'argument_buffer'):
+            if inp.kind in ('buffer', 'indirect_buffer', 'argument_buffer') or (
+                inp.kind == 'function_constant' and param.type_str.startswith('ptr')
+            ):
                 bind_idx = inp.location_index
                 while bind_idx in used_bindings:
                     bind_idx += 1
@@ -928,6 +939,10 @@ class _AIRFunctionTranslator:
                         var_id=var_id, sampled_img_ty=sampled_img_ty, raw_img_ty=img_ty,
                         dim=dim, arrayed=arrayed, depth=is_depth, sampled=1,
                     )
+                if not param.type_str.startswith('ptr'):
+                    t_param_desc = self.lower_type(param.type_str)
+                    self.ssa_values[param.name] = self.spv.const_null(t_param_desc.spv_id)
+                    self.ssa_types[param.name] = t_param_desc
                 self.descriptor_specs.append(
                     DescriptorBindingSpec(
                         stage=self.stage,
@@ -984,8 +999,12 @@ class _AIRFunctionTranslator:
                     self.ssa_values[param.name] = self.spv.const_null(target_desc.spv_id)
                     self.ssa_types[param.name] = target_desc
                 else:
-                    var_id = self.spv.global_variable(SC_INPUT, u32_desc.spv_id, name=inp.arg_name or inp.kind, builtin=builtin_code)
-                    self.interface_ids.append(var_id)
+                    if builtin_code in builtin_in_vars:
+                        var_id = builtin_in_vars[builtin_code]
+                    else:
+                        var_id = self.spv.global_variable(SC_INPUT, u32_desc.spv_id, name=inp.arg_name or inp.kind, builtin=builtin_code)
+                        self.interface_ids.append(var_id)
+                        builtin_in_vars[builtin_code] = var_id
                     val_id = self.spv.emit_result(entry_block, OP_LOAD, u32_desc.spv_id, var_id)
                     self.ssa_values[param.name] = val_id
                     self.ssa_types[param.name] = target_desc
@@ -1042,6 +1061,11 @@ class _AIRFunctionTranslator:
                         SC_STORAGE_BUFFER, block_struct_id, name='stage_in_buf', descriptor_set=self.desc_set, binding=bind_idx
                     )
                     self.word_buf_chains[param.name] = (var_id, self.spv.const_u32(0), 'i8')
+                elif self.stage == 'compute':
+                    # GLCompute forbids Location-decorated SC_INPUT variables: synthesize neutral/spec value
+                    p_desc = self.lower_type(param.type_str)
+                    self.ssa_values[param.name] = self.spv.const_null(p_desc.spv_id)
+                    self.ssa_types[param.name] = p_desc
                 else:
                     p_desc = self.lower_type(param.type_str)
                     is_int_or_bool_in_frag = self.stage == 'fragment' and (
@@ -1147,6 +1171,11 @@ class _AIRFunctionTranslator:
                     self.word_buf_chains[param.name] = (var_id, self.spv.const_u32(0), 'i8')
                     self.ssa_values[param.name] = self.spv.const_u32(0)
                     self.ssa_types[param.name] = self.lower_type(param.type_str)
+                elif self.stage == 'compute':
+                    # GLCompute forbids Location-decorated SC_INPUT variables: synthesize neutral/spec value
+                    p_desc = self.lower_type(param.type_str)
+                    self.ssa_values[param.name] = self.spv.const_null(p_desc.spv_id)
+                    self.ssa_types[param.name] = p_desc
                 else:
                     p_desc = self.lower_type(param.type_str)
                     self.ssa_values[param.name] = self.spv.const_null(p_desc.spv_id)
@@ -1261,17 +1290,30 @@ class _AIRFunctionTranslator:
                             return True
         return False
 
+    def _derived_texture_ssas(self, param_ssa: str) -> set[str]:
+        derived = {param_ssa}
+        for blk in self.fn.blocks:
+            for inst in blk.instructions:
+                if inst.opcode == 'extractvalue' and inst.result:
+                    for d in list(derived):
+                        if re.search(re.escape(d) + r'(?![A-Za-z0-9_.$])', inst.text):
+                            derived.add(inst.result)
+        return derived
+
     def _texture_has_writes(self, param_ssa: str) -> bool:
-        pat = re.compile(re.escape(param_ssa) + r'(?![A-Za-z0-9_.$])')
+        derived = self._derived_texture_ssas(param_ssa)
+        pat = re.compile('(?:' + '|'.join(re.escape(d) for d in derived) + r')(?![A-Za-z0-9_.$])')
         return any(
             '@air.write_texture_' in inst.text and pat.search(inst.text)
             for blk in self.fn.blocks for inst in blk.instructions
         )
 
     def _texture_has_reads(self, param_ssa: str) -> bool:
-        pat = re.compile(re.escape(param_ssa) + r'(?![A-Za-z0-9_.$])')
+        derived = self._derived_texture_ssas(param_ssa)
+        pat = re.compile('(?:' + '|'.join(re.escape(d) for d in derived) + r')(?![A-Za-z0-9_.$])')
         return any(
-            ('@air.read_texture_' in inst.text or '@air.sample_texture_' in inst.text) and pat.search(inst.text)
+            ('@air.read_texture_' in inst.text or '@air.sample_texture_' in inst.text or '@air.gather_' in inst.text)
+            and pat.search(inst.text)
             for blk in self.fn.blocks for inst in blk.instructions
         )
 
@@ -1345,13 +1387,13 @@ class _AIRFunctionTranslator:
 
         raise UnsupportedAIRFeatureError(f'Cannot resolve AIR value {tok!r} of type {expected_type.kind}')
 
-    # -- CFG Analysis (Post-Dominators & Loop Headers for Structured SPIR-V) -
+    # -- CFG Normalization, RPO Ordering, & Structured Merge Analysis -------
 
-    def _analyze_cfg(self) -> tuple[dict[str, int], dict[str, tuple[str, str]], dict[str, str]]:
-        """Return `(block_order, loop_headers[hdr -> (merge, continue)], selection_merges[blk -> merge])`."""
-        order = {b.label: idx for idx, b in enumerate(self.fn.blocks)}
-        succs: dict[str, list[str]] = {b.label: [] for b in self.fn.blocks}
-        for b in self.fn.blocks:
+    @staticmethod
+    def _extract_block_succs(blocks: Sequence[AIRBasicBlock]) -> dict[str, list[str]]:
+        known = {b.label for b in blocks}
+        succs: dict[str, list[str]] = {b.label: [] for b in blocks}
+        for b in blocks:
             if not b.instructions:
                 continue
             last = b.instructions[-1]
@@ -1359,19 +1401,51 @@ class _AIRFunctionTranslator:
                 rest = last.text[2:].strip()
                 if rest.startswith('label '):
                     lbl = rest.split('%', 1)[1].strip().strip('"')
-                    if lbl in order:
+                    if lbl in known:
                         succs[b.label].append(lbl)
                 else:
                     m = re.match(r'^i1\s+[^,]+,\s*label\s+%("?[^,"]+"?),\s*label\s+%("?[^,"]+"?)$', rest)
                     if m:
                         for g in (m.group(1).strip('"'), m.group(2).strip('"')):
-                            if g in order and g not in succs[b.label]:
+                            if g in known and g not in succs[b.label]:
                                 succs[b.label].append(g)
             elif last.opcode == 'switch':
                 for m_lbl in re.finditer(r'label\s+%("?[^,"\s\]]+"?)', last.text):
                     lbl = m_lbl.group(1).strip('"')
-                    if lbl in order and lbl not in succs[b.label]:
+                    if lbl in known and lbl not in succs[b.label]:
                         succs[b.label].append(lbl)
+        return succs
+
+    def _order_blocks_rpo(self) -> list[AIRBasicBlock]:
+        """Order reachable basic blocks in Reverse Post-Order so dominators precede dominated blocks."""
+        orig = list(self.fn.blocks)
+        if len(orig) <= 1:
+            return orig
+        by_lbl = {b.label: b for b in orig}
+        succs = self._extract_block_succs(orig)
+        visited: set[str] = set()
+        post_order: list[str] = []
+        stack: list[tuple[str, int]] = [(orig[0].label, 0)]
+        visited.add(orig[0].label)
+        while stack:
+            lbl, idx = stack[-1]
+            dsts = succs.get(lbl, [])
+            if idx < len(dsts):
+                stack[-1] = (lbl, idx + 1)
+                nxt = dsts[idx]
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append((nxt, 0))
+            else:
+                stack.pop()
+                post_order.append(lbl)
+        post_order.reverse()
+        return [by_lbl[lbl] for lbl in post_order]
+
+    def _analyze_cfg(self, blocks: Sequence[AIRBasicBlock]) -> tuple[dict[str, int], dict[str, tuple[str, str]], dict[str, str]]:
+        """Return `(block_order, loop_headers[hdr -> (merge, continue)], selection_merges[blk -> merge])`."""
+        order = {b.label: idx for idx, b in enumerate(blocks)}
+        succs = self._extract_block_succs(blocks)
 
         # Identify back-edges `src -> hdr` where `order[src] >= order[hdr]`
         back_latches: dict[str, list[str]] = {}
@@ -1381,13 +1455,14 @@ class _AIRFunctionTranslator:
                     back_latches.setdefault(dst, []).append(src)
 
         loop_headers: dict[str, tuple[str, str]] = {}
+        loop_bounds: list[tuple[int, int]] = []
         for hdr, latches in back_latches.items():
             max_latch_idx = max(order[l] for l in latches)
+            loop_bounds.append((order[hdr], max_latch_idx))
             cont_lbl = min(latches, key=lambda l: order[l])
-            # Find first block reachable from loop with index > max_latch_idx
             exit_candidates = [
                 dst
-                for b in self.fn.blocks[order[hdr]:max_latch_idx + 1]
+                for b in blocks[order[hdr]:max_latch_idx + 1]
                 for dst in succs[b.label]
                 if order[dst] > max_latch_idx
             ]
@@ -1397,7 +1472,7 @@ class _AIRFunctionTranslator:
 
         # Forward DAG reachability for selection merge post-dominator lookup
         fwd_reach: dict[str, set[str]] = {}
-        for b in reversed(self.fn.blocks):
+        for b in reversed(blocks):
             rset = {b.label}
             for dst in succs[b.label]:
                 if order[dst] > order[b.label]:
@@ -1405,22 +1480,192 @@ class _AIRFunctionTranslator:
             fwd_reach[b.label] = rset
 
         selection_merges: dict[str, str] = {}
-        for b in self.fn.blocks:
+        for b in blocks:
             if b.label in loop_headers or len(succs[b.label]) < 2:
                 continue
-            fwd_succs = [d for d in succs[b.label] if order[d] > order[b.label]]
-            if len(fwd_succs) >= 2:
-                common = set(fwd_reach[fwd_succs[0]])
-                for d in fwd_succs[1:]:
+            b_idx = order[b.label]
+            # Loop latch blocks (which have a back-edge to an enclosing loop header) must NOT emit OpSelectionMerge
+            if any(order[d] <= b_idx for d in succs[b.label]):
+                continue
+            # Find innermost enclosing loop `[lo .. hi]`, if any: selection merges must stay `<= hi`
+            enclosing = [(lo, hi) for lo, hi in loop_bounds if lo <= b_idx <= hi]
+            max_allowed_idx = min(hi for _, hi in enclosing) if enclosing else len(blocks)
+
+            fwd_succs = [d for d in succs[b.label] if order[d] > b_idx]
+            in_bound_succs = [d for d in fwd_succs if order[d] <= max_allowed_idx]
+            if len(in_bound_succs) >= 2:
+                common = {x for x in fwd_reach[in_bound_succs[0]] if order[x] <= max_allowed_idx}
+                for d in in_bound_succs[1:]:
                     common &= fwd_reach[d]
                 if common:
                     selection_merges[b.label] = min(common, key=lambda l: order[l])
                     continue
-            # Fallback if one branch returns/discards/exits early: pick highest-index forward successor
-            if fwd_succs:
-                selection_merges[b.label] = max(fwd_succs, key=lambda l: order[l])
+            if in_bound_succs:
+                continuing = [d for d in in_bound_succs if succs.get(d)]
+                if len(continuing) == 1:
+                    selection_merges[b.label] = continuing[0]
+                else:
+                    selection_merges[b.label] = max(in_bound_succs, key=lambda l: order[l])
 
         return order, loop_headers, selection_merges
+
+    def _split_conditional_loop_headers(self, blocks: list[AIRBasicBlock]) -> list[AIRBasicBlock]:
+        """Split any loop header whose conditional branch does not target its loop merge or continue block."""
+        order, loop_headers, _ = self._analyze_cfg(blocks)
+        succs = self._extract_block_succs(blocks)
+        out: list[AIRBasicBlock] = []
+        for b in blocks:
+            if b.label in loop_headers and len(succs.get(b.label, [])) >= 2:
+                m_lbl, c_lbl = loop_headers[b.label]
+                b_succs = succs[b.label]
+                if m_lbl not in b_succs and c_lbl not in b_succs:
+                    phis = [i for i in b.instructions if i.opcode == 'phi']
+                    rest = [i for i in b.instructions if i.opcode != 'phi']
+                    body_lbl = f'{b.label}_lbody'
+                    br_txt = f'br label %{body_lbl}'
+                    hdr_blk = AIRBasicBlock(
+                        label=b.label,
+                        instructions=phis + [AIRInstruction(opcode='br', result=None, raw=br_txt, text=br_txt)],
+                    )
+                    # Rewrite any `phi` in immediate successors referencing `%b.label` -> `%body_lbl`
+                    by_lbl = {x.label: x for x in blocks}
+                    pred_pat = re.compile(r',\s*%"?' + re.escape(b.label) + r'"?\s*\]')
+                    for s_lbl in b_succs:
+                        s_blk = by_lbl.get(s_lbl)
+                        if s_blk:
+                            for idx_i, s_inst in enumerate(s_blk.instructions):
+                                if s_inst.opcode == 'phi':
+                                    nt = pred_pat.sub(f', %{body_lbl} ]', s_inst.text)
+                                    if nt != s_inst.text:
+                                        s_blk.instructions[idx_i] = AIRInstruction(opcode='phi', result=s_inst.result, raw=nt, text=nt)
+                    body_blk = AIRBasicBlock(label=body_lbl, instructions=rest)
+                    out.append(hdr_blk)
+                    out.append(body_blk)
+                    continue
+            out.append(b)
+        return out
+
+    def _split_shared_selection_merges(self, blocks: list[AIRBasicBlock]) -> list[AIRBasicBlock]:
+        """Insert trampoline merge blocks so every loop/selection construct has a unique, properly nested merge."""
+        tramp_counter = 0
+        phi_counter = 0
+        for _ in range(48):
+            order, loop_headers, selection_merges = self._analyze_cfg(blocks)
+            succs = self._extract_block_succs(blocks)
+            # Loop Continue Targets cannot simultaneously serve as inner OpSelectionMerge targets
+            claimed: set[str] = {c for _m, c in loop_headers.values()}
+            split_done = False
+
+            # Process ALL structured headers (both loop headers and selection headers) outermost-first!
+            for b in blocks:
+                is_loop_hdr = b.label in loop_headers
+                is_sel_hdr = b.label in selection_merges
+                if not is_loop_hdr and not is_sel_hdr:
+                    continue
+                m = loop_headers[b.label][0] if is_loop_hdr else selection_merges[b.label]
+                if m not in claimed:
+                    claimed.add(m)
+                    continue
+
+                m_idx = order[m]
+                if is_loop_hdr:
+                    # Rewrite exits to `m` from inside this loop `[order[b] .. m_idx - 1]` dominated by `b`
+                    reach_without_b: set[str] = set()
+                else:
+                    reach_without_b = set()
+                if blocks[0].label != b.label:
+                    reach_without_b.add(blocks[0].label)
+                    q0 = [blocks[0].label]
+                    while q0:
+                        c0 = q0.pop()
+                        for d0 in succs.get(c0, []):
+                            if d0 != b.label and d0 not in reach_without_b:
+                                reach_without_b.add(d0)
+                                q0.append(d0)
+
+                sub_region: set[str] = {b.label}
+                queue = [b.label]
+                while queue:
+                    cur = queue.pop()
+                    for dst in succs.get(cur, []):
+                        if order[b.label] < order[dst] < m_idx and dst not in sub_region and dst not in reach_without_b:
+                            sub_region.add(dst)
+                            queue.append(dst)
+
+                tramp_lbl = f'{m}_tr{tramp_counter}'
+                tramp_counter += 1
+                tramp_insts: list[AIRInstruction] = []
+
+                # Rewrite terminators inside `sub_region` jumping to `m` -> `tramp_lbl`
+                lbl_pat = re.compile(r'label\s+%"?' + re.escape(m) + r'"?(?=$|[\s,\]])')
+                by_lbl = {blk.label: blk for blk in blocks}
+                rewritten_any = False
+                for s_lbl in sub_region:
+                    s_blk = by_lbl[s_lbl]
+                    if s_blk.instructions:
+                        last_i = s_blk.instructions[-1]
+                        new_txt, n_rep = lbl_pat.subn(f'label %{tramp_lbl}', last_i.text)
+                        if n_rep > 0:
+                            s_blk.instructions[-1] = AIRInstruction(
+                                opcode=last_i.opcode, result=last_i.result, raw=new_txt, text=new_txt
+                            )
+                            rewritten_any = True
+
+                if not rewritten_any:
+                    claimed.add(m)
+                    continue
+
+                # Partition `phi` incoming arms on `m` between `sub_region` and outside predecessors
+                m_blk = by_lbl[m]
+                new_m_insts: list[AIRInstruction] = []
+                for inst in m_blk.instructions:
+                    if inst.opcode == 'phi' and inst.result:
+                        body = re.sub(r'^(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+', '', inst.text[3:].strip())
+                        fb = body.find('[')
+                        ty_s = body[:fb].strip()
+                        _, pairs = self._parse_phi_instruction(inst.text)
+                        in_sub = [(v, p) for v, p in pairs if p in sub_region]
+                        out_sub = [(v, p) for v, p in pairs if p not in sub_region]
+                        if in_sub and out_sub:
+                            tr_ssa = f'%_trphi_{phi_counter}'
+                            phi_counter += 1
+                            tr_txt = f'phi {ty_s} ' + ', '.join(f'[ {v}, %{p} ]' for v, p in in_sub)
+                            tramp_insts.append(AIRInstruction(opcode='phi', result=tr_ssa, raw=tr_txt, text=tr_txt))
+                            m_arms = out_sub + [(tr_ssa, tramp_lbl)]
+                            m_txt = f'phi {ty_s} ' + ', '.join(f'[ {v}, %{p} ]' for v, p in m_arms)
+                            new_m_insts.append(AIRInstruction(opcode='phi', result=inst.result, raw=m_txt, text=m_txt))
+                            continue
+                        if in_sub and not out_sub:
+                            tramp_insts.append(inst)
+                            continue
+                    new_m_insts.append(inst)
+                m_blk.instructions = new_m_insts
+
+                br_txt = f'br label %{m}'
+                tramp_insts.append(AIRInstruction(opcode='br', result=None, raw=br_txt, text=br_txt))
+                tramp_blk = AIRBasicBlock(label=tramp_lbl, instructions=tramp_insts)
+                blocks.insert(m_idx, tramp_blk)
+                split_done = True
+                break
+
+            if not split_done:
+                break
+        return blocks
+
+    def _propagate_ptr_aliases(self, ptr_aliases: list[tuple[str, str]]) -> None:
+        changed = True
+        while changed:
+            changed = False
+            for dst_ssa, src_ssa in ptr_aliases:
+                if src_ssa in self.word_buf_chains and dst_ssa not in self.word_buf_chains:
+                    self.word_buf_chains[dst_ssa] = self.word_buf_chains[src_ssa]
+                    changed = True
+                if src_ssa in self.ptr_chains and dst_ssa not in self.ptr_chains:
+                    self.ptr_chains[dst_ssa] = self.ptr_chains[src_ssa]
+                    changed = True
+                if src_ssa in self.texture_vars and dst_ssa not in self.texture_vars:
+                    self.texture_vars[dst_ssa] = self.texture_vars[src_ssa]
+                    changed = True
 
     # -- Top-Level Function Translation -------------------------------------
 
@@ -1428,35 +1673,70 @@ class _AIRFunctionTranslator:
         if not self.fn.blocks:
             raise UnsupportedAIRFeatureError(f'AIR entry point {self.ep.name!r} is a declaration without a body')
 
+        blocks = self._split_shared_selection_merges(
+            self._split_conditional_loop_headers(self._order_blocks_rpo())
+        )
+        self.fn = AIRFunction(
+            name=self.fn.name,
+            return_type=self.fn.return_type,
+            params=self.fn.params,
+            blocks=blocks,
+            is_declaration=self.fn.is_declaration,
+            is_internal=self.fn.is_internal,
+        )
+
         void_id = self.spv.type_void()
         spv_fn = self.spv.new_function(void_id, name='main')
         self.spv_fn = spv_fn
 
         block_map: dict[str, SPIRVBasicBlockBuilder] = {}
-        for air_blk in self.fn.blocks:
+        for air_blk in blocks:
             block_map[air_blk.label] = spv_fn.new_block(f'bb_{air_blk.label}')
             self.cfg_preds[air_blk.label] = []
 
-        entry_spv_blk = block_map[self.fn.blocks[0].label]
+        entry_spv_blk = block_map[blocks[0].label]
         self._setup_interface_and_bindings(entry_spv_blk)
 
+        ptr_aliases: list[tuple[str, str]] = []
+        ptr_offset_phis: list[tuple[str, str, SPIRVBasicBlockBuilder, int, list[tuple[str, str]]]] = []
+
         # Pre-allocate SSA IDs for all `phi` instructions across all blocks so forward/back-edge uses resolve
-        for air_blk in self.fn.blocks:
+        for air_blk in blocks:
             spv_blk = block_map[air_blk.label]
             for inst in air_blk.instructions:
                 if inst.opcode == 'phi' and inst.result:
                     phi_ty, pairs = self._parse_phi_instruction(inst.text)
                     if phi_ty.kind == 'ptr':
-                        # Pointer phi not supported in Logical SPIR-V without VariablePointers
-                        raise UnsupportedAIRFeatureError(f'Pointer OpPhi requires VariablePointers: {inst.text!r}')
+                        non_undef = [(v, p) for v, p in pairs if v not in ('undef', 'poison', 'null', 'zeroinitializer')]
+                        if len(non_undef) == 1:
+                            ptr_aliases.append((inst.result, non_undef[0][0]))
+                            self.ssa_values[inst.result] = self.spv.const_u32(0)
+                            self.ssa_types[inst.result] = phi_ty
+                            continue
+                        if len(non_undef) >= 2:
+                            pid = self.spv.alloc_id(inst.result.lstrip('%'))
+                            self.ssa_values[inst.result] = pid
+                            self.ssa_types[inst.result] = phi_ty
+                            ptr_offset_phis.append((inst.result, air_blk.label, spv_blk, pid, pairs))
+                            continue
+                        self.ssa_values[inst.result] = self.spv.const_u32(0)
+                        self.ssa_types[inst.result] = phi_ty
+                        continue
                     pid = self.spv.alloc_id(inst.result.lstrip('%'))
                     self.ssa_values[inst.result] = pid
                     self.ssa_types[inst.result] = phi_ty
                     self.deferred_phis.append((air_blk.label, spv_blk, phi_ty, pid, pairs))
 
-        _order, loop_headers, selection_merges = self._analyze_cfg()
+        _order, loop_headers, selection_merges = self._analyze_cfg(blocks)
 
-        for air_blk in self.fn.blocks:
+        for air_blk in blocks:
+            self._propagate_ptr_aliases(ptr_aliases)
+            for res_ssa, _bl, _sb, pid, pairs in ptr_offset_phis:
+                if res_ssa not in self.word_buf_chains:
+                    for v_s, _p_s in pairs:
+                        if v_s in self.word_buf_chains:
+                            self.word_buf_chains[res_ssa] = (self.word_buf_chains[v_s][0], pid, 'i8')
+                            break
             spv_blk = block_map[air_blk.label]
             loop_info = loop_headers.get(air_blk.label)
             sel_merge = selection_merges.get(air_blk.label)
@@ -1466,12 +1746,30 @@ class _AIRFunctionTranslator:
                 if inst.opcode == 'phi':
                     continue
                 self._lower_instruction(inst, air_blk.label, spv_blk, block_map, loop_info, sel_merge)
+                if ptr_aliases:
+                    self._propagate_ptr_aliases(ptr_aliases)
             if not spv_blk.terminated:
                 spv_blk.emit_raw(OP_RETURN, is_terminator=True)
 
-        # Patch all deferred `OpPhi` nodes matching actual SPIR-V predecessor edges
+        # Patch pointer byte-offset `OpPhi` nodes
+        u32_ty = self.lower_type('i32')
+        for res_ssa, blk_lbl, spv_blk, pid, raw_pairs in ptr_offset_phis:
+            actual_preds = list(dict.fromkeys(self.cfg_preds.get(blk_lbl, [])))
+            val_by_pred = {pred_l: val_s for val_s, pred_l in raw_pairs}
+            encoded_pairs_p: list[tuple[int, int]] = []
+            for pred_l in actual_preds:
+                v_s = val_by_pred.get(pred_l, 'undef')
+                if v_s in self.word_buf_chains:
+                    off_id = self.word_buf_chains[v_s][1]
+                else:
+                    off_id = self.spv.const_u32(0)
+                encoded_pairs_p.append((off_id, block_map[pred_l].label_id))
+            if encoded_pairs_p:
+                spv_blk.emit_phi(u32_ty.spv_id, pid, encoded_pairs_p)
+
+        # Patch all deferred `OpPhi` nodes matching unique SPIR-V predecessor edges
         for blk_lbl, spv_blk, phi_ty, pid, raw_pairs in self.deferred_phis:
-            actual_preds = self.cfg_preds.get(blk_lbl, [])
+            actual_preds = list(dict.fromkeys(self.cfg_preds.get(blk_lbl, [])))
             val_by_pred = {pred_l: val_s for val_s, pred_l in raw_pairs}
             encoded_pairs: list[tuple[int, int]] = []
             for pred_l in actual_preds:
@@ -1678,7 +1976,10 @@ class _AIRFunctionTranslator:
             m_cbr = re.match(r'^i1\s+([^,]+),\s*label\s+%("?[^,"]+"?),\s*label\s+%("?[^,"]+"?)$', rest)
             if not m_cbr:
                 raise UnsupportedAIRFeatureError(f'Unsupported AIR branch syntax: {txt!r}')
-            cond_id = self.resolve_value(m_cbr.group(1), self.lower_type('i1'))
+            cond_tok = m_cbr.group(1).strip()
+            cond_id = self.resolve_value(cond_tok, self.lower_type('i1'))
+            if cond_tok in self.ssa_types and self.ssa_types[cond_tok].kind == 'int':
+                cond_id = self.spv.emit_result(blk, OP_I_NOT_EQUAL, self.spv.type_bool(), cond_id, self.spv.const_u32(0))
             t_lbl = m_cbr.group(2).strip('"')
             f_lbl = m_cbr.group(3).strip('"')
             if t_lbl == f_lbl:
@@ -1691,9 +1992,8 @@ class _AIRFunctionTranslator:
             if loop_info is not None:
                 m_lbl, c_lbl = loop_info
                 blk.emit_raw(OP_LOOP_MERGE, block_map[m_lbl].label_id, block_map[c_lbl].label_id, LOOP_CONTROL_NONE)
-            else:
-                merge_lbl = sel_merge or f_lbl
-                blk.emit_raw(OP_SELECTION_MERGE, block_map[merge_lbl].label_id, SELECTION_CONTROL_NONE)
+            elif sel_merge is not None:
+                blk.emit_raw(OP_SELECTION_MERGE, block_map[sel_merge].label_id, SELECTION_CONTROL_NONE)
             blk.emit_raw(
                 OP_BRANCH_CONDITIONAL,
                 cond_id,
@@ -2014,8 +2314,16 @@ class _AIRFunctionTranslator:
                 self.ssa_types[inst.result] = val_ty
                 return
             cond_id = self.resolve_value(cond_str, cond_ty)
-            if val_ty.kind == 'vec' and cond_ty.kind == 'bool':
-                vbool_ty = self.spv.type_vector(cond_ty.spv_id, val_ty.count)
+            actual_cond_ty = self.ssa_types.get(cond_str, cond_ty)
+            if actual_cond_ty.kind == 'int':
+                cond_id = self.spv.emit_result(blk, OP_I_NOT_EQUAL, self.spv.type_bool(), cond_id, self.spv.const_u32(0))
+                actual_cond_ty = self.lower_type('i1')
+            elif actual_cond_ty.kind == 'vec' and actual_cond_ty.elem and actual_cond_ty.elem.kind == 'int':
+                vbool_ty = self.spv.type_vector(self.spv.type_bool(), actual_cond_ty.count)
+                cond_id = self.spv.emit_result(blk, OP_I_NOT_EQUAL, vbool_ty, cond_id, self.spv.const_null(actual_cond_ty.spv_id))
+                actual_cond_ty = self.lower_type(f'<{actual_cond_ty.count} x i1>')
+            if val_ty.kind == 'vec' and actual_cond_ty.kind == 'bool':
+                vbool_ty = self.spv.type_vector(self.spv.type_bool(), val_ty.count)
                 cond_id = self.spv.emit_result(blk, OP_COMPOSITE_CONSTRUCT, vbool_ty, *([cond_id] * val_ty.count))
             t_id = self.resolve_value(t_str, val_ty)
             f_id = self.resolve_value(f_str, val_ty)
@@ -2133,6 +2441,8 @@ class _AIRFunctionTranslator:
             agg_id = self.resolve_value(agg_str, agg_ty)
             res_id = self.spv.emit_result(blk, OP_COMPOSITE_EXTRACT, cur_ty.spv_id, agg_id, *indices)
             assert inst.result is not None
+            if agg_str in self.texture_vars:
+                self.texture_vars[inst.result] = self.texture_vars[agg_str]
             self.ssa_values[inst.result] = res_id
             self.ssa_types[inst.result] = cur_ty
             return
@@ -2202,7 +2512,6 @@ class _AIRFunctionTranslator:
                         name=re.sub(r'[^A-Za-z0-9_]', '_', base_ptr_ssa.lstrip('@')),
                         initializer_id=self.spv.const_null(c_desc.spv_id),
                     )
-                    self.interface_ids.append(priv_var)
                     self.ptr_chains[base_ptr_ssa] = (6, priv_var, c_desc, ())
                 else:
                     raise UnsupportedAIRFeatureError(f'GEP on unknown pointer source {base_ptr_ssa!r} in {txt!r}')
@@ -2627,12 +2936,19 @@ class _AIRFunctionTranslator:
             self._lower_atomic_call(callee, args_raw, ret_prefix, inst.result, blk)
             return
 
-        # 3. Texture Null Check, Queries, Sample, Gather, Read, & Write
-        if callee.startswith('air.is_null_texture') or callee.startswith('air.is_null_depth'):
+        # 3. Texture Null Check, Null Handle, Queries, Sample, Gather, Read, & Write
+        if callee.startswith(('air.is_null_texture', 'air.is_null_depth')):
             assert inst.result is not None
             b_ty = self.lower_type('i1')
             self.ssa_values[inst.result] = self.spv.const_bool(False)
             self.ssa_types[inst.result] = b_ty
+            return
+
+        if callee.startswith(('air.get_null_texture', 'air.get_null_depth', 'air.get_read_sampler')):
+            if inst.result is not None:
+                r_ty = self.lower_type(ret_prefix)
+                self.ssa_values[inst.result] = self.spv.const_null(r_ty.spv_id)
+                self.ssa_types[inst.result] = r_ty
             return
 
         if callee.startswith(('air.sample_texture_', 'air.sample_depth_', 'air.gather_')):
@@ -2686,6 +3002,20 @@ class _AIRFunctionTranslator:
                     res_id = self.spv.emit_result(blk, OP_BITCAST, dst_ty.spv_id, tmp)
                 else:
                     res_id = self.spv.emit_result(blk, OP_CONVERT_F_TO_U, dst_ty.spv_id, src_id)
+            elif src_scalar == 'float' and dst_scalar == 'bool':
+                zero_f = self.spv.const_null(src_ty.spv_id)
+                res_id = self.spv.emit_result(blk, OP_F_ORD_NOT_EQUAL, dst_ty.spv_id, src_id, zero_f)
+            elif src_scalar == 'int' and dst_scalar == 'bool':
+                zero_i = self.spv.const_null(src_ty.spv_id)
+                res_id = self.spv.emit_result(blk, OP_I_NOT_EQUAL, dst_ty.spv_id, src_id, zero_i)
+            elif src_scalar == 'bool' and dst_scalar == 'float':
+                one_f = self.spv.const_composite(dst_ty.spv_id, [self.spv.const_f32(1.0)] * dst_ty.count) if dst_ty.kind == 'vec' else self.spv.const_f32(1.0)
+                zero_f = self.spv.const_null(dst_ty.spv_id)
+                res_id = self.spv.emit_result(blk, OP_SELECT, dst_ty.spv_id, src_id, one_f, zero_f)
+            elif src_scalar == 'bool' and dst_scalar == 'int':
+                one_i = self._splat_u32(1, dst_ty)
+                zero_i = self._splat_u32(0, dst_ty)
+                res_id = self.spv.emit_result(blk, OP_SELECT, dst_ty.spv_id, src_id, one_i, zero_i)
             else:
                 res_id = src_id
             assert inst.result is not None
@@ -2758,13 +3088,30 @@ class _AIRFunctionTranslator:
                 self.ssa_types[inst.result] = dst_ty
                 return
 
-        if callee.startswith(('air.popcount.', 'llvm.ctpop.', 'air.clz.', 'llvm.ctlz.', 'air.ctz.', 'llvm.cttz.', 'llvm.bitreverse.')):
+        if callee.startswith('air.rotate.'):
+            dst_ty = self.lower_type(ret_prefix)
+            t0, s0 = self._split_type_and_value(args_raw[0])
+            t1, s1 = self._split_type_and_value(args_raw[1])
+            v0 = self.resolve_value(s0, t0)
+            v1 = self.resolve_value(s1, t1)
+            mask31 = self._splat_u32(31, dst_ty)
+            sh_l = self.spv.emit_result(blk, OP_BITWISE_AND, dst_ty.spv_id, v1, mask31)
+            sh_r = self.spv.emit_result(blk, OP_BITWISE_AND, dst_ty.spv_id, self.spv.emit_result(blk, OP_I_SUB, dst_ty.spv_id, self._splat_u32(32, dst_ty), sh_l), mask31)
+            lo = self.spv.emit_result(blk, OP_SHIFT_LEFT_LOGICAL, dst_ty.spv_id, v0, sh_l)
+            hi = self.spv.emit_result(blk, OP_SHIFT_RIGHT_LOGICAL, dst_ty.spv_id, v0, sh_r)
+            res_id = self.spv.emit_result(blk, OP_BITWISE_OR, dst_ty.spv_id, lo, hi)
+            assert inst.result is not None
+            self.ssa_values[inst.result] = res_id
+            self.ssa_types[inst.result] = dst_ty
+            return
+
+        if callee.startswith(('air.popcount.', 'llvm.ctpop.', 'air.clz.', 'llvm.ctlz.', 'air.ctz.', 'llvm.cttz.', 'llvm.bitreverse.', 'air.reverse_bits.')):
             dst_ty = self.lower_type(ret_prefix)
             t0, s0 = self._split_type_and_value(args_raw[0])
             v0 = self.resolve_value(s0, t0)
             if 'popcount' in callee or 'ctpop' in callee:
                 res_id = self.spv.emit_result(blk, OP_BIT_COUNT, dst_ty.spv_id, v0)
-            elif 'bitreverse' in callee:
+            elif 'bitreverse' in callee or 'reverse_bits' in callee:
                 res_id = self.spv.emit_result(blk, OP_BIT_REVERSE, dst_ty.spv_id, v0)
             elif 'ctz' in callee or 'cttz' in callee:
                 res_id = self.spv.emit_glsl(blk, GLSL_FIND_ILSB, dst_ty.spv_id, v0)
@@ -2852,9 +3199,28 @@ class _AIRFunctionTranslator:
                         else:
                             coerced.append(aid)
                     res_id = self.spv.emit_glsl(blk, glsl_op, dst_ty.spv_id, *coerced)
-                elif glsl_op == GLSL_FMIX and dst_ty.kind == 'vec' and len(parsed_args) == 3 and parsed_args[2][0].kind == 'float':
-                    a_vec = self.spv.emit_result(blk, OP_COMPOSITE_CONSTRUCT, dst_ty.spv_id, *([arg_ids[2]] * dst_ty.count))
-                    res_id = self.spv.emit_glsl(blk, glsl_op, dst_ty.spv_id, arg_ids[0], arg_ids[1], a_vec)
+                elif glsl_op == GLSL_FMIX and len(parsed_args) == 3:
+                    t_ty = parsed_args[2][0]
+                    if t_ty.kind == 'float' and dst_ty.kind == 'vec':
+                        a_vec = self.spv.emit_result(blk, OP_COMPOSITE_CONSTRUCT, dst_ty.spv_id, *([arg_ids[2]] * dst_ty.count))
+                        res_id = self.spv.emit_glsl(blk, glsl_op, dst_ty.spv_id, arg_ids[0], arg_ids[1], a_vec)
+                    elif t_ty.kind in ('int', 'bool') or (t_ty.kind == 'vec' and t_ty.elem and t_ty.elem.kind in ('int', 'bool')):
+                        cond_id = arg_ids[2]
+                        if t_ty.kind == 'int':
+                            cond_id = self.spv.emit_result(blk, OP_I_NOT_EQUAL, self.spv.type_bool(), cond_id, self.spv.const_u32(0))
+                            if dst_ty.kind == 'vec':
+                                bvec_ty = self.spv.type_vector(self.spv.type_bool(), dst_ty.count)
+                                cond_id = self.spv.emit_result(blk, OP_COMPOSITE_CONSTRUCT, bvec_ty, *([cond_id] * dst_ty.count))
+                        elif t_ty.kind == 'bool' and dst_ty.kind == 'vec':
+                            bvec_ty = self.spv.type_vector(self.spv.type_bool(), dst_ty.count)
+                            cond_id = self.spv.emit_result(blk, OP_COMPOSITE_CONSTRUCT, bvec_ty, *([cond_id] * dst_ty.count))
+                        elif t_ty.kind == 'vec' and t_ty.elem and t_ty.elem.kind == 'int':
+                            bvec_ty = self.spv.type_vector(self.spv.type_bool(), dst_ty.count)
+                            zvec = self.spv.const_null(t_ty.spv_id)
+                            cond_id = self.spv.emit_result(blk, OP_I_NOT_EQUAL, bvec_ty, cond_id, zvec)
+                        res_id = self.spv.emit_result(blk, OP_SELECT, dst_ty.spv_id, cond_id, arg_ids[1], arg_ids[0])
+                    else:
+                        res_id = self.spv.emit_glsl(blk, glsl_op, dst_ty.spv_id, *arg_ids)
                 elif glsl_op == GLSL_FCLAMP and dst_ty.kind == 'vec' and len(parsed_args) == 3:
                     coerced = [
                         self.spv.emit_result(blk, OP_COMPOSITE_CONSTRUCT, dst_ty.spv_id, *([aid] * dst_ty.count))
@@ -2869,7 +3235,21 @@ class _AIRFunctionTranslator:
                 self.ssa_types[inst.result] = dst_ty
                 return
 
-        # 5b. Sincos & Norm Pack/Unpack Intrinsics
+        # 5b. Sincos, Sinpi/Cospi/Tanpi, & Norm Pack/Unpack Intrinsics
+        if callee.startswith(('air.sinpi.', 'air.fast_sinpi.', 'air.cospi.', 'air.fast_cospi.', 'air.tanpi.', 'air.fast_tanpi.')):
+            dst_ty = self.lower_type(ret_prefix)
+            x_ty, x_s = self._split_type_and_value(args_raw[0])
+            x_id = self.resolve_value(x_s, x_ty)
+            pi_s = self.spv.const_f32(3.141592653589793)
+            pi_id = self.spv.const_composite(dst_ty.spv_id, [pi_s] * dst_ty.count) if dst_ty.kind == 'vec' else pi_s
+            rad = self.spv.emit_result(blk, OP_F_MUL, dst_ty.spv_id, x_id, pi_id)
+            gop = GLSL_SIN if 'sinpi' in callee else (GLSL_COS if 'cospi' in callee else GLSL_TAN)
+            res_id = self.spv.emit_glsl(blk, gop, dst_ty.spv_id, rad)
+            assert inst.result is not None
+            self.ssa_values[inst.result] = res_id
+            self.ssa_types[inst.result] = dst_ty
+            return
+
         if callee.startswith(('air.fast_sincos.', 'air.sincos.')):
             dst_ty = self.lower_type(ret_prefix)
             x_ty, x_s = self._split_type_and_value(args_raw[0])
@@ -3010,9 +3390,9 @@ class _AIRFunctionTranslator:
         u32_ty = self.lower_type('i32')
         is_local = '.local.' in callee
         scope = self.spv.const_u32(SCOPE_WORKGROUP if is_local else SCOPE_DEVICE)
-        sem = self.spv.const_u32(
-            MEM_SEMANTICS_ACQUIRE_RELEASE | (MEM_SEMANTICS_WORKGROUP_MEMORY if is_local else MEM_SEMANTICS_UNIFORM_MEMORY)
-        )
+        mem_cls = MEM_SEMANTICS_WORKGROUP_MEMORY if is_local else MEM_SEMANTICS_UNIFORM_MEMORY
+        sem = self.spv.const_u32(MEM_SEMANTICS_ACQUIRE_RELEASE | mem_cls)
+        sem_relaxed = self.spv.const_u32(mem_cls)
 
         if ptr_ssa in self.word_buf_chains:
             base_var_id, byte_off, _ = self.word_buf_chains[ptr_ssa]
@@ -3023,7 +3403,7 @@ class _AIRFunctionTranslator:
             ac_id, _ = self._materialize_typed_access_chain(blk, ptr_ssa, u32_ty)
 
         if '.load.' in callee:
-            rid = self.spv.emit_result(blk, OP_ATOMIC_LOAD, u32_ty.spv_id, ac_id, scope, sem)
+            rid = self.spv.emit_result(blk, OP_ATOMIC_LOAD, u32_ty.spv_id, ac_id, scope, sem_relaxed)
             if res_ssa:
                 self.ssa_values[res_ssa] = rid
                 self.ssa_types[res_ssa] = u32_ty
@@ -3035,7 +3415,7 @@ class _AIRFunctionTranslator:
             val_id = self.spv.emit_result(blk, OP_BITCAST, u32_ty.spv_id, val_id)
 
         if '.store.' in callee:
-            blk.emit_raw(OP_ATOMIC_STORE, ac_id, scope, sem, val_id)
+            blk.emit_raw(OP_ATOMIC_STORE, ac_id, scope, sem_relaxed, val_id)
             return
 
         if '.cmpxchg.' in callee:
