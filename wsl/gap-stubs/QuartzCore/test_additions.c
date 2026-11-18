@@ -697,6 +697,417 @@ static int test_batch_stereo_remote_and_runtime(void) {
     return 1;
 }
 
+/* ============================================================================
+ * Suite 15: CACurrentMediaTime, Public CATransform3D & 4x4 Matrix Inverse
+ * ============================================================================ */
+static int test_public_transform3d_and_mediatime(void) {
+    double t0 = CACurrentMediaTime();
+    double t1 = CACurrentMediaTime();
+    CHECK(t0 > 0.0 && t1 >= t0, "CACurrentMediaTime monotonic positive");
+
+    CHECK(CATransform3DIsIdentity(CATransform3DIdentity), "CATransform3DIdentity is identity");
+    CATransform3D tr = CATransform3DMakeTranslation(12.0, -7.5, 4.0);
+    CHECK(!CATransform3DIsIdentity(tr), "translation is not identity");
+    CATransform3D sc = CATransform3DMakeScale(2.5, 0.5, 3.0);
+    CATransform3D rot = CATransform3DMakeRotation(0.7, 1.0, 2.0, -1.0);
+    CATransform3D comp = CATransform3DConcat(CATransform3DConcat(tr, sc), rot);
+
+    CATransform3D inv = CATransform3DInvert(comp);
+    CATransform3D prod1 = CATransform3DConcat(comp, inv);
+    CATransform3D prod2 = CATransform3DConcat(inv, comp);
+    CHECK(CATransform3DIsIdentity(prod1), "M * M^-1 == I (all 16 entries within 1e-12)");
+    CHECK(CATransform3DIsIdentity(prod2), "M^-1 * M == I (all 16 entries within 1e-12)");
+
+    /* Singular matrix (zero Z scale) returns unchanged per Apple spec */
+    CATransform3D sing = CATransform3DMakeScale(1.0, 1.0, 0.0);
+    CATransform3D singInv = CATransform3DInvert(sing);
+    CHECK(CATransform3DEqualToTransform(sing, singInv), "singular matrix returned unchanged");
+
+    QCAffineTransform aff = { 2.0, 0.25, -0.5, 1.5, 30.0, -12.0 };
+    CATransform3D fromAff = CATransform3DMakeAffineTransform(aff);
+    CHECK(CATransform3DIsAffine(fromAff), "affine 3D transform recognized");
+    CHECK(!CATransform3DIsAffine(tr), "non-zero tz breaks 2D affine");
+    QCAffineTransform backAff = CATransform3DGetAffineTransform(fromAff);
+    CHECK_NEAR(backAff.a, 2.0, 1e-12, "affine a roundtrip");
+    CHECK_NEAR(backAff.tx, 30.0, 1e-12, "affine tx roundtrip");
+
+    CHECK(strcmp(kCAAlignmentCenter, "center") == 0, "kCAAlignmentCenter");
+    CHECK(strcmp(kCAFillModeForwards, "forwards") == 0, "kCAFillModeForwards");
+    CHECK(strcmp(kCAFillRuleEvenOdd, "even-odd") == 0, "kCAFillRuleEvenOdd");
+    CHECK(strcmp(kCAGravityResizeAspectFill, "resizeAspectFill") == 0, "kCAGravityResizeAspectFill");
+    CHECK(strcmp(kCATransitionPush, "push") == 0, "kCATransitionPush");
+    CHECK(strcmp(kCATruncationMiddle, "middle") == 0, "kCATruncationMiddle");
+    return 1;
+}
+
+/* ============================================================================
+ * Suite 16: CAMediaTimingFunction Cubic Bezier Newton-Raphson Solver
+ * ============================================================================ */
+static int test_media_timing_function_bezier(void) {
+    CAMediaTimingFunction *lin = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    CAMediaTimingFunction *easeIn = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+    CAMediaTimingFunction *easeOut = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    CAMediaTimingFunction *easeIO = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    CAMediaTimingFunction *defFn = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionDefault];
+    CHECK(lin && easeIn && easeOut && easeIO && defFn, "all 5 standard timing functions");
+
+    CHECK_NEAR([lin solveForInput:0.0], 0.0, 1e-9, "linear(0) == 0");
+    CHECK_NEAR([lin solveForInput:0.37], 0.37, 1e-9, "linear(0.37) == 0.37");
+    CHECK_NEAR([lin solveForInput:1.0], 1.0, 1e-9, "linear(1) == 1");
+
+    /* EaseIn starts slow (< 0.5 at x=0.5), EaseOut starts fast (> 0.5 at x=0.5) */
+    CHECK([easeIn solveForInput:0.5] < 0.35, "easeIn(0.5) < 0.35");
+    CHECK([easeOut solveForInput:0.5] > 0.65, "easeOut(0.5) > 0.65");
+    /* Symmetric EaseInEaseOut(0.42, 0, 0.58, 1) passes through (0.5, 0.5) */
+    CHECK_NEAR([easeIO solveForInput:0.5], 0.5, 1e-7, "easeInEaseOut(0.5) == 0.5");
+
+    /* Monotonicity across 20 samples on default curve */
+    double prev = 0.0;
+    for (int i = 1; i <= 20; ++i) {
+        double v = [defFn solveForInput:(double)i / 20.0];
+        CHECK(v >= prev - 1e-12, "default timing curve monotonic");
+        prev = v;
+    }
+
+    float cp[2] = {0.0f, 0.0f};
+    [defFn getControlPointAtIndex:1 values:cp];
+    CHECK_NEAR(cp[0], 0.25f, 1e-6, "control point 1 x");
+    CHECK_NEAR(cp[1], 0.10f, 1e-6, "control point 1 y");
+
+    [lin release];
+    [easeIn release];
+    [easeOut release];
+    [easeIO release];
+    [defFn release];
+    return 1;
+}
+
+/* ============================================================================
+ * Suite 17: CATransaction Nested Scopes, Completion Callbacks & Recursive Lock
+ * ============================================================================ */
+static void on_txn_complete_inner(void *ctx) {
+    int *seq = (int *)ctx;
+    seq[0] = ++seq[2];
+}
+static void on_txn_complete_outer(void *ctx) {
+    int *seq = (int *)ctx;
+    seq[1] = ++seq[2];
+}
+
+static int test_catransaction_stack(void) {
+    CHECK([CATransaction stackDepth] == 0U, "initial txn stack depth 0");
+    CHECK_NEAR([CATransaction animationDuration], 0.25, 1e-9, "default duration 0.25s");
+
+    int order[3] = {0, 0, 0}; /* innerOrder, outerOrder, counter */
+    CAMediaTimingFunction *outerTF = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+    CAMediaTimingFunction *innerTF = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:0.8];
+    [CATransaction setDisableActions:NO];
+    [CATransaction setAnimationTimingFunction:outerTF];
+    [CATransaction setCompletionCallback:on_txn_complete_outer context:order];
+    /* Verify setting timingFunction did NOT overwrite animationDuration (Darling bug check) */
+    CHECK_NEAR([CATransaction animationDuration], 0.8, 1e-9, "duration preserved after setAnimationTimingFunction");
+    CHECK([CATransaction animationTimingFunction] == outerTF, "outer timingFunction stored");
+
+    [CATransaction begin];
+    CHECK([CATransaction stackDepth] == 2U, "nested txn depth 2");
+    /* Child inherits parent's 0.8s before overriding */
+    CHECK_NEAR([CATransaction animationDuration], 0.8, 1e-9, "inner inherits outer duration");
+    [CATransaction setAnimationDuration:0.15];
+    [CATransaction setDisableActions:YES];
+    [CATransaction setAnimationTimingFunction:innerTF];
+    [CATransaction setCompletionCallback:on_txn_complete_inner context:order];
+    CHECK_NEAR([CATransaction animationDuration], 0.15, 1e-9, "inner override duration");
+    CHECK([CATransaction disableActions] == YES, "inner disableActions YES");
+    [CATransaction commit];
+
+    CHECK(order[0] == 1 && order[1] == 0, "inner completion fired first");
+    CHECK_NEAR([CATransaction animationDuration], 0.8, 1e-9, "outer duration restored");
+    CHECK([CATransaction disableActions] == NO, "outer disableActions restored");
+    CHECK([CATransaction animationTimingFunction] == outerTF, "outer timingFunction restored");
+    [CATransaction commit];
+
+    CHECK(order[1] == 2, "outer completion fired second");
+    CHECK([CATransaction stackDepth] == 0U, "txn stack empty");
+
+    /* Recursive lock must not deadlock on nested lock/unlock */
+    [CATransaction lock];
+    [CATransaction lock];
+    [CATransaction flush];
+    [CATransaction unlock];
+    [CATransaction unlock];
+
+    [outerTF release];
+    [innerTF release];
+    return 1;
+}
+
+/* ============================================================================
+ * Suite 18: CABasicAnimation, CAAnimationGroup, CATransition & CAValueFunction
+ * ============================================================================ */
+static int test_animation_hierarchy_and_value_function(void) {
+    CAMediaTimingFunction *easeOut = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    CABasicAnimation *basic = [CABasicAnimation animationWithKeyPath:"position.x"];
+    [basic setFromScalar:100.0];
+    [basic setToScalar:300.0];
+    [basic setDuration:1.0];
+    [basic setTimingFunction:easeOut];
+
+    double mid = [basic interpolateAtProgress:0.5 baseValue:50.0];
+    CHECK(mid > 230.0 && mid < 300.0, "easeOut CABasicAnimation > linear midpoint 200");
+
+    [basic setAdditive:YES];
+    [basic setFromScalar:0.0];
+    [basic setByScalar:40.0];
+    CHECK_NEAR([basic interpolateAtProgress:1.0 baseValue:50.0], 90.0, 1e-7, "additive byScalar adds to baseValue");
+
+    CATransition *trans = [CATransition animation];
+    [trans setType:kCATransitionMoveIn];
+    [trans setSubtype:kCATransitionFromRight];
+    [trans setStartProgress:0.2f];
+    [trans setEndProgress:0.8f];
+    [trans setDuration:2.0];
+    CHECK_NEAR([trans clampedProgressForInput:0.5], 0.5, 1e-6, "transition midpoint in [0.2, 0.8]");
+    CHECK_NEAR([trans clampedProgressForInput:0.0], 0.2, 1e-6, "transition startProgress");
+
+    CAAnimationGroup *grp = [CAAnimationGroup animation];
+    [grp setDuration:0.6];
+    [grp addAnimation:basic];
+    [grp addAnimation:trans];
+    CHECK([grp animationCount] == 2U, "CAAnimationGroup count == 2");
+    /* Group duration 0.6 clamps child durations 1.0 and 2.0 to 0.6 */
+    CHECK_NEAR([grp effectiveChildDurationAtIndex:0], 0.6, 1e-9, "group clamps child 0 duration");
+    CHECK_NEAR([grp effectiveChildDurationAtIndex:1], 0.6, 1e-9, "group clamps child 1 duration");
+
+    CAValueFunction *vfTrans = [CAValueFunction functionWithName:kCAValueFunctionTranslate];
+    CAValueFunction *vfRotZ = [CAValueFunction functionWithName:kCAValueFunctionRotateZ];
+    CHECK([vfTrans inputCount] == 3U && [vfRotZ inputCount] == 1U, "CAValueFunction input arities");
+    double xyz[3] = {5.0, -10.0, 15.0};
+    CATransform3D vfMat;
+    CHECK([vfTrans applyInputs:xyz outTransform:&vfMat] == YES, "apply translate valueFunction");
+    CHECK_NEAR(vfMat.m41, 5.0, 1e-9, "vf tx");
+    CHECK_NEAR(vfMat.m43, 15.0, 1e-9, "vf tz");
+    double ang = M_PI * 0.5;
+    CHECK([vfRotZ applyInputs:&ang outTransform:&vfMat] == YES, "apply rotateZ valueFunction");
+    CHECK_NEAR(vfMat.m12, 1.0, 1e-9, "vf rotZ(90) sin");
+
+    [vfRotZ release];
+    [vfTrans release];
+    [grp release];
+    [trans release];
+    [basic release];
+    [easeOut release];
+    return 1;
+}
+
+/* ============================================================================
+ * Suite 19: CALayer Keyed Animations & CAShapeLayer Winding vs Even-Odd Fill
+ * ============================================================================ */
+static int test_calayer_and_cashapelayer_geometry(void) {
+    CALayer *layer = [CALayer layer];
+    [layer setContentsGravity:kCAGravityResizeAspect];
+    [layer setBackgroundColorRed:0.1f green:0.2f blue:0.3f alpha:1.0f];
+    [layer setNeedsDisplay];
+    [layer setNeedsLayout];
+    CHECK([layer needsDisplay] && [layer needsLayout], "dirty display & layout flags");
+    [layer displayIfNeeded];
+    [layer layoutIfNeeded];
+    CHECK(![layer needsDisplay] && [layer displayPassCount] == 1U, "displayIfNeeded ran once");
+    CHECK(![layer needsLayout] && [layer layoutPassCount] == 1U, "layoutIfNeeded ran once");
+
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:"opacity"];
+    [layer addAnimation:fade forKey:"fadeAnim"];
+    CHECK([layer animationCount] == 1U && [layer animationForKey:"fadeAnim"] == fade, "CALayer keyed animation");
+    [layer removeAnimationForKey:"fadeAnim"];
+    CHECK([layer animationCount] == 0U, "CALayer animation removed");
+    [fade release];
+    [layer release];
+
+    /* Double-wound CCW loop around center (5, 5):
+     * Outer CCW square (0,0)->(10,0)->(10,10)->(0,10)->(0,0), then inner CCW loop
+     * (2,2)->(8,2)->(8,8)->(2,8)->(0,0). Point (5,5) has winding number +2!
+     * Under non-zero rule: wn=2 != 0 -> INSIDE (YES).
+     * Under even-odd rule: 2 crossings -> EVEN -> OUTSIDE (NO)!
+     */
+    QCPoint doubleLoop[10] = {
+        {0.0, 0.0}, {10.0, 0.0}, {10.0, 10.0}, {0.0, 10.0}, {0.0, 0.0},
+        {2.0, 2.0}, {8.0, 2.0},  {8.0, 8.0},   {2.0, 8.0},  {2.0, 2.0}
+    };
+    CAShapeLayer *shape = [CAShapeLayer layer];
+    QCPoint rectPts[4] = {{0.0, 0.0}, {30.0, 0.0}, {30.0, 40.0}, {0.0, 40.0}};
+    [shape setPathPoints:rectPts count:4 closed:YES];
+    CHECK_NEAR([shape computedPathLength], 140.0, 1e-9, "30x40 closed rect perimeter == 140");
+    [shape setStrokeStart:0.25];
+    [shape setStrokeEnd:0.75];
+    CHECK_NEAR([shape computedPathLength], 70.0, 1e-9, "trimmed stroke [0.25, 0.75] == 70");
+
+    [shape setPathPoints:doubleLoop count:10 closed:YES];
+    QCPoint centerPt = {5.0, 5.0};
+    QCPoint ringPt = {1.0, 5.0};
+    QCPoint outsidePt = {20.0, 20.0};
+    [shape setFillRule:kCAFillRuleNonZero];
+    CHECK([shape containsFillPoint:centerPt] == YES, "non-zero winding (+2) fills center");
+    CHECK([shape containsFillPoint:ringPt] == YES, "non-zero winding (+1) fills outer ring");
+    CHECK([shape containsFillPoint:outsidePt] == NO, "outside point rejected");
+
+    [shape setFillRule:kCAFillRuleEvenOdd];
+    CHECK([shape containsFillPoint:centerPt] == NO, "even-odd parity (2) creates hole in center");
+    CHECK([shape containsFillPoint:ringPt] == YES, "even-odd parity (1) fills outer ring");
+    [shape release];
+    return 1;
+}
+
+/* ============================================================================
+ * Suite 20: CAGradientLayer, CAReplicatorLayer, CAScrollLayer & CATiledLayer
+ * ============================================================================ */
+static int test_gradient_replicator_scroll_layers(void) {
+    CAGradientLayer *grad = [CAGradientLayer layer];
+    float stops[3][4] = {
+        {1.0f, 0.0f, 0.0f, 1.0f},
+        {0.0f, 1.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 1.0f, 1.0f}
+    };
+    double locs[3] = {0.0, 0.5, 1.0};
+    [grad setColorStopsRGBA:stops locations:locs count:3];
+    float sampled[4] = {0};
+    QCPoint q1 = {0.5, 0.25};
+    [grad sampleColorAtPoint:q1 outRGBA:sampled];
+    CHECK_NEAR(sampled[0], 0.5f, 1e-5, "axial gradient 25% red == 0.5");
+    CHECK_NEAR(sampled[1], 0.5f, 1e-5, "axial gradient 25% green == 0.5");
+
+    [grad setType:kCAGradientLayerRadial];
+    QCPoint center = {0.5, 0.5};
+    QCPoint edge = {1.0, 0.5};
+    [grad setStartPoint:center];
+    [grad setEndPoint:edge];
+    [grad sampleColorAtPoint:center outRGBA:sampled];
+    CHECK_NEAR(sampled[0], 1.0f, 1e-5, "radial center == stop 0 red");
+    [grad sampleColorAtPoint:edge outRGBA:sampled];
+    CHECK_NEAR(sampled[2], 1.0f, 1e-5, "radial edge == stop 2 blue");
+    [grad release];
+
+    CAReplicatorLayer *rep = [CAReplicatorLayer layer];
+    [rep setInstanceCount:4U];
+    [rep setInstanceTransform:CATransform3DMakeTranslation(25.0, 10.0, 0.0)];
+    [rep setInstanceColorRed:1.0f green:1.0f blue:1.0f alpha:1.0f];
+    [rep setInstanceOffsetsRed:-0.2f green:0.0f blue:0.0f alpha:-0.1f];
+    CATransform3D inst3 = [rep transformForInstanceAtIndex:3];
+    CHECK_NEAR(inst3.m41, 75.0, 1e-9, "replicator instance 3 tx == 3 * 25");
+    CHECK_NEAR(inst3.m42, 30.0, 1e-9, "replicator instance 3 ty == 3 * 10");
+    float repCol[4] = {0};
+    [rep colorForInstanceAtIndex:2 outRGBA:repCol];
+    CHECK_NEAR(repCol[0], 0.6f, 1e-5, "replicator instance 2 red == 1 - 2*0.2");
+    CHECK_NEAR(repCol[3], 0.8f, 1e-5, "replicator instance 2 alpha == 1 - 2*0.1");
+    [rep release];
+
+    CAScrollLayer *scr = [CAScrollLayer layer];
+    [scr setScrollMode:kCAScrollVertically];
+    QCPoint reqPt = {120.0, 340.0};
+    [scr scrollToPoint:reqPt];
+    CHECK_NEAR([scr scrollOrigin].x, 0.0, 1e-9, "vertical scroll locks x==0");
+    CHECK_NEAR([scr scrollOrigin].y, 340.0, 1e-9, "vertical scroll updates y==340");
+    [scr release];
+
+    CATiledLayer *tiled = [CATiledLayer layer];
+    [tiled setBounds:(QCRect){{0.0, 0.0}, {1000.0, 600.0}}];
+    [tiled setTileSize:(QCSize){256.0, 256.0}];
+    CHECK([tiled tileColumnsForBounds] == 4U && [tiled tileRowsForBounds] == 3U, "1000x600 in 256x256 -> 4x3 tiles");
+    [tiled release];
+    return 1;
+}
+
+/* ============================================================================
+ * Suite 21: CAMetalLayer, CAOpenGLLayer, CARenderer, CAContext & CAEmitterLayer
+ * ============================================================================ */
+static int test_metal_opengl_renderer_and_context(void) {
+    CAMetalLayer *mtl = [CAMetalLayer layer];
+    [mtl setDrawableSize:(QCSize){1920.0, 1080.0}];
+    [mtl setMaximumDrawableCount:5U]; /* Clamped to 3 per Metal spec */
+    CHECK([mtl maximumDrawableCount] == 3U, "CAMetalLayer clamps maxDrawables to 3");
+    CAMetalDrawable *drw = [mtl nextDrawable];
+    CHECK(drw != nil && [drw layer] == mtl && [drw texture] != NULL, "nextDrawable returns textured drawable");
+    CHECK([drw drawableID] == 1ULL && ![drw isPresented], "drawable initial state");
+    [drw presentAtTime:42.5];
+    CHECK([drw isPresented] && fabs([drw presentedTime] - 42.5) < 1e-9, "drawable presentedAtTime");
+    [drw release];
+    [mtl release];
+
+    CAOpenGLLayer *gl = [CAOpenGLLayer layer];
+    CHECK([gl canDrawInCGLContext:NULL pixelFormat:NULL forLayerTime:1.0 displayTime:NULL] == YES, "visible OpenGL layer can draw");
+    [gl drawInCGLContext:NULL pixelFormat:NULL forLayerTime:1.0 displayTime:NULL];
+    CHECK([gl renderedFrameCount] == 1U, "OpenGL layer recorded draw pass");
+    [gl release];
+
+    int fakeTex = 99;
+    CARenderer *ren = [CARenderer rendererWithMTLTexture:&fakeTex options:nil];
+    [ren setBounds:(QCRect){{0.0, 0.0}, {800.0, 600.0}}];
+    [ren beginFrameAtTime:10.0 timeStamp:NULL];
+    [ren addUpdateRect:(QCRect){{10.0, 20.0}, {50.0, 60.0}}];
+    [ren addUpdateRect:(QCRect){{100.0, 10.0}, {40.0, 30.0}}];
+    QCRect dirty = [ren updateBounds];
+    CHECK_NEAR(dirty.origin.x, 10.0, 1e-9, "dirty union minX == 10");
+    CHECK_NEAR(dirty.origin.y, 10.0, 1e-9, "dirty union minY == 10");
+    CHECK_NEAR(dirty.size.width, 130.0, 1e-9, "dirty union width == 140 - 10");
+    CHECK_NEAR(dirty.size.height, 70.0, 1e-9, "dirty union height == 80 - 10");
+    [ren render];
+    [ren endFrame];
+    CHECK([ren renderedFrames] == 1U, "CARenderer frame count");
+    [ren release];
+
+    CAContext *cactx = [CAContext localContext];
+    CHECK([cactx contextId] != 0U && [cactx isValid], "CAContext backed by valid CARenderContext");
+    CHECK([cactx createFencePort] != 0U, "CAContext createFencePort");
+    uint32_t slot = [cactx createSlot];
+    QCObject *slotVal = [[QCObject alloc] init];
+    [cactx setObject:slotVal forSlot:slot];
+    CHECK([CAContext objectForSlot:slot] == slotVal, "CAContext slot object lookup");
+    [cactx deleteSlot:slot];
+    CHECK([CAContext objectForSlot:slot] == nil, "CAContext slot deleted");
+    [cactx invalidate];
+    CHECK(![cactx isValid], "CAContext invalidated");
+    [slotVal release];
+    [cactx release];
+
+    CAEmitterCell *cell = [CAEmitterCell emitterCell];
+    [cell setName:"Spark"];
+    [cell setBirthRate:20.0f];
+    [cell setLifetime:2.5f];
+    CAEmitterLayer *emit = [CAEmitterLayer layer];
+    [emit setBirthRate:2.0f];
+    [emit setLifetime:1.0f];
+    [emit addEmitterCell:cell];
+    CHECK_NEAR([emit expectedActiveParticleCount], 100.0, 1e-6, "20*2 * 2.5*1 == 100 active particles");
+    [cell release];
+    [emit release];
+    return 1;
+}
+
+/* ============================================================================
+ * Suite 22: Full 42-Class Objective-C Runtime Registration Audit
+ * ============================================================================ */
+static int test_all_42_objc_classes_registered(void) {
+    static const char * const kAllClasses[42] = {
+        "CAAnimation", "CAAnimationGroup", "CABackdropLayer", "CABasicAnimation",
+        "CABatchHandle", "CAContext", "CADisplay", "CADisplayLink",
+        "CAEDRMetadata", "CAEmitterCell", "CAEmitterLayer", "CAFilter",
+        "CAGradientLayer", "CAKeyframeAnimation", "CALayer", "CALayerHost",
+        "CAMediaTimingFunction", "CAMetalDrawable", "CAMetalLayer", "CAMutableMeshTransform",
+        "CAOpenGLLayer", "CAPackage", "CAPortalLayer", "CAPropertyAnimation",
+        "CARemoteEffect", "CARemoteEffectGroup", "CARemoteExternalEffect", "CARemotePropertyEffect",
+        "CARenderer", "CAReplicatorLayer", "CAScrollLayer", "CAShapeLayer",
+        "CASpringAnimation", "CAStateController", "CAStereoMetalTexture", "CATextLayer",
+        "CATiledLayer", "CATransaction", "CATransformLayer", "CATransition",
+        "CAValueFunction", "CAWindowServer"
+    };
+    for (size_t i = 0; i < 42; ++i) {
+        Class cls = objc_getClass(kAllClasses[i]);
+        CHECK(cls != Nil, kAllClasses[i]);
+    }
+    return 1;
+}
+
 int main(void) {
     printf("=== QuartzCore Substantive Additions Test Suite ===\n");
     RUN_SUITE(test_constants);
@@ -713,9 +1124,17 @@ int main(void) {
     RUN_SUITE(test_layer_subclasses);
     RUN_SUITE(test_package_state_edr_mesh);
     RUN_SUITE(test_batch_stereo_remote_and_runtime);
+    RUN_SUITE(test_public_transform3d_and_mediatime);
+    RUN_SUITE(test_media_timing_function_bezier);
+    RUN_SUITE(test_catransaction_stack);
+    RUN_SUITE(test_animation_hierarchy_and_value_function);
+    RUN_SUITE(test_calayer_and_cashapelayer_geometry);
+    RUN_SUITE(test_gradient_replicator_scroll_layers);
+    RUN_SUITE(test_metal_opengl_renderer_and_context);
+    RUN_SUITE(test_all_42_objc_classes_registered);
 
     printf("---------------------------------------------------\n");
-    printf("Summary: %d/14 suites passed, %d/%d assertions passed\n",
+    printf("Summary: %d/22 suites passed, %d/%d assertions passed\n",
            g_suites_passed, g_total_checks - g_failed_checks, g_total_checks);
-    return (g_failed_checks == 0 && g_suites_passed == 14) ? 0 : 1;
+    return (g_failed_checks == 0 && g_suites_passed == 22) ? 0 : 1;
 }
