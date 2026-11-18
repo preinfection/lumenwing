@@ -219,7 +219,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -915,8 +915,11 @@ class MachVM:
                 event.update(returnValue=17);self.bsd_finish(pc,17,True);return # EEXIST
             handle=self.__dict__.get('next_semaphore',0x1000);self.next_semaphore=handle+8;opened[handle]=name
             event.update(returnValue=handle);self.bsd_finish(pc,handle,False);return
-        if number==501: # necp_open(flags), number from memory of syscalls.master. Measured asker: real nw_path_shared_necp_fd, from real nw_path_monitor_start, r73, real Xcode's workspace window. This kernel has no network policy layer and no network path, and nothing is to leave this machine, so it refuses: ENOTSUP, a stand-in's choice. Real code's handling of it is not read; what it does next shows in the run.
+        if number in (501,522): # necp_open(flags), necp_session_open(flags), xnu bsd/net/necp_client.c. This kernel has no network policy layer and no network path: ENOTSUP.
             event.update(returnValue=45);self.bsd_finish(pc,45,True);return
+        if number in (502,523): # necp_client_action(necp_fd,...), necp_session_action(necp_fd,...), xnu bsd/net/necp_client.c:6524: necp_find_fd_data returns EBADF on -1/unopened fd and EINVAL on a non-NECP fd (r91).
+            err=22 if (args[0]&0xffffffff) in self.files else 9
+            event.update(action=args[1]&0xffffffff,returnValue=err);self.bsd_finish(pc,err,True);return
         if number==500: # getentropy(buffer,size): real host randomness; the kernel limit is 256 bytes.
             buffer,size=args[0],args[1]
             if size>256:error=22
