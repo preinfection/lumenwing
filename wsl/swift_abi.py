@@ -486,8 +486,52 @@ class SwiftCallABI:
     def write_swifterror(self, value: int) -> None:
         self.machine.reg_write(self.REG_SWIFT_ERROR, value & UINT64_MASK)
 
+    def read_swiftasync(self) -> int:
+        return self.machine.reg_read(self.REG_SWIFT_ASYNC) & UINT64_MASK
+
+    def write_swiftasync(self, value: int) -> None:
+        self.machine.reg_write(self.REG_SWIFT_ASYNC, value & UINT64_MASK)
+
     def read_indirect_result(self) -> int:
         return self.machine.reg_read(self.REG_INDIRECT_RESULT) & UINT64_MASK
+
+    def write_indirect_result(self, ptr: int) -> None:
+        self.machine.reg_write(self.REG_INDIRECT_RESULT, ptr & UINT64_MASK)
+
+    def pack_call(
+        self,
+        args: Sequence[int],
+        *,
+        swiftself: Optional[int] = None,
+        swifterror: Optional[int] = None,
+        swiftasync: Optional[int] = None,
+        indirect_result: Optional[int] = None,
+    ) -> int:
+        """Write `args` into X0..X7 + 8-byte stack slots at SP, returning updated SP."""
+        uc = self.machine
+        for idx, val in enumerate(args[:8]):
+            uc.reg_write(self.ARG_REGS[idx], val & UINT64_MASK)
+        sp = uc.reg_read(self.REG_SP) & ARM64_VA_MASK
+        if len(args) > 8:
+            extra = args[8:]
+            alloc_bytes = ((len(extra) * 8 + 15) // 16) * 16
+            sp = (sp - alloc_bytes) & UINT64_MASK
+            uc.mem_write(sp, struct.pack(f'<{len(extra)}Q', *(v & UINT64_MASK for v in extra)))
+            uc.reg_write(self.REG_SP, sp)
+        if swiftself is not None:
+            self.write_swiftself(swiftself)
+        if swifterror is not None:
+            self.write_swifterror(swifterror)
+        if swiftasync is not None:
+            self.write_swiftasync(swiftasync)
+        if indirect_result is not None:
+            self.write_indirect_result(indirect_result)
+        return sp
+
+    def read_return_words(self, count: int = 1) -> Tuple[int, ...]:
+        if not (1 <= count <= 4):
+            raise ValueError('swiftcc direct integer return supports 1..4 words (X0..X3)')
+        return tuple(self.machine.reg_read(self.RET_REGS[i]) & UINT64_MASK for i in range(count))
 
     def write_return(self, value: int) -> None:
         self.machine.reg_write(self.ARG_REGS[0], value & UINT64_MASK)

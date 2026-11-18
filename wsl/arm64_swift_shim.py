@@ -2482,6 +2482,40 @@ class SwiftShim:
     def reset_stats(self) -> None:
         self.lib.swift_shim_reset_stats(self._ctx)
 
+    def lookup_symbol_address(self, symbol: str) -> Optional[int]:
+        """Return the guest VA of a thunked Swift runtime symbol (`_` prefix optional)."""
+        return self.thunk_addresses.get(symbol)
+
+    def is_symbol_thunked(self, symbol: str) -> bool:
+        return symbol in self.thunk_addresses
+
+    def is_arena_pointer(self, guest_addr: int) -> bool:
+        """Return True if `guest_addr` falls inside the zero-copy host-backed Swift arena."""
+        clean = guest_addr & BRIDGE_OBJECT_POINTER_MASK
+        return self.arena_guest_base <= clean < (self.arena_guest_base + self.arena_size)
+
+    def read_heap_object_header(self, guest_addr: int) -> Optional[HeapObjectHeader]:
+        """Read and decode a 16-byte `HeapObject` header (`metadata`, `InlineRefCounts`) at `guest_addr`."""
+        clean = guest_addr & BRIDGE_OBJECT_POINTER_MASK
+        if clean == 0:
+            return None
+        raw = bytes(self.machine.mem_read(clean, 16))
+        return HeapObjectHeader.from_bytes(raw)
+
+    def active_arena_stats(self) -> dict:
+        st = self.stats()
+        return {
+            'arenaBase': self.arena_guest_base,
+            'arenaSize': self.arena_size,
+            'liveObjects': st['arenaLiveObjects'],
+            'liveBytes': st['arenaLiveBytes'],
+            'peakBytes': st['arenaPeakBytes'],
+            'utilization': round(st['arenaPeakBytes'] / float(self.arena_size), 6) if self.arena_size else 0.0,
+        }
+
+    def intercepted_symbol_count(self) -> int:
+        return len(TARGET_SYMBOLS)
+
     def close(self) -> None:
         if getattr(self, '_ctx', None) not in (None, self.ffi.NULL):
             machine = getattr(self, 'machine', None)
