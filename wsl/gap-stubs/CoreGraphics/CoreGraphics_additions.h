@@ -649,6 +649,39 @@ CGError               CGSUnregisterUpdateInformationHandler(CGSConnectionID cid,
 CGError               CGSXorRegion(CGRegionRef r1, CGRegionRef r2, CGRegionRef *outRegion);
 CGError               CPSGetKeyFocusProcess(void *outPsn);
 
+/* ============================================================================
+ * 9. Phase 5 Extended Scope: TCC Access, WindowList, Display, Tagged PDF (24 Syms)
+ * ============================================================================ */
+
+bool                     CGPreflightScreenCaptureAccess(void);
+bool                     CGRequestScreenCaptureAccess(void);
+bool                     CGPreflightListenEventAccess(void);
+bool                     CGRequestListenEventAccess(void);
+bool                     CGPreflightPostEventAccess(void);
+bool                     CGRequestPostEventAccess(void);
+
+CFArrayRef               CGWindowListCopyWindowInfo(uint32_t option, CGWindowID relativeToWindow);
+CFArrayRef               CGWindowListCreateDescriptionFromArray(CFArrayRef windowArray);
+CGImageRef               CGWindowListCreateImageFromArray(CGRect screenBounds, CFArrayRef windowArray, uint32_t imageOption);
+CGWindowID               CGShieldingWindowID(CGDirectDisplayID display);
+
+double                   CGDisplayRotation(CGDirectDisplayID display);
+uint32_t                 CGDisplayUnitNumber(CGDirectDisplayID display);
+int                      CGDisplayIsActive(CGDirectDisplayID display);
+int                      CGDisplayIsOnline(CGDirectDisplayID display);
+int                      CGDisplayIsBuiltin(CGDirectDisplayID display);
+int                      CGDisplayUsesOpenGLAcceleration(CGDirectDisplayID display);
+
+bool                     CGColorSpaceSupportsOutput(CGColorSpaceRef space);
+bool                     CGColorSpaceIsICCCompatible(CGColorSpaceRef space);
+CGColorConversionInfoRef CGColorConversionInfoCreateWithOptions(CGColorSpaceRef src, CGColorSpaceRef dst, CFDictionaryRef options);
+
+void                     CGPDFContextAddDocumentMetadata(CGContextRef c, CFDataRef metadata);
+const char              *CGPDFTagTypeGetName(int32_t tagType);
+void                     CGPDFContextBeginTag(CGContextRef c, int32_t tagType, CFDictionaryRef tagProperties);
+void                     CGPDFContextEndTag(CGContextRef c);
+void                     CGContextResetState(CGContextRef c);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1133,6 +1133,32 @@ bool CGColorSpaceUsesExtendedRange(CGColorSpaceRef space) {
 }
 CG_EXPORT(CGColorSpaceUsesExtendedRange);
 
+bool CGColorSpaceSupportsOutput(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceSupportsOutput", "space=%p", (void *)space);
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    if (!cs) return false;
+    return cs->model == kCGColorSpaceModelRGB ||
+           cs->model == kCGColorSpaceModelMonochrome ||
+           cs->model == kCGColorSpaceModelCMYK;
+}
+CG_EXPORT(CGColorSpaceSupportsOutput);
+
+bool CGColorSpaceIsICCCompatible(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceIsICCCompatible", "space=%p", (void *)space);
+    return CGColorSpaceSupportsOutput(space);
+}
+CG_EXPORT(CGColorSpaceIsICCCompatible);
+
+CGColorConversionInfoRef CGColorConversionInfoCreateWithOptions(
+    CGColorSpaceRef src, CGColorSpaceRef dst, CFDictionaryRef options)
+{
+    (void)options;
+    cg_stub_log("CGColorConversionInfoCreateWithOptions", "src=%p dst=%p opts=%p",
+                (void *)src, (void *)dst, (const void *)options);
+    return CGColorConversionInfoCreate(src, dst);
+}
+CG_EXPORT(CGColorConversionInfoCreateWithOptions);
+
 float CGColorCurveGetGamma(CGColorCurveRef curve) {
     cg_stub_log("CGColorCurveGetGamma", "curve=%p", (void *)curve);
     if (cg_obj_is_kind(curve, CG_OBJ_COLOR_CURVE)) {

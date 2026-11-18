@@ -727,6 +727,8 @@ typedef struct CGContextImpl {
     CGGStateRef          gstate;
     int32_t              transparency_depth;
     int32_t              pdf_page_count;
+    int32_t              pdf_tag_depth;
+    CFDataRef            pdf_metadata;
     bool                 pdf_in_page;
     CGRect               pdf_media_box;
 } CGContextImpl;
@@ -750,6 +752,7 @@ static void cg_context_dtor(void *p) {
     if (c->delegate) cg_obj_release(c->delegate);
     if (c->rstate) cg_obj_release(c->rstate);
     if (c->gstate) cg_obj_release(c->gstate);
+    if (c->pdf_metadata) cg_obj_release((void *)c->pdf_metadata);
 }
 
 static CGRenderingStateRef cg_rstate_create_default(void) {
@@ -1329,6 +1332,72 @@ void CGPDFContextSetURLForRect(CGContextRef c, CFURLRef url, CGRect rect) {
                 (void *)c, rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
 }
 CG_EXPORT(CGPDFContextSetURLForRect);
+
+void CGPDFContextAddDocumentMetadata(CGContextRef c, CFDataRef metadata) {
+    cg_stub_log("CGPDFContextAddDocumentMetadata", "ctx=%p meta=%p", (void *)c, (const void *)metadata);
+    CGContextImpl *ctx = cg_context_resolve(c);
+    if (ctx) {
+        if (metadata) cg_obj_retain((void *)metadata);
+        if (ctx->pdf_metadata) cg_obj_release((void *)ctx->pdf_metadata);
+        ctx->pdf_metadata = metadata;
+    }
+}
+CG_EXPORT(CGPDFContextAddDocumentMetadata);
+
+const char *CGPDFTagTypeGetName(int32_t tagType) {
+    cg_stub_log("CGPDFTagTypeGetName", "tagType=%d", tagType);
+    switch (tagType) {
+    case 100: return "Document";
+    case 101: return "Part";
+    case 102: return "Art";
+    case 103: return "Sect";
+    case 104: return "Div";
+    case 200: return "P";
+    case 201: return "H";
+    case 202: return "H1";
+    case 203: return "H2";
+    case 204: return "H3";
+    case 205: return "H4";
+    case 206: return "H5";
+    case 207: return "H6";
+    case 300: return "L";
+    case 301: return "LI";
+    case 400: return "Table";
+    case 500: return "Span";
+    case 505: return "Link";
+    case 508: return "Code";
+    case 700: return "Figure";
+    default:  return "Span";
+    }
+}
+CG_EXPORT(CGPDFTagTypeGetName);
+
+void CGPDFContextBeginTag(CGContextRef c, int32_t tagType, CFDictionaryRef tagProperties) {
+    (void)tagProperties;
+    cg_stub_log("CGPDFContextBeginTag", "ctx=%p tag=%s", (void *)c, CGPDFTagTypeGetName(tagType));
+    CGContextImpl *ctx = cg_context_resolve(c);
+    if (ctx) ctx->pdf_tag_depth++;
+}
+CG_EXPORT(CGPDFContextBeginTag);
+
+void CGPDFContextEndTag(CGContextRef c) {
+    cg_stub_log("CGPDFContextEndTag", "ctx=%p", (void *)c);
+    CGContextImpl *ctx = cg_context_resolve(c);
+    if (ctx && ctx->pdf_tag_depth > 0) ctx->pdf_tag_depth--;
+}
+CG_EXPORT(CGPDFContextEndTag);
+
+void CGContextResetState(CGContextRef c) {
+    cg_stub_log("CGContextResetState", "ctx=%p", (void *)c);
+    CGContextImpl *ctx = cg_context_resolve(c);
+    if (!ctx) return;
+    if (ctx->gstate) cg_obj_release(ctx->gstate);
+    if (ctx->rstate) cg_obj_release(ctx->rstate);
+    ctx->rstate = cg_rstate_create_default();
+    ctx->gstate = cg_gstate_create_default(ctx->width, ctx->height);
+    ctx->transparency_depth = 0;
+}
+CG_EXPORT(CGContextResetState);
 
 static __attribute__((used)) CGPDFPageRef cg_pdf_page_create_internal(CGColorSpaceRef space, bool wide) {
     CGPDFPageImpl *pg = (CGPDFPageImpl *)cg_obj_alloc(sizeof(CGPDFPageImpl), CG_OBJ_PDF_PAGE, cg_pdf_page_dtor);

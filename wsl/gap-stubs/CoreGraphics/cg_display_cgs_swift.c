@@ -1236,3 +1236,133 @@ CG_EXPORT_SWIFT_DATA(
     cg_swift_mc_CGSize_Decodable,
     "$sSo6CGSizeVSe12CoreGraphicsMc",
     "_$sSo6CGSizeVSe12CoreGraphicsMc");
+
+/* ============================================================================
+ * 5. Phase 5 Extended Scope: TCC Access, WindowList & Display Queries (16 Syms)
+ * ============================================================================ */
+
+bool CGPreflightScreenCaptureAccess(void) {
+    cg_stub_log("CGPreflightScreenCaptureAccess", "granted=true");
+    return true;
+}
+CG_EXPORT(CGPreflightScreenCaptureAccess);
+
+bool CGRequestScreenCaptureAccess(void) {
+    cg_stub_log("CGRequestScreenCaptureAccess", "granted=true");
+    return true;
+}
+CG_EXPORT(CGRequestScreenCaptureAccess);
+
+bool CGPreflightListenEventAccess(void) {
+    cg_stub_log("CGPreflightListenEventAccess", "granted=true");
+    return true;
+}
+CG_EXPORT(CGPreflightListenEventAccess);
+
+bool CGRequestListenEventAccess(void) {
+    cg_stub_log("CGRequestListenEventAccess", "granted=true");
+    return true;
+}
+CG_EXPORT(CGRequestListenEventAccess);
+
+bool CGPreflightPostEventAccess(void) {
+    cg_stub_log("CGPreflightPostEventAccess", "granted=true");
+    return true;
+}
+CG_EXPORT(CGPreflightPostEventAccess);
+
+bool CGRequestPostEventAccess(void) {
+    cg_stub_log("CGRequestPostEventAccess", "granted=true");
+    return true;
+}
+CG_EXPORT(CGRequestPostEventAccess);
+
+CFArrayRef CGWindowListCopyWindowInfo(uint32_t option, CGWindowID relativeToWindow) {
+    cg_stub_log("CGWindowListCopyWindowInfo", "option=0x%x relWid=%u", option, relativeToWindow);
+    const void *dicts[64];
+    size_t n = 0;
+    pid_t self_pid = getpid();
+    pthread_mutex_lock(&g_cgs_mu);
+    cg_cgs_ensure_init_locked();
+    for (size_t i = 0; i < 64; ++i) {
+        if (!g_windows[i].active) continue;
+        const char *keys[4] = {
+            "kCGWindowNumber",
+            "kCGWindowOwnerPID",
+            "kCGWindowLayer",
+            "kCGWindowIsOnscreen"
+        };
+        const void *vals[4] = {
+            (const void *)(uintptr_t)g_windows[i].wid,
+            (const void *)(uintptr_t)self_pid,
+            (const void *)0,
+            (const void *)1
+        };
+        dicts[n++] = cg_bridge_dict_create_simple(keys, vals, 4);
+    }
+    pthread_mutex_unlock(&g_cgs_mu);
+    return cg_bridge_array_create(dicts, n);
+}
+CG_EXPORT(CGWindowListCopyWindowInfo);
+
+CFArrayRef CGWindowListCreateDescriptionFromArray(CFArrayRef windowArray) {
+    cg_stub_log("CGWindowListCreateDescriptionFromArray", "arr=%p", (const void *)windowArray);
+    if (!windowArray) return cg_bridge_array_create(NULL, 0);
+    return CGWindowListCopyWindowInfo(0, 0);
+}
+CG_EXPORT(CGWindowListCreateDescriptionFromArray);
+
+CGImageRef CGWindowListCreateImageFromArray(
+    CGRect screenBounds, CFArrayRef windowArray, uint32_t imageOption)
+{
+    (void)windowArray;
+    cg_stub_log("CGWindowListCreateImageFromArray", "option=0x%x", imageOption);
+    CGRect b = CGRectStandardize(screenBounds);
+    if (b.size.width <= 0.0 || b.size.height <= 0.0 || !isfinite(b.size.width)) {
+        b = cg_default_display_rect();
+    }
+    return CGDisplayCreateImageForRect(1, b);
+}
+CG_EXPORT(CGWindowListCreateImageFromArray);
+
+CGWindowID CGShieldingWindowID(CGDirectDisplayID display) {
+    cg_stub_log("CGShieldingWindowID", "display=%u", display);
+    return 0;
+}
+CG_EXPORT(CGShieldingWindowID);
+
+double CGDisplayRotation(CGDirectDisplayID display) {
+    cg_stub_log("CGDisplayRotation", "display=%u", display);
+    return 0.0;
+}
+CG_EXPORT(CGDisplayRotation);
+
+uint32_t CGDisplayUnitNumber(CGDirectDisplayID display) {
+    cg_stub_log("CGDisplayUnitNumber", "display=%u", display);
+    return display > 0 ? (display - 1U) : 0U;
+}
+CG_EXPORT(CGDisplayUnitNumber);
+
+int CGDisplayIsActive(CGDirectDisplayID display) {
+    cg_stub_log("CGDisplayIsActive", "display=%u", display);
+    return 1;
+}
+CG_EXPORT(CGDisplayIsActive);
+
+int CGDisplayIsOnline(CGDirectDisplayID display) {
+    cg_stub_log("CGDisplayIsOnline", "display=%u", display);
+    return 1;
+}
+CG_EXPORT(CGDisplayIsOnline);
+
+int CGDisplayIsBuiltin(CGDirectDisplayID display) {
+    cg_stub_log("CGDisplayIsBuiltin", "display=%u", display);
+    return (display <= 1U) ? 1 : 0;
+}
+CG_EXPORT(CGDisplayIsBuiltin);
+
+int CGDisplayUsesOpenGLAcceleration(CGDirectDisplayID display) {
+    cg_stub_log("CGDisplayUsesOpenGLAcceleration", "display=%u", display);
+    return 1;
+}
+CG_EXPORT(CGDisplayUsesOpenGLAcceleration);

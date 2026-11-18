@@ -638,6 +638,106 @@ static int test_all_343_xcode_symbols_dlsym(void) {
     return 1;
 }
 
+static int test_tcc_permissions_and_window_list(void) {
+    CHECK(CGPreflightScreenCaptureAccess() == true, "ScreenCapture preflight");
+    CHECK(CGRequestScreenCaptureAccess() == true, "ScreenCapture request");
+    CHECK(CGPreflightListenEventAccess() == true, "ListenEvent preflight");
+    CHECK(CGRequestListenEventAccess() == true, "ListenEvent request");
+    CHECK(CGPreflightPostEventAccess() == true, "PostEvent preflight");
+    CHECK(CGRequestPostEventAccess() == true, "PostEvent request");
+
+    CFArrayRef winfo = CGWindowListCopyWindowInfo(0, 0);
+    CHECK(winfo != NULL, "CGWindowListCopyWindowInfo non-null");
+    CFArrayRef wdesc = CGWindowListCreateDescriptionFromArray(winfo);
+    CHECK(wdesc != NULL, "CGWindowListCreateDescriptionFromArray");
+    CGImageRef comp = CGWindowListCreateImageFromArray((CGRect){ { 0, 0 }, { 128, 96 } }, winfo, 0);
+    CHECK(comp != NULL && CGImageGetData(comp) != NULL, "CGWindowListCreateImageFromArray");
+    CHECK(CGShieldingWindowID(1) == 0, "CGShieldingWindowID == 0");
+
+    CGAdditionsRelease(comp);
+    CGAdditionsRelease((void *)wdesc);
+    CGAdditionsRelease((void *)winfo);
+    return 1;
+}
+
+static int test_display_queries_and_colorspace_caps(void) {
+    CHECK_NEAR(CGDisplayRotation(1), 0.0, 1e-9, "CGDisplayRotation == 0");
+    CHECK(CGDisplayUnitNumber(1) == 0U && CGDisplayUnitNumber(2) == 1U, "CGDisplayUnitNumber");
+    CHECK(CGDisplayIsActive(1) == 1 && CGDisplayIsOnline(1) == 1, "display active & online");
+    CHECK(CGDisplayIsBuiltin(1) == 1 && CGDisplayIsBuiltin(2) == 0, "builtin primary display");
+    CHECK(CGDisplayUsesOpenGLAcceleration(1) == 1, "OpenGL/GPU acceleration flag");
+
+    CGColorSpaceRef p3 = CGColorSpaceCreateWithID(5);
+    unsigned char tbl[3] = { 10, 20, 30 };
+    CGColorSpaceRef idx = CGColorSpaceCreateIndexed(p3, 0, tbl);
+    CHECK(CGColorSpaceSupportsOutput(p3) == true, "RGB supports output");
+    CHECK(CGColorSpaceIsICCCompatible(p3) == true, "RGB ICC compatible");
+    CHECK(CGColorSpaceSupportsOutput(idx) == false, "Indexed does not support output");
+    CHECK(CGColorSpaceIsICCCompatible(idx) == false, "Indexed not ICC compatible");
+
+    CGColorConversionInfoRef ci = CGColorConversionInfoCreateWithOptions(p3, p3, NULL);
+    CHECK(ci != NULL, "CGColorConversionInfoCreateWithOptions");
+    CGAdditionsRelease(ci);
+    CGAdditionsRelease(idx);
+    CGAdditionsRelease(p3);
+    return 1;
+}
+
+static int test_pdf_tagged_structure_and_context_reset(void) {
+    CHECK(strcmp(CGPDFTagTypeGetName(100), "Document") == 0, "tag 100 Document");
+    CHECK(strcmp(CGPDFTagTypeGetName(200), "P") == 0, "tag 200 P");
+    CHECK(strcmp(CGPDFTagTypeGetName(202), "H1") == 0, "tag 202 H1");
+    CHECK(strcmp(CGPDFTagTypeGetName(700), "Figure") == 0, "tag 700 Figure");
+
+    CGRect box = { { 0, 0 }, { 400, 300 } };
+    CGContextRef pdf = CGPDFContextCreateWithURL(NULL, &box, NULL);
+    const uint8_t xmp[] = "<x:xmpmeta/>";
+    CFDataRef meta = CGAdditionsDataCreate(xmp, sizeof(xmp) - 1);
+    CGPDFContextAddDocumentMetadata(pdf, meta);
+    CGPDFContextBeginPage(pdf, NULL);
+    CGPDFContextBeginTag(pdf, 100, NULL);
+    CGPDFContextBeginTag(pdf, 200, NULL);
+    CGPDFContextEndTag(pdf);
+    CGPDFContextEndTag(pdf);
+    CGPDFContextEndPage(pdf);
+    CGAdditionsRelease((void *)meta);
+
+    /* Context state mutation + CGContextResetState */
+    CGContextSetFontSmoothingStyle(pdf, 99U);
+    CHECK(CGContextGetFontSmoothingStyle(pdf) == 99U, "mutated smoothing style 99");
+    CGContextResetState(pdf);
+    CHECK(CGContextGetFontSmoothingStyle(pdf) == 16U, "CGContextResetState restored default 16");
+    CGAdditionsRelease(pdf);
+    return 1;
+}
+
+static int test_stderr_diagnostic_logging(void) {
+    /* Capture stderr through pipe while logging is enabled */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0, "create stderr capture pipe");
+    fflush(stderr);
+    int saved_err = dup(STDERR_FILENO);
+    CHECK(saved_err >= 0, "dup stderr");
+    CHECK(dup2(pfd[1], STDERR_FILENO) >= 0, "redirect stderr");
+    close(pfd[1]);
+
+    CGStubSetLoggingEnabled(true);
+    CHECK(CGStubIsLoggingEnabled() == true, "logging enabled");
+    (void)CGFloatIsValid(3.14);
+    fflush(stderr);
+    CGStubSetLoggingEnabled(false);
+
+    CHECK(dup2(saved_err, STDERR_FILENO) >= 0, "restore stderr");
+    close(saved_err);
+
+    char buf[256] = { 0 };
+    ssize_t n = read(pfd[0], buf, sizeof(buf) - 1);
+    close(pfd[0]);
+    CHECK(n > 0 && strstr(buf, "[CoreGraphics-gap] CGFloatIsValid:") != NULL,
+          "structured diagnostic emitted to stderr");
+    return 1;
+}
+
 int main(void) {
     printf("=== CoreGraphics Gap-Stub Test Suite ===\n");
     RUN_SUITE(test_logging_and_constants);
@@ -649,6 +749,10 @@ int main(void) {
     RUN_SUITE(test_swift_overlay_abi);
     RUN_SUITE(test_multithreaded_stress);
     RUN_SUITE(test_all_343_xcode_symbols_dlsym);
+    RUN_SUITE(test_tcc_permissions_and_window_list);
+    RUN_SUITE(test_display_queries_and_colorspace_caps);
+    RUN_SUITE(test_pdf_tagged_structure_and_context_reset);
+    RUN_SUITE(test_stderr_diagnostic_logging);
     printf("----------------------------------------\n");
     printf("Suites passed: %d | Checks: %d total, %d failed\n",
            g_suites_passed, g_total_checks, g_failed_checks);
