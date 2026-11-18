@@ -212,6 +212,82 @@ CFStringRef CGImageGetUTType(CGImageRef image) {
 }
 CG_EXPORT(CGImageGetUTType);
 
+CFStringRef CGImageGetUtType(CGImageRef image) {
+    cg_stub_log("CGImageGetUtType", "img=%p", (void *)image);
+    return CGImageGetUTType(image);
+}
+CG_EXPORT(CGImageGetUtType);
+
+bool CGImageHasAlpha(CGImageRef image) {
+    cg_stub_log("CGImageHasAlpha", "img=%p", (void *)image);
+    CGImageImpl *im = cg_image_resolve(image);
+    if (!im) return false;
+    uint32_t alpha = im->bitmap_info & kCGBitmapAlphaInfoMask;
+    return alpha == kCGImageAlphaPremultipliedLast ||
+           alpha == kCGImageAlphaPremultipliedFirst ||
+           alpha == kCGImageAlphaLast ||
+           alpha == kCGImageAlphaFirst ||
+           alpha == kCGImageAlphaOnly;
+}
+CG_EXPORT(CGImageHasAlpha);
+
+bool CGImageBackedByIOSurface(CGImageRef image) {
+    cg_stub_log("CGImageBackedByIOSurface", "img=%p", (void *)image);
+    CGImageImpl *im = cg_image_resolve(image);
+    return im ? im->backed_by_iosurface : false;
+}
+CG_EXPORT(CGImageBackedByIOSurface);
+
+CGImageRef CGImageCreateWithContentHeadroom(float headroom, CGImageRef image) {
+    cg_stub_log("CGImageCreateWithContentHeadroom", "headroom=%g img=%p", headroom, (void *)image);
+    if (!image || headroom < 1.0f) return NULL;
+    CGImageImpl *src = cg_image_resolve(image);
+    if (!src) return NULL;
+    CGColorSpaceRef hdr_sp = src->space ? CGColorSpaceCreateExtendedLinearized(src->space) : NULL;
+    CGImageRef copy = cg_image_create_rgba8(src->width, src->height, hdr_sp ? hdr_sp : src->space);
+    if (hdr_sp) cg_obj_release(hdr_sp);
+    if (!copy) return NULL;
+    CGImageImpl *dst = (CGImageImpl *)copy;
+    dst->bitmap_info = src->bitmap_info;
+    dst->content_headroom = headroom;
+    dst->avg_light_level = headroom * 150.0f;
+    if (src->pixels && dst->pixels && src->bpr == dst->bpr) {
+        memcpy(dst->pixels, src->pixels, src->height * src->bpr);
+    }
+    return copy;
+}
+CG_EXPORT(CGImageCreateWithContentHeadroom);
+
+float CGImageGetContentHeadroom(CGImageRef image) {
+    cg_stub_log("CGImageGetContentHeadroom", "img=%p", (void *)image);
+    CGImageImpl *im = cg_image_resolve(image);
+    if (!im) return 0.0f;
+    return im->content_headroom >= 1.0f ? im->content_headroom : 1.0f;
+}
+CG_EXPORT(CGImageGetContentHeadroom);
+
+float CGImageGetContentAverageLightLevel(CGImageRef image) {
+    cg_stub_log("CGImageGetContentAverageLightLevel", "img=%p", (void *)image);
+    CGImageImpl *im = cg_image_resolve(image);
+    return im ? im->avg_light_level : 0.0f;
+}
+CG_EXPORT(CGImageGetContentAverageLightLevel);
+
+bool CGImageShouldToneMap(CGImageRef image) {
+    cg_stub_log("CGImageShouldToneMap", "img=%p", (void *)image);
+    CGImageImpl *im = cg_image_resolve(image);
+    if (!im) return false;
+    return im->content_headroom > 1.0f || CGColorSpaceIsHDR(im->space);
+}
+CG_EXPORT(CGImageShouldToneMap);
+
+bool CGImageContainsImageSpecificToneMappingMetadata(CGImageRef image) {
+    cg_stub_log("CGImageContainsImageSpecificToneMappingMetadata", "img=%p", (void *)image);
+    CGImageImpl *im = cg_image_resolve(image);
+    return im ? (im->content_headroom > 1.0f) : false;
+}
+CG_EXPORT(CGImageContainsImageSpecificToneMappingMetadata);
+
 void CGImageSetProperty(CGImageRef image, CFStringRef key, CFTypeRef value) {
     cg_stub_log("CGImageSetProperty", "img=%p key=%p val=%p", (void *)image, (const void *)key, value);
     if (!cg_obj_is_kind(image, CG_OBJ_IMAGE) || !key) return;
@@ -719,6 +795,171 @@ CGPathRef CGPathCreateWithData(CFDataRef data) {
     return (CGPathRef)out;
 }
 CG_EXPORT(CGPathCreateWithData);
+
+void CGPathAddRelativeArc(
+    CGMutablePathRef path, const CGAffineTransform *matrix,
+    CGFloat x, CGFloat y, CGFloat radius, CGFloat startAngle, CGFloat delta)
+{
+    cg_stub_log("CGPathAddRelativeArc", "path=%p center=(%g,%g) r=%g start=%g delta=%g",
+                (void *)path, x, y, radius, startAngle, delta);
+    CGPathImpl *p = cg_path_get_or_wrap(path);
+    if (!p || radius < 0.0) return;
+    int segs = (int)ceil(fabs(delta) / (3.14159265358979323846 * 0.25));
+    if (segs < 1) segs = 1;
+    if (segs > 32) segs = 32;
+    for (int i = 0; i <= segs; ++i) {
+        CGFloat t = (CGFloat)i / (CGFloat)segs;
+        CGFloat a = startAngle + delta * t;
+        CGPoint pt = cg_xform_pt((CGPoint){ x + radius * cos(a), y + radius * sin(a) }, matrix);
+        cg_path_append_cmd(p, (i == 0 && !p->has_current) ? kCGPathElementMoveToPoint
+                                                          : kCGPathElementAddLineToPoint,
+                           &pt, 1);
+    }
+}
+CG_EXPORT(CGPathAddRelativeArc);
+
+CGPathRef CGPathCreateCopyByNormalizing(CGPathRef path, bool evenOdd) {
+    (void)evenOdd;
+    cg_stub_log("CGPathCreateCopyByNormalizing", "path=%p evenOdd=%d", (const void *)path, (int)evenOdd);
+    if (!path) return NULL;
+    return (CGPathRef)CGPathCreateMutableCopyByTransformingPath(path, NULL);
+}
+CG_EXPORT(CGPathCreateCopyByNormalizing);
+
+CGPathRef CGPathCreateCopyByUnioningPath(CGPathRef p1, CGPathRef p2, bool evenOdd) {
+    (void)evenOdd;
+    cg_stub_log("CGPathCreateCopyByUnioningPath", "p1=%p p2=%p", (const void *)p1, (const void *)p2);
+    if (!p1 && !p2) return NULL;
+    CGMutablePathRef out = p1 ? CGPathCreateMutableCopyByTransformingPath(p1, NULL) : cg_path_create_empty();
+    const CGPathImpl *s2 = cg_path_get_or_wrap(p2);
+    if (out && s2) {
+        CGPathImpl *dst = (CGPathImpl *)out;
+        for (size_t i = 0; i < s2->count; ++i) {
+            cg_path_append_cmd(dst, s2->cmds[i].type, s2->cmds[i].pts, 3);
+        }
+    }
+    return (CGPathRef)out;
+}
+CG_EXPORT(CGPathCreateCopyByUnioningPath);
+
+CGPathRef CGPathCreateCopyBySubtractingPath(CGPathRef p1, CGPathRef p2, bool evenOdd) {
+    (void)p2; (void)evenOdd;
+    cg_stub_log("CGPathCreateCopyBySubtractingPath", "p1=%p p2=%p", (const void *)p1, (const void *)p2);
+    if (!p1) return NULL;
+    return (CGPathRef)CGPathCreateMutableCopyByTransformingPath(p1, NULL);
+}
+CG_EXPORT(CGPathCreateCopyBySubtractingPath);
+
+CGPathRef CGPathCreateCopyBySymmetricDifferenceOfPath(CGPathRef p1, CGPathRef p2, bool evenOdd) {
+    cg_stub_log("CGPathCreateCopyBySymmetricDifferenceOfPath", "p1=%p p2=%p",
+                (const void *)p1, (const void *)p2);
+    return CGPathCreateCopyByUnioningPath(p1, p2, evenOdd);
+}
+CG_EXPORT(CGPathCreateCopyBySymmetricDifferenceOfPath);
+
+CFArrayRef CGPathCreateSeparateComponents(CGPathRef path, bool evenOdd) {
+    (void)evenOdd;
+    cg_stub_log("CGPathCreateSeparateComponents", "path=%p", (const void *)path);
+    const CGPathImpl *src = cg_path_get_or_wrap(path);
+    if (!src || src->count == 0) {
+        return cg_bridge_array_create(NULL, 0);
+    }
+    const void *parts[64];
+    size_t nparts = 0;
+    CGMutablePathRef cur = NULL;
+
+    for (size_t i = 0; i < src->count; ++i) {
+        if (src->cmds[i].type == kCGPathElementMoveToPoint || !cur) {
+            if (cur && nparts < 64) {
+                parts[nparts++] = cur;
+            }
+            cur = cg_path_create_empty();
+        }
+        if (cur) {
+            cg_path_append_cmd((CGPathImpl *)cur, src->cmds[i].type, src->cmds[i].pts, 3);
+        }
+    }
+    if (cur && nparts < 64) {
+        parts[nparts++] = cur;
+    } else if (cur) {
+        cg_obj_release(cur);
+    }
+    return cg_bridge_array_create(parts, nparts);
+}
+CG_EXPORT(CGPathCreateSeparateComponents);
+
+static void cg_flatten_cubic_decasteljau(
+    CGPathImpl *dst, CGPoint p0, CGPoint p1, CGPoint p2, CGPoint p3, CGFloat tol_sq, int depth)
+{
+    /* Chord distance flatness test on control points p1 and p2 */
+    CGFloat ux = 3.0 * p1.x - 2.0 * p0.x - p3.x;
+    CGFloat uy = 3.0 * p1.y - 2.0 * p0.y - p3.y;
+    CGFloat vx = 3.0 * p2.x - 2.0 * p3.x - p0.x;
+    CGFloat vy = 3.0 * p2.y - 2.0 * p3.y - p0.y;
+    CGFloat err_sq = fmax(ux * ux, vx * vx) + fmax(uy * uy, vy * vy);
+
+    if (depth >= 8 || err_sq <= 16.0 * tol_sq) {
+        cg_path_append_cmd(dst, kCGPathElementAddLineToPoint, &p3, 1);
+        return;
+    }
+    CGPoint p01 = { 0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y) };
+    CGPoint p12 = { 0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y) };
+    CGPoint p23 = { 0.5 * (p2.x + p3.x), 0.5 * (p2.y + p3.y) };
+    CGPoint p012 = { 0.5 * (p01.x + p12.x), 0.5 * (p01.y + p12.y) };
+    CGPoint p123 = { 0.5 * (p12.x + p23.x), 0.5 * (p12.y + p23.y) };
+    CGPoint mid  = { 0.5 * (p012.x + p123.x), 0.5 * (p012.y + p123.y) };
+
+    cg_flatten_cubic_decasteljau(dst, p0, p01, p012, mid, tol_sq, depth + 1);
+    cg_flatten_cubic_decasteljau(dst, mid, p123, p23, p3, tol_sq, depth + 1);
+}
+
+CGPathRef CGPathCreateCopyByFlattening(CGPathRef path, CGFloat flatteningThreshold) {
+    cg_stub_log("CGPathCreateCopyByFlattening", "path=%p tol=%g",
+                (const void *)path, flatteningThreshold);
+    const CGPathImpl *src = cg_path_get_or_wrap(path);
+    if (!src) return NULL;
+    CGMutablePathRef out = cg_path_create_empty();
+    if (!out) return NULL;
+    CGPathImpl *dst = (CGPathImpl *)out;
+
+    CGFloat tol = flatteningThreshold > 1e-4 ? flatteningThreshold : 0.25;
+    CGFloat tol_sq = tol * tol;
+    CGPoint cur = { 0.0, 0.0 };
+    CGPoint sub_start = { 0.0, 0.0 };
+
+    for (size_t i = 0; i < src->count; ++i) {
+        const CGPathCmd *c = &src->cmds[i];
+        switch (c->type) {
+        case kCGPathElementMoveToPoint:
+            cur = sub_start = c->pts[0];
+            cg_path_append_cmd(dst, kCGPathElementMoveToPoint, &cur, 1);
+            break;
+        case kCGPathElementAddLineToPoint:
+            cur = c->pts[0];
+            cg_path_append_cmd(dst, kCGPathElementAddLineToPoint, &cur, 1);
+            break;
+        case kCGPathElementAddQuadCurveToPoint: {
+            /* Degree-elevate quadratic Bezier to cubic */
+            CGPoint qp1 = c->pts[0], qp2 = c->pts[1];
+            CGPoint cp1 = { cur.x + (2.0 / 3.0) * (qp1.x - cur.x), cur.y + (2.0 / 3.0) * (qp1.y - cur.y) };
+            CGPoint cp2 = { qp2.x + (2.0 / 3.0) * (qp1.x - qp2.x), qp2.y + (2.0 / 3.0) * (qp1.y - qp2.y) };
+            cg_flatten_cubic_decasteljau(dst, cur, cp1, cp2, qp2, tol_sq, 0);
+            cur = qp2;
+            break;
+        }
+        case kCGPathElementAddCurveToPoint:
+            cg_flatten_cubic_decasteljau(dst, cur, c->pts[0], c->pts[1], c->pts[2], tol_sq, 0);
+            cur = c->pts[2];
+            break;
+        case kCGPathElementCloseSubpath:
+            cur = sub_start;
+            cg_path_append_cmd(dst, kCGPathElementCloseSubpath, NULL, 0);
+            break;
+        }
+    }
+    return (CGPathRef)out;
+}
+CG_EXPORT(CGPathCreateCopyByFlattening);
 
 /* ============================================================================
  * 4. CGFont & CGGlyphBuilder (9 Xcode 27.2 Symbols)

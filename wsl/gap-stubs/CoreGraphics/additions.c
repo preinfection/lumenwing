@@ -398,6 +398,7 @@ DEFINE_CG_CONST_STRING(kCGSSessionOnConsoleKey,                 "kCGSSessionOnCo
 DEFINE_CG_CONST_STRING(kCGSUpdateIntervals,                     "kCGSUpdateIntervals");
 DEFINE_CG_CONST_STRING(kCGSUpdatePreparationInterval,           "kCGSUpdatePreparationInterval");
 DEFINE_CG_CONST_STRING(kCGSUpdateRenderInterval,                "kCGSUpdateRenderInterval");
+DEFINE_CG_CONST_STRING(kCGDisplayShowDuplicateLowResolutionModes, "kCGDisplayShowDuplicateLowResolutionModes");
 
 __attribute__((constructor))
 static void cg_register_static_constants(void) {
@@ -422,7 +423,8 @@ static void cg_register_static_constants(void) {
         &s_obj_kCGSSessionOnConsoleKey,
         &s_obj_kCGSUpdateIntervals,
         &s_obj_kCGSUpdatePreparationInterval,
-        &s_obj_kCGSUpdateRenderInterval
+        &s_obj_kCGSUpdateRenderInterval,
+        &s_obj_kCGDisplayShowDuplicateLowResolutionModes
     };
     pthread_mutex_lock(&g_obj_mutex);
     for (size_t i = 0; i < sizeof(statics) / sizeof(statics[0]); ++i) {
@@ -717,6 +719,7 @@ CGColorRef CGAdditionsColorCreate(CGColorSpaceRef space, const CGFloat *componen
     if (!c) return NULL;
     c->space = (CGColorSpaceRef)cg_obj_retain(space);
     c->num_components = cs->num_components;
+    c->content_headroom = cs->is_hdr ? 4.0f : 1.0f;
     size_t total = cs->num_components + 1;
     if (total > 8) total = 8;
     for (size_t i = 0; i < total; ++i) {
@@ -1159,6 +1162,138 @@ CGColorConversionInfoRef CGColorConversionInfoCreateWithOptions(
 }
 CG_EXPORT(CGColorConversionInfoCreateWithOptions);
 
+CGColorRef CGColorSpaceCopyDefaultColor(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceCopyDefaultColor", "space=%p", (void *)space);
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    if (!cs) return NULL;
+    CGFloat comps[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    comps[cs->num_components] = 1.0; /* opaque alpha */
+    return CGAdditionsColorCreate(space, comps);
+}
+CG_EXPORT(CGColorSpaceCopyDefaultColor);
+
+bool CGColorSpaceIsLabBased(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceIsLabBased", "space=%p", (void *)space);
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    return cs ? (cs->model == kCGColorSpaceModelLab) : false;
+}
+CG_EXPORT(CGColorSpaceIsLabBased);
+
+bool CGColorSpaceUsesITUR_2100TF(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceUsesITUR_2100TF", "space=%p", (void *)space);
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    return cs ? (cs->is_hlg || cs->is_pq) : false;
+}
+CG_EXPORT(CGColorSpaceUsesITUR_2100TF);
+
+CGColorSpaceRef CGColorSpaceCreateLinearized(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceCreateLinearized", "space=%p", (void *)space);
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    if (!cs || (cs->model != kCGColorSpaceModelRGB && cs->model != kCGColorSpaceModelMonochrome)) {
+        return NULL;
+    }
+    if (strcmp(cs->family, "DisplayP3") == 0) {
+        return CGAdditionsColorSpaceCreateNamed(
+            cs->is_extended ? "kCGColorSpaceExtendedLinearDisplayP3" : "kCGColorSpaceLinearDisplayP3");
+    }
+    if (strcmp(cs->family, "ITUR_2020") == 0) {
+        return CGAdditionsColorSpaceCreateNamed(
+            cs->is_extended ? "kCGColorSpaceExtendedLinearITUR_2020" : "kCGColorSpaceLinearITUR_2020");
+    }
+    if (cs->model == kCGColorSpaceModelMonochrome) {
+        return CGAdditionsColorSpaceCreateNamed(
+            cs->is_extended ? "kCGColorSpaceExtendedLinearGray" : "kCGColorSpaceLinearGray");
+    }
+    return CGAdditionsColorSpaceCreateNamed(
+        cs->is_extended ? "kCGColorSpaceExtendedLinearSRGB" : "kCGColorSpaceLinearSRGB");
+}
+CG_EXPORT(CGColorSpaceCreateLinearized);
+
+CGColorSpaceRef CGColorSpaceCreateExtendedLinearized(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceCreateExtendedLinearized", "space=%p", (void *)space);
+    CGColorSpaceRef lin = CGColorSpaceCreateLinearized(space);
+    if (!lin) return NULL;
+    CGColorSpaceRef ext = CGColorSpaceCreateExtended(lin);
+    cg_obj_release(lin);
+    return ext;
+}
+CG_EXPORT(CGColorSpaceCreateExtendedLinearized);
+
+CGColorSpaceRef CGColorSpaceCreateHLGBased(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceCreateHLGBased", "space=%p", (void *)space);
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    if (!cs || cs->model != kCGColorSpaceModelRGB) return NULL;
+    if (strcmp(cs->family, "DisplayP3") == 0) {
+        return CGAdditionsColorSpaceCreateNamed("kCGColorSpaceDisplayP3_HLG");
+    }
+    if (strcmp(cs->family, "ITUR_709") == 0) {
+        return CGAdditionsColorSpaceCreateNamed("kCGColorSpaceITUR_709_HLG");
+    }
+    return CGAdditionsColorSpaceCreateNamed("kCGColorSpaceITUR_2100_HLG");
+}
+CG_EXPORT(CGColorSpaceCreateHLGBased);
+
+CGColorSpaceRef CGColorSpaceCreatePQBased(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceCreatePQBased", "space=%p", (void *)space);
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    if (!cs || cs->model != kCGColorSpaceModelRGB) return NULL;
+    if (strcmp(cs->family, "DisplayP3") == 0) {
+        return CGAdditionsColorSpaceCreateNamed("kCGColorSpaceDisplayP3_PQ");
+    }
+    if (strcmp(cs->family, "ITUR_709") == 0) {
+        return CGAdditionsColorSpaceCreateNamed("kCGColorSpaceITUR_709_PQ");
+    }
+    return CGAdditionsColorSpaceCreateNamed("kCGColorSpaceITUR_2100_PQ");
+}
+CG_EXPORT(CGColorSpaceCreatePQBased);
+
+CGColorSpaceRef CGColorSpaceClone(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceClone", "space=%p", (void *)space);
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    if (!cs) return NULL;
+    if (cs->model == kCGColorSpaceModelIndexed && cs->base_space && cs->color_table && cs->table_count > 0) {
+        return CGColorSpaceCreateIndexed(cs->base_space, cs->table_count - 1, cs->color_table);
+    }
+    return CGAdditionsColorSpaceCreateNamed(cs->name);
+}
+CG_EXPORT(CGColorSpaceClone);
+
+CFDictionaryRef CGColorSpaceCopyFlexGTCInfo(CGColorSpaceRef space) {
+    cg_stub_log("CGColorSpaceCopyFlexGTCInfo", "space=%p", (void *)space);
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    if (!cs || !cs->is_hdr) return NULL;
+    const char *keys[1] = { "Headroom" };
+    const void *vals[1] = { (const void *)4 };
+    return cg_bridge_dict_create_simple(keys, vals, 1);
+}
+CG_EXPORT(CGColorSpaceCopyFlexGTCInfo);
+
+CGColorRef CGColorCreateWithContentHeadroom(
+    float headroom, CGColorSpaceRef space,
+    CGFloat red, CGFloat green, CGFloat blue, CGFloat alpha)
+{
+    cg_stub_log("CGColorCreateWithContentHeadroom", "headroom=%g space=%p rgba=(%g,%g,%g,%g)",
+                headroom, (void *)space, red, green, blue, alpha);
+    if (!space || headroom < 1.0f) return NULL;
+    CGColorSpaceImpl *cs = cg_colorspace_get_or_wrap(space);
+    if (!cs || cs->model != kCGColorSpaceModelRGB) return NULL;
+    CGFloat comps[4] = { red, green, blue, alpha };
+    CGColorRef col = CGAdditionsColorCreate(space, comps);
+    if (col) {
+        ((CGColorImpl *)col)->content_headroom = headroom;
+    }
+    return col;
+}
+CG_EXPORT(CGColorCreateWithContentHeadroom);
+
+float CGColorGetContentHeadroom(CGColorRef color) {
+    cg_stub_log("CGColorGetContentHeadroom", "color=%p", (void *)color);
+    CGColorImpl *c = cg_color_get_or_wrap(color);
+    if (!c) return 0.0f;
+    return c->content_headroom >= 1.0f ? c->content_headroom : 1.0f;
+}
+CG_EXPORT(CGColorGetContentHeadroom);
+
 float CGColorCurveGetGamma(CGColorCurveRef curve) {
     cg_stub_log("CGColorCurveGetGamma", "curve=%p", (void *)curve);
     if (cg_obj_is_kind(curve, CG_OBJ_COLOR_CURVE)) {
@@ -1481,6 +1616,8 @@ CGImageRef cg_image_create_rgba8(size_t width, size_t height, CGColorSpaceRef sp
     im->space = space ? (CGColorSpaceRef)cg_obj_retain(space) : cg_colorspace_srgb_singleton();
     im->pixels = (uint8_t *)calloc(height, im->bpr);
     im->owns_pixels = true;
+    im->content_headroom = 1.0f;
+    im->avg_light_level = 100.0f;
     snprintf(im->ut_type, sizeof(im->ut_type), "public.png");
     return (CGImageRef)im;
 }

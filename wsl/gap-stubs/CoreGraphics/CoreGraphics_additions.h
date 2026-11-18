@@ -211,6 +211,9 @@ typedef struct CGSBoundingShape *CGSBoundingShapeRef;
 typedef struct __CGEvent *CGEventRef;
 typedef struct __CGEventTapProxy *CGEventTapProxy;
 typedef struct __CFMachPort *CFMachPortRef;
+typedef struct CGDisplayMode *CGDisplayModeRef;
+typedef struct CGPDFDocument *CGPDFDocumentRef;
+typedef const struct __CFUUID *CFUUIDRef;
 
 /* Sequential CGDataProvider Callbacks */
 typedef size_t (*CGDataProviderGetBytesCallback)(void *info, void *buffer, size_t count);
@@ -260,6 +263,7 @@ CGMutablePathRef CGAdditionsPathCreateMutable(void);
 size_t           CGAdditionsPathGetElementCount(CGPathRef path);
 CGFontRef        CGAdditionsFontCreate(const char *name);
 CGFunctionRef    CGAdditionsFunctionCreateLinear(CGFloat scale, CGFloat bias, bool isIdentity);
+CGDisplayModeRef CGAdditionsDisplayModeCreate(size_t width, size_t height, size_t pixelWidth, size_t pixelHeight, double refreshRate);
 
 /* ============================================================================
  * 3. Exported Global Constants (22 Xcode 27.2 Symbols)
@@ -681,6 +685,78 @@ const char              *CGPDFTagTypeGetName(int32_t tagType);
 void                     CGPDFContextBeginTag(CGContextRef c, int32_t tagType, CFDictionaryRef tagProperties);
 void                     CGPDFContextEndTag(CGContextRef c);
 void                     CGContextResetState(CGContextRef c);
+
+/* ============================================================================
+ * 10. Phase 6 & 7 Deep Extensions: HDR/EDR, Path Boolean/DeCasteljau,
+ *     CoreDeviceUtilities DisplayMode/UUID & Extended CGS Window APIs (55 Syms)
+ * ============================================================================ */
+
+extern CFStringRef kCGDisplayShowDuplicateLowResolutionModes;
+
+/* ColorSpace & Color HDR / Linear / Headroom Extensions */
+CGColorRef        CGColorSpaceCopyDefaultColor(CGColorSpaceRef space);
+bool              CGColorSpaceIsLabBased(CGColorSpaceRef space);
+bool              CGColorSpaceUsesITUR_2100TF(CGColorSpaceRef space);
+CGColorSpaceRef   CGColorSpaceCreateLinearized(CGColorSpaceRef space);
+CGColorSpaceRef   CGColorSpaceCreateExtendedLinearized(CGColorSpaceRef space);
+CGColorSpaceRef   CGColorSpaceCreateHLGBased(CGColorSpaceRef space);
+CGColorSpaceRef   CGColorSpaceCreatePQBased(CGColorSpaceRef space);
+CGColorSpaceRef   CGColorSpaceClone(CGColorSpaceRef space);
+CFDictionaryRef   CGColorSpaceCopyFlexGTCInfo(CGColorSpaceRef space);
+CGColorRef        CGColorCreateWithContentHeadroom(float headroom, CGColorSpaceRef space, CGFloat red, CGFloat green, CGFloat blue, CGFloat alpha);
+float             CGColorGetContentHeadroom(CGColorRef color);
+
+/* Context EDR, Tone Mapping & PDFDocument Queries */
+void              CGContextSetEDRTargetHeadroom(CGContextRef c, float headroom);
+float             CGContextGetEDRTargetHeadroom(CGContextRef c);
+bool              CGContextDrawImageApplyingToneMapping(CGContextRef c, CGRect r, CGImageRef image, uint32_t mode, CFDictionaryRef options);
+CFDictionaryRef   CGPDFDocumentGetOutline(CGPDFDocumentRef doc);
+uint32_t          CGPDFDocumentGetAccessPermissions(CGPDFDocumentRef doc);
+bool              CGPDFDocumentIsLinearized(CGPDFDocumentRef doc);
+
+/* Image HDR / Alpha / IOSurface & Path Boolean / De Casteljau Extensions */
+CFStringRef       CGImageGetUtType(CGImageRef image);
+bool              CGImageHasAlpha(CGImageRef image);
+bool              CGImageBackedByIOSurface(CGImageRef image);
+CGImageRef        CGImageCreateWithContentHeadroom(float headroom, CGImageRef image);
+float             CGImageGetContentHeadroom(CGImageRef image);
+float             CGImageGetContentAverageLightLevel(CGImageRef image);
+bool              CGImageShouldToneMap(CGImageRef image);
+bool              CGImageContainsImageSpecificToneMappingMetadata(CGImageRef image);
+
+void              CGPathAddRelativeArc(CGMutablePathRef path, const CGAffineTransform *matrix, CGFloat x, CGFloat y, CGFloat radius, CGFloat startAngle, CGFloat delta);
+CGPathRef         CGPathCreateCopyByNormalizing(CGPathRef path, bool evenOdd);
+CGPathRef         CGPathCreateCopyByUnioningPath(CGPathRef p1, CGPathRef p2, bool evenOdd);
+CGPathRef         CGPathCreateCopyBySubtractingPath(CGPathRef p1, CGPathRef p2, bool evenOdd);
+CGPathRef         CGPathCreateCopyBySymmetricDifferenceOfPath(CGPathRef p1, CGPathRef p2, bool evenOdd);
+CFArrayRef        CGPathCreateSeparateComponents(CGPathRef path, bool evenOdd);
+CGPathRef         CGPathCreateCopyByFlattening(CGPathRef path, CGFloat flatteningThreshold);
+
+/* CoreDeviceUtilities DisplayMode, UUID, ScrollWheel2 & Extended CGS Window APIs */
+int               CGDisplayIsAsleep(CGDirectDisplayID display);
+size_t            CGDisplayModeGetPixelHeight(CGDisplayModeRef mode);
+uint32_t          CGDisplayModeGetIOFlags(CGDisplayModeRef mode);
+int32_t           CGDisplayModeGetIODisplayModeID(CGDisplayModeRef mode);
+bool              CGDisplayModeIsUsableForDesktopGUI(CGDisplayModeRef mode);
+CFTypeID          CGDisplayModeGetTypeID(void);
+CFUUIDRef         CGDisplayCreateUUIDFromDisplayID(CGDirectDisplayID display);
+CGDirectDisplayID CGDisplayGetDisplayIDFromUUID(CFUUIDRef uuid);
+CFDictionaryRef   CGSCopyDisplayInfoDictionary(CGDirectDisplayID display);
+CFUUIDRef         CGSCopyDisplayUUID(CGDirectDisplayID display);
+
+CGEventRef        CGEventCreateScrollWheelEvent2(void *source, uint32_t units, uint32_t wheelCount, int32_t wheel1, int32_t wheel2, int32_t wheel3);
+
+CGError           CGSGetNumberOfDisplays(uint32_t *outCount);
+CGError           CGSGetActiveDisplayList(uint32_t maxDisplays, CGDirectDisplayID *outDisplays, uint32_t *outCount);
+CGError           CGSGetWindowLevel(CGSConnectionID cid, CGWindowID wid, int32_t *outLevel);
+CGError           CGSSetWindowLevel(CGSConnectionID cid, CGWindowID wid, int32_t level);
+CGError           CGSGetWindowAlpha(CGSConnectionID cid, CGWindowID wid, float *outAlpha);
+CGError           CGSSetWindowOpacity(CGSConnectionID cid, CGWindowID wid, bool isOpaque);
+CGError           CGSFlushWindowContentRegion(CGSConnectionID cid, CGWindowID wid, CGRegionRef region);
+CGError           CGSGetOnScreenWindowCount(CGSConnectionID cid, CGSConnectionID targetCid, int32_t *outCount);
+CGError           CGSGetOnScreenWindowList(CGSConnectionID cid, CGSConnectionID targetCid, int32_t maxCount, CGWindowID *outList, int32_t *outCount);
+CGError           CGSGetWorkspaceWindowCount(CGSConnectionID cid, int32_t workspace, int32_t *outCount);
+CGError           CGSGetWorkspaceWindowList(CGSConnectionID cid, int32_t workspace, int32_t maxCount, CGWindowID *outList, int32_t *outCount);
 
 #ifdef __cplusplus
 }

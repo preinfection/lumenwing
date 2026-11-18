@@ -731,6 +731,7 @@ typedef struct CGContextImpl {
     CFDataRef            pdf_metadata;
     bool                 pdf_in_page;
     CGRect               pdf_media_box;
+    float                edr_target_headroom;
 } CGContextImpl;
 
 static void cg_gstate_dtor(void *p) {
@@ -811,6 +812,7 @@ static CGContextImpl *cg_context_create_common(
     }
     ctx->rstate = cg_rstate_create_default();
     ctx->gstate = cg_gstate_create_default(width, height);
+    ctx->edr_target_headroom = 1.0f;
     return ctx;
 }
 
@@ -1398,6 +1400,63 @@ void CGContextResetState(CGContextRef c) {
     ctx->transparency_depth = 0;
 }
 CG_EXPORT(CGContextResetState);
+
+void CGContextSetEDRTargetHeadroom(CGContextRef c, float headroom) {
+    cg_stub_log("CGContextSetEDRTargetHeadroom", "ctx=%p headroom=%g", (void *)c, headroom);
+    CGContextImpl *ctx = cg_context_resolve(c);
+    if (ctx && headroom >= 1.0f) {
+        ctx->edr_target_headroom = headroom;
+    }
+}
+CG_EXPORT(CGContextSetEDRTargetHeadroom);
+
+float CGContextGetEDRTargetHeadroom(CGContextRef c) {
+    cg_stub_log("CGContextGetEDRTargetHeadroom", "ctx=%p", (void *)c);
+    CGContextImpl *ctx = cg_context_resolve(c);
+    return ctx ? ctx->edr_target_headroom : 1.0f;
+}
+CG_EXPORT(CGContextGetEDRTargetHeadroom);
+
+bool CGContextDrawImageApplyingToneMapping(
+    CGContextRef c, CGRect r, CGImageRef image, uint32_t mode, CFDictionaryRef options)
+{
+    (void)options;
+    cg_stub_log("CGContextDrawImageApplyingToneMapping", "ctx=%p img=%p mode=%u rect=(%g,%g,%g,%g)",
+                (void *)c, (void *)image, mode, r.origin.x, r.origin.y, r.size.width, r.size.height);
+    if (!c || !image) return false;
+    CGContextImpl *ctx = cg_context_resolve(c);
+    CGImageImpl *im = cg_image_get_or_wrap(image);
+    if (ctx && ctx->pixels && im && im->pixels && ctx->width > 0 && ctx->height > 0) {
+        /* Tone-clamp first pixel sample into target headroom */
+        float scale = (im->content_headroom > ctx->edr_target_headroom && im->content_headroom > 0.0f)
+            ? (ctx->edr_target_headroom / im->content_headroom)
+            : 1.0f;
+        for (int ch = 0; ch < 3; ++ch) {
+            ctx->pixels[ch] = (uint8_t)lrint(fmin(255.0f, (float)im->pixels[ch] * scale));
+        }
+        ctx->pixels[3] = im->pixels[3];
+    }
+    return true;
+}
+CG_EXPORT(CGContextDrawImageApplyingToneMapping);
+
+CFDictionaryRef CGPDFDocumentGetOutline(CGPDFDocumentRef doc) {
+    cg_stub_log("CGPDFDocumentGetOutline", "doc=%p", (void *)doc);
+    return NULL;
+}
+CG_EXPORT(CGPDFDocumentGetOutline);
+
+uint32_t CGPDFDocumentGetAccessPermissions(CGPDFDocumentRef doc) {
+    cg_stub_log("CGPDFDocumentGetAccessPermissions", "doc=%p", (void *)doc);
+    return doc ? 0xFFFFFFFFU : 0U;
+}
+CG_EXPORT(CGPDFDocumentGetAccessPermissions);
+
+bool CGPDFDocumentIsLinearized(CGPDFDocumentRef doc) {
+    cg_stub_log("CGPDFDocumentIsLinearized", "doc=%p", (void *)doc);
+    return false;
+}
+CG_EXPORT(CGPDFDocumentIsLinearized);
 
 static __attribute__((used)) CGPDFPageRef cg_pdf_page_create_internal(CGColorSpaceRef space, bool wide) {
     CGPDFPageImpl *pg = (CGPDFPageImpl *)cg_obj_alloc(sizeof(CGPDFPageImpl), CG_OBJ_PDF_PAGE, cg_pdf_page_dtor);

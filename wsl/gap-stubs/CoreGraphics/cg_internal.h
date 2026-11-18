@@ -111,7 +111,9 @@ typedef enum CGObjectKind {
     CG_OBJ_EVENT_TAP,
     CG_OBJ_METAL_DEVICE,
     CG_OBJ_IOSURFACE,
-    CG_OBJ_CIFILTER
+    CG_OBJ_CIFILTER,
+    CG_OBJ_DISPLAY_MODE,
+    CG_OBJ_UUID
 } CGObjectKind;
 
 typedef void (*CGObjectDestructor)(void *obj);
@@ -174,6 +176,7 @@ typedef struct CGColorImpl {
     CGColorSpaceRef space;
     size_t          num_components; /* excluding alpha; total = num_components + 1 */
     CGFloat         components[8];  /* components[num_components] = alpha */
+    float           content_headroom;
 } CGColorImpl;
 
 CGColorSpaceImpl *cg_colorspace_get_or_wrap(CGColorSpaceRef space);
@@ -211,6 +214,9 @@ typedef struct CGImageImpl {
     uint8_t           *pixels;
     bool               owns_pixels;
     bool               is_subimage;
+    bool               backed_by_iosurface;
+    float              content_headroom;
+    float              avg_light_level;
     CGRect             subimage_rect;
     CGImageRef         mask_image;
     CGImageProviderRef provider;
