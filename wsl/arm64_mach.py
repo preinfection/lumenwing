@@ -219,7 +219,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,228,234,235,240,241,266,286,327,336,338,339,340,344,345,346,366,381,396,398,399,406,414,461,462,463,464,465,466,470,472,475,483,500,494,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,228,234,235,236,237,238,239,240,241,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,461,462,463,464,465,466,467,468,470,472,475,483,500,494,517,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -1157,12 +1157,30 @@ class MachVM:
                 if (args[0]&0xffffffff) not in self.files:return 0,9
             else:
                 path=self.c_string(args[0]);event.update(path=path)
-                if self.host_path(path) is None:return 0,2
+                if self.host_path(path) is None and (not (options&1) or self.link_at(path) is None):return 0,2
             if number in (240,241):return 0,0
             name=self.c_string(args[1]);event.update(attribute=name)
             if not name:return 0,22
             if len(name.encode())>127:return 0,63 # XATTR_MAXNAMELEN
             return 0,93 # ENOATTR
+        if number in (236,237,238,239): # setxattr, fsetxattr, removexattr, fremovexattr: xnu vfs_syscalls.c.
+            descriptor_form=number in (237,239);options=(args[5] if number in (236,237) else args[2])&0xffffffff
+            event.update(options=hex(options))
+            if options&0x18:return 0,22
+            if descriptor_form and options&1:return 0,22
+            if options&~0x27:raise ValueError(f'extended attribute call {number} options {options:#x} are not implemented')
+            if descriptor_form:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                if self.writable_host(entry['path']) is None:return 0,30 # EROFS
+            else:
+                path=self.c_string(args[0]);event.update(path=path)
+                target=self.writable_host(path)
+                if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            name=self.c_string(args[1]);event.update(attribute=name)
+            if not name:return 0,22
+            if len(name.encode())>127:return 0,63
+            return (0,93) if number in (238,239) else (0,45) # ENOATTR on remove; ENOTSUP on set (volume holds no Darwin xattrs).
         if number==73:return self.bsd_munmap(args)
         if number==42: # pipe(), xnu sys_pipe.c: the read end in x0, the write end in x1. Measured asker: real NSPipe, under real DVTTask, r70.
             reader=self.lowest_descriptor();self.files[reader]=None
@@ -1198,6 +1216,12 @@ class MachVM:
                 path=entry['path'].rstrip('/')+'/'+path
             event.update(directory=directory)
             return self.open_path(path,args[2]&0xffffffff,event,args[3]&0xffffffff)
+        if number==277: # open_extended(path,flags,uid,gid,mode,xsecurity), xnu vfs_syscalls.c.
+            descriptor,error=self.open_path(self.c_string(args[0]),args[1]&0xffffffff,event,args[4]&0xffffffff)
+            if not error and descriptor in self.files:
+                target=self.writable_host(self.files[descriptor]['path'])
+                if target is not None and ((args[2]&0xffffffff)!=0xffffffff or (args[3]&0xffffffff)!=0xffffffff):self.set_owner(target,args[2],args[3])
+            return descriptor,error
         if number in (5,398): # open, open_nocancel
             return self.open_path(self.c_string(args[0]),args[1]&0xffffffff,event,args[2]&0xffffffff)
         return self.file_call_rest(number,args,event)
@@ -1246,6 +1270,48 @@ class MachVM:
             return descriptor,0
     def file_call_rest(self,number,args,event):
         if number in (154,415,201,95,408,131,124,139,15,138,123,16):return self.writable_call(number,args)
+        if number in (34,35): # chflags(path,flags), fchflags(fd,flags), xnu vfs_syscalls.c: libcopyfile copies st_flags (0 here).
+            if number==35:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                return (0,30) if self.writable_host(entry['path']) is None else (0,0)
+            path=self.c_string(args[0]);event.update(path=path);target=self.writable_host(path)
+            if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            return 0,0
+        if number in (282,283): # chmod_extended(path,uid,gid,mode,xsecurity), fchmod_extended(fd,uid,gid,mode,xsecurity), xnu vfs_syscalls.c.
+            uid,gid,mode,xsecurity=args[1]&0xffffffff,args[2]&0xffffffff,args[3]&0xffffffff,args[4]
+            if xsecurity not in (0,1,0xffffffffffffffff):
+                try:magic,entrycount=struct.unpack_from('<I32xI',bytes(self.read(xsecurity,40)))
+                except (ValueError,UcError):return 0,14
+                if magic!=0x012cc16d:return 0,22 # KAUTH_FILESEC_MAGIC
+                if entrycount not in (0,0xffffffff):return 0,45 # KAUTH_FILESEC_NOACL; real ACL entries are ENOTSUP on this volume.
+            if number==283:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                target=self.writable_host(entry['path'])
+                if target is None:return 0,30
+            else:
+                path=self.c_string(args[0]);event.update(path=path);target=self.writable_host(path)
+                if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            if uid!=0xffffffff or gid!=0xffffffff:
+                _,err=self.set_owner(target,uid,gid)
+                if err:return 0,err
+            if mode!=0xffffffff and not os.path.islink(target):
+                try:os.chmod(target,mode&0o7777)
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+            return 0,0
+        if number in (467,468): # fchmodat(fd,path,mode,flag), fchownat(fd,path,uid,gid,flag), xnu vfs_syscalls.c.
+            flag=args[3 if number==467 else 4]&0xffffffff
+            if flag&~0x20:return 0,22 # AT_SYMLINK_NOFOLLOW
+            path,error=self.at_path(args[0]&0xffffffff,self.c_string(args[1]))
+            if error:return 0,error
+            event.update(path=path);target=self.writable_host(path)
+            if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            if number==467:
+                if os.path.islink(target) and flag&0x20:return 0,45 # ENOTSUP: symlink mode change on Linux.
+                try:os.chmod(target,args[2]&0o7777);return 0,0
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+            return self.set_owner(target,args[2],args[3])
         if number==142: # gethostuuid(uuid,timeout), xnu sys_generic.c: copyin the timespec, then copyout the platform UUID. This machine's real identity, its machine-id; a Mac's IOPlatformUUID is not invented.
             try:bytes(self.read(args[1],16))
             except (ValueError,UcError):return 0,14
@@ -1291,8 +1357,8 @@ class MachVM:
                 else:os.unlink(target)
             except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
             return 0,0
-        if number in (136,475): # mkdir(path,mode), mkdirat(fd,path,mode). This view is read-only, as open with O_CREAT says: xnu resolves first, so EEXIST and ENOENT come before EROFS.
-            path=self.c_string(args[0] if number==136 else args[1])
+        if number in (136,292,475): # mkdir(path,mode), mkdir_extended(path,uid,gid,mode,xsecurity), mkdirat(fd,path,mode).
+            path=self.c_string(args[1] if number==475 else args[0])
             if number==475:
                 path,error=self.at_path(args[0]&0xffffffff,path)
                 if error:return 0,error
@@ -1304,8 +1370,25 @@ class MachVM:
             if not os.path.isdir(parent):return 0,20 # ENOTDIR
             target=self.writable_host(path)
             if target is None:return 0,30 # EROFS. A real Mac's home is writable; set MACRUN_WRITABLE_ROOT for that.
-            try:os.mkdir(target,(args[1] if number==136 else args[2])&0o7777);return 0,0
+            mode=(args[1] if number==136 else (args[3] if number==292 else args[2]))&0o7777
+            try:
+                os.mkdir(target,mode)
+                if number==292 and ((args[1]&0xffffffff)!=0xffffffff or (args[2]&0xffffffff)!=0xffffffff):self.set_owner(target,args[1],args[2])
+                return 0,0
             except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+        if number==517: # fclonefileat(src_fd,dst_dirfd,dst,flags), xnu vfs_syscalls.c.
+            flags=args[3]&0xffffffff;event.update(flags=hex(flags))
+            if flags&~0xe:return 0,22
+            if (args[0]&0xffffffff) not in self.files:return 0,9
+            destination,error=self.at_path(args[1]&0xffffffff,self.c_string(args[2]))
+            if error:return 0,error
+            event.update(destination=destination)
+            if self.host_path(destination) is not None or self.link_at(destination) is not None:return 0,17
+            parent=self.host_path(os.path.dirname(destination.rstrip('/')) or '/')
+            if parent is None:return 0,2
+            if not os.path.isdir(parent):return 0,20
+            if self.writable_host(destination) is None:return 0,30
+            return 0,45 # ENOTSUP: non-APFS view.
         if number==462: # clonefileat(src_dirfd,src,dst_dirfd,dst,flags), xnu vfs_syscalls.c clonefileat_internal, sys/clonefile.h. Measured asker: real libcopyfile COPYFILE_CLONE under Xcode3ProjectTemplateFactory after Save panel Create, r91.
             flags=args[4]&0xffffffff;event.update(flags=hex(flags))
             if flags&~0xf:return 0,22 # EINVAL: CLONE_NOFOLLOW|CLONE_NOOWNERCOPY|CLONE_ACL|CLONE_NOFOLLOW_ANY.
@@ -1371,14 +1454,32 @@ class MachVM:
             if host is None and link is None:return 0,2
             if not self.writable_pointer(args[2],144):return 0,14
             self.machine.mem_write(args[2],self.stat_bytes(os.lstat(link) if link is not None else os.stat(host)));return 0,0
-        if number in (338,340): # stat64, lstat64
-            path=self.c_string(args[0]);event.update(path=path);link=self.link_at(path) if number==340 else None;host=self.host_path(path)
+        if number in (338,340,341,342): # stat64, lstat64, stat64_extended, lstat64_extended: xnu vfs_syscalls.c fstatat_internal.
+            path=self.c_string(args[0]);event.update(path=path);link=self.link_at(path) if number in (340,342) else None;host=self.host_path(path)
             if host is None and link is None:return 0,2
             if not self.writable_pointer(args[1],144):return 0,14
-            self.machine.mem_write(args[1],self.stat_bytes(os.lstat(link) if link is not None else os.stat(host)));return 0,0
-        if number==339 and (args[0]&0xffffffff) in self.files: # fstat64 of an opened file
+            if number in (341,342) and args[2] and not self.writable_pointer(args[3],8):return 0,14 # susize(xsecurity_size, 0)
+            self.machine.mem_write(args[1],self.stat_bytes(os.lstat(link) if link is not None else os.stat(host)))
+            if number in (341,342) and args[2]:self.machine.mem_write(args[3],struct.pack('<Q',0)) # KAUTH_FILESEC_NONE
+            return 0,0
+        if number in (339,343) and (args[0]&0xffffffff) in self.files: # fstat64, fstat64_extended of an opened file
+            entry=self.files[args[0]&0xffffffff]
             if not self.writable_pointer(args[1],144):return 0,14
-            self.machine.mem_write(args[1],self.stat_bytes(os.stat(self.files[args[0]&0xffffffff]['host'])));return 0,0
+            if number==343 and args[2] and not self.writable_pointer(args[3],8):return 0,14
+            if entry.get('pipe'):
+                data=bytearray(144);struct.pack_into('<H',data,4,0o010600);struct.pack_into('<H',data,6,1);payload=bytes(data)
+            else:payload=self.stat_bytes(os.stat(entry['host']))
+            self.machine.mem_write(args[1],payload)
+            if number==343 and args[2]:self.machine.mem_write(args[3],struct.pack('<Q',0))
+            return 0,0
+        if number==343: # fstat64_extended on captured streams (1,2) or an unallocated descriptor.
+            descriptor=args[0]&0xffffffff
+            if descriptor not in (1,2):return 0,9
+            if not self.writable_pointer(args[1],144) or (args[2] and not self.writable_pointer(args[3],8)):return 0,14
+            data=bytearray(144);struct.pack_into('<H',data,4,0o010600);struct.pack_into('<H',data,6,1);struct.pack_into('<Q',data,8,descriptor);struct.pack_into('<i',data,112,4096)
+            self.machine.mem_write(args[1],bytes(data))
+            if args[2]:self.machine.mem_write(args[3],struct.pack('<Q',0))
+            return 0,0
         if number in (345,346): # statfs64(path,buffer), fstatfs64(fd,buffer): real counts for this read-only view's volume.
             if number==346:
                 if (args[0]&0xffffffff) not in self.files:return 0,9
@@ -1422,6 +1523,10 @@ class MachVM:
                 if command==3:return 2,0 # F_GETFL: xnu kqueue_internal opens it FREAD|FWRITE, which is O_RDWR.
                 raise ValueError(f'fcntl command {command} on a kqueue descriptor is not implemented')
             if command==3:return self.files.get(descriptor,{}).get('access',0) if self.files.get(descriptor,{}).get('pipe') else 0,0 # F_GETFL: O_RDONLY, or a pipe's own end.
+            if command==42: # F_PREALLOCATE, sys/fcntl.h (struct fstore_t, 32 bytes on LP64): libcopyfile probes preallocation and ignores ENOTSUP on non-HFS/APFS volumes.
+                if descriptor not in self.files:return 0,9
+                if not self.writable_pointer(args[2],32):return 0,14
+                return 0,45
             if command==44: # F_RDADVISE, from memory of xnu (struct radvisory {off_t, int}): a hint to read ahead. Measured on r58: real CoreNLP as it opens its data for a double-clicked word. This read-only view has nothing to read ahead, so a hint changes nothing.
                 if not self.writable_pointer(args[2],12):return 0,14
                 return 0,0
