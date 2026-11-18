@@ -10,11 +10,11 @@
 #               ServiceManagement Foundation CFNetwork xar corecrypto CloudKit
 #               (default: all)
 set -e
-SRC=/root/darling/src
-BUILD=/root/darling/build
-INST=/usr/local/libexec/darling
-ADD=/root/macrun-darling-additions
-WIN=/mnt/c/Users/ekfb2/projects/macrun/wsl/darling-additions
+SRC="${MACRUN_DARLING_SRC:-/root/darling/src}"
+BUILD="${MACRUN_DARLING_BUILD:-/root/darling/build}"
+INST="${MACRUN_DARLING_INST:-/usr/local/libexec/darling}"
+ADD="${MACRUN_DARLING_ADD:-/root/macrun-darling-additions}"
+WIN="${MACRUN_DARLING_WIN:-/mnt/c/Users/ekfb2/projects/macrun/wsl/darling-additions}"
 
 NOBUILD=
 [ "$1" = "--no-build" ] && { NOBUILD=1; shift; }
