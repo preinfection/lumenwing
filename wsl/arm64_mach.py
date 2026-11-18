@@ -219,7 +219,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,228,234,235,236,237,238,239,240,241,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,461,462,463,464,465,466,467,468,470,472,475,483,500,494,517,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,461,462,463,464,465,466,467,468,470,472,475,483,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -1270,6 +1270,65 @@ class MachVM:
             return descriptor,0
     def file_call_rest(self,number,args,event):
         if number in (154,415,201,95,408,131,124,139,15,138,123,16):return self.writable_call(number,args)
+        if number in (221,229,524): # setattrlist(path,alist,buf,size,options), fsetattrlist(fd,...), setattrlistat(dirfd,path,alist,buf,size,options), xnu vfs_attrlist.c.
+            base=1 if number==524 else 0
+            alist_ptr,buf_ptr,buf_size,options=args[base+1],args[base+2],args[base+3],args[base+4]&0xffffffff
+            try:count,_,common,volume,directory,file_attributes,fork=struct.unpack('<HHIIIII',bytes(self.read(alist_ptr,24)))
+            except (ValueError,UcError):return 0,14
+            event.update(common=hex(common),options=hex(options))
+            if count!=5 or volume or directory or fork or (common&~0x51c7ff00) or (file_attributes&~0x20):return 0,22 # ATTR_BIT_MAP_COUNT, ATTR_CMN_SETMASK, ATTR_FILE_SETMASK.
+            if buf_size>65536:return 0,12 # ENOMEM: ATTR_MAX_BUFFER
+            if number==229:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                target=self.writable_host(entry['path'])
+                if target is None:return 0,30
+            else:
+                raw_path=self.c_string(args[base])
+                path,error=self.at_path(args[0]&0xffffffff,raw_path) if number==524 else (raw_path,0)
+                if error:return 0,error
+                event.update(path=path)
+                if options&0x800 and self.symlink_in_path(path,False):return 0,62 # FSOPT_NOFOLLOW_ANY
+                target=self.writable_host(path)
+                if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            if not common and not file_attributes:return 0,0
+            try:raw=bytes(self.read(buf_ptr,buf_size))
+            except (ValueError,UcError):return 0,14
+            cursor=0;mtime_ns=None;atime_ns=None;uid=0xffffffff;gid=0xffffffff;mode=None
+            def take(n):
+                nonlocal cursor
+                if cursor+n>len(raw):raise ValueError('short')
+                part=raw[cursor:cursor+n];cursor+=n;return part
+            try:
+                if common&0x100:take(4) # ATTR_CMN_SCRIPT
+                if common&0x200:take(16) # ATTR_CMN_CRTIME
+                if common&0x400:sec,nsec=struct.unpack('<qq',take(16));mtime_ns=sec*10**9+nsec # ATTR_CMN_MODTIME
+                if common&0x800:take(16) # ATTR_CMN_CHGTIME (advisory, ignored by xnu)
+                if common&0x1000:sec,nsec=struct.unpack('<qq',take(16));atime_ns=sec*10**9+nsec # ATTR_CMN_ACCTIME
+                if common&0x2000:take(16) # ATTR_CMN_BKUPTIME
+                if common&0x4000:take(32) # ATTR_CMN_FNDRINFO
+                if common&0x8000:uid=struct.unpack('<I',take(4))[0] # ATTR_CMN_OWNERID
+                if common&0x10000:gid=struct.unpack('<I',take(4))[0] # ATTR_CMN_GRPID
+                if common&0x20000:mode=struct.unpack('<I',take(4))[0] # ATTR_CMN_ACCESSMASK
+                if common&0x40000:take(4) # ATTR_CMN_FLAGS
+                if common&0x400000:take(8) # ATTR_CMN_EXTENDED_SECURITY (attrreference_t)
+                if common&0x800000:take(16) # ATTR_CMN_UUID
+                if common&0x1000000:take(16) # ATTR_CMN_GRPUUID
+                if common&0x10000000:take(16) # ATTR_CMN_ADDEDTIME
+                if common&0x40000000:return 0,45 # ATTR_CMN_DATA_PROTECT_FLAGS: ENOTSUP on this disk.
+                if file_attributes&0x20:take(4) # ATTR_FILE_DEVTYPE
+            except ValueError:return 0,22
+            if uid!=0xffffffff or gid!=0xffffffff:
+                _,err=self.set_owner(target,uid,gid)
+                if err:return 0,err
+            if mode is not None and not os.path.islink(target):
+                try:os.chmod(target,mode&0o7777)
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+            if mtime_ns is not None or atime_ns is not None:
+                info=os.lstat(target) if (options&1 or os.path.islink(target)) else os.stat(target)
+                try:os.utime(target,ns=(info.st_atime_ns if atime_ns is None else atime_ns,info.st_mtime_ns if mtime_ns is None else mtime_ns),follow_symlinks=not (options&1 and os.path.islink(target)))
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+            return 0,0
         if number in (34,35): # chflags(path,flags), fchflags(fd,flags), xnu vfs_syscalls.c: libcopyfile copies st_flags (0 here).
             if number==35:
                 entry=self.files.get(args[0]&0xffffffff)
