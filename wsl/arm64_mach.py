@@ -219,7 +219,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,461,462,463,464,465,466,467,468,470,472,475,483,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -508,12 +508,13 @@ class MachVM:
             handle=os.fdopen(os.open(target,wanted,mode&0o7777),'r+b',0)
         except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
         descriptor=self.lowest_descriptor()
-        self.files[descriptor]=dict(path=path,host=target,directory=False,position=0,handle=handle,access=flags&3,append=bool(flags&8),writable=True)
+        self.files[descriptor]=dict(path=path,host=target,directory=False,position=0,handle=handle,access=flags&3,append=bool(flags&8),writable=True,cloexec=bool(flags&0x01000000),clofork=bool(flags&0x08000000))
         return descriptor,0
-    def write_file(self,descriptor,data,offset=None):
+    def write_file(self,descriptor,data,offset=None,guarded=False):
         """write or pwrite on an opened file: (count, errno). A file not opened for writing is EBADF."""
         entry=self.files.get(descriptor)
         if entry is None or not entry.get('writable') or entry['access']==0:return 0,9
+        if not guarded and (entry.get('guard') or (0,0))[1]&0x10:return 0,1 # EPERM: GUARD_WRITE.
         handle=entry['handle'];position=offset
         if position is None:position=os.fstat(handle.fileno()).st_size if entry['append'] else entry['position']
         handle.seek(position);count=handle.write(bytes(data))
@@ -1033,8 +1034,8 @@ class MachVM:
         if len(self.events)>=4096:
             del self.events[:2048];self.events_dropped+=2048
         self.events.append(event)
-    # O_NONBLOCK, O_NOFOLLOW, O_NOCTTY, O_DIRECTORY, O_CLOEXEC are meaningful or harmless on a read-only view.
-    OPEN_FLAGS=0x4|0x100|0x8000|0x20000|0x100000|0x1000000|0x20000000|0x40000000 # 0x40000000 O_EXEC, with O_DIRECTORY that is O_SEARCH (bsd/sys/fcntl.h): opened for searching or running, not reading. 0x20000000 O_NOFOLLOW_ANY, checked in open_path. 0x8000 O_EVTONLY: a descriptor for event notification, which on a read-only view is any read-only descriptor.
+    # O_NONBLOCK, O_NOFOLLOW, O_NOCTTY, O_DIRECTORY, O_CLOEXEC, O_CLOFORK are meaningful or harmless on a read-only view.
+    OPEN_FLAGS=0x4|0x100|0x8000|0x20000|0x100000|0x1000000|0x8000000|0x20000000|0x40000000 # 0x8000000 O_CLOFORK. 0x40000000 O_EXEC, with O_DIRECTORY that is O_SEARCH (bsd/sys/fcntl.h). 0x20000000 O_NOFOLLOW_ANY, checked in open_path. 0x8000 O_EVTONLY.
     @staticmethod
     def stat_bytes(info):
         """Darwin's 144-byte struct stat, with 64-bit inodes, from a real host stat result."""
@@ -1222,6 +1223,20 @@ class MachVM:
                 target=self.writable_host(self.files[descriptor]['path'])
                 if target is not None and ((args[2]&0xffffffff)!=0xffffffff or (args[3]&0xffffffff)!=0xffffffff):self.set_owner(target,args[2],args[3])
             return descriptor,error
+        if number in (441,484): # guarded_open_np(path,guard,guardflags,flags,mode), guarded_open_dprotected_np(...,dpclass,dpflags,mode), xnu kern_guarded.c. Measured asker: real libsqlite3 opening Cache.db, r91.
+            guard_ptr,guardflags,flags=args[1],args[2]&0xffffffff,args[3]&0xffffffff
+            mode=(args[4] if number==441 else args[6])&0xffffffff
+            if number==484:
+                if args[5]&0xffffffff:raise ValueError(f'guarded_open_dprotected_np dpflags {args[5]:#x} are not implemented')
+                event.update(protectionClass=args[4]&0xffffffff)
+            if not flags&0x01000000 or (guardflags&2)!=2 or guardflags&~0x1f:return 0,22 # O_CLOEXEC and GUARD_DUP required; GUARD_ALL=0x1f.
+            try:guard=struct.unpack('<Q',bytes(self.read(guard_ptr,8)))[0]
+            except (ValueError,UcError):return 0,14
+            if not guard:return 0,22
+            descriptor,error=self.open_path(self.c_string(args[0]),flags|0x08000000,event,mode)
+            if not error and descriptor in self.files:
+                self.files[descriptor]['guard']=(guard,guardflags);self.files[descriptor]['cloexec']=True;self.files[descriptor]['clofork']=True
+            return descriptor,error
         if number in (5,398): # open, open_nocancel
             return self.open_path(self.c_string(args[0]),args[1]&0xffffffff,event,args[2]&0xffffffff)
         return self.file_call_rest(number,args,event)
@@ -1246,7 +1261,7 @@ class MachVM:
             event.update(path=path,flags=hex(flags))
             if path=='/dev/null': # A real Mac's null device, which no view holds: real NSTask opens it before every launch. Reads end at once; writes vanish.
                 descriptor=self.lowest_descriptor()
-                self.files[descriptor]=dict(path=path,host=os.devnull,directory=False,position=0,handle=open(os.devnull,'r+b',0),access=flags&3,append=False,writable=True,pipe=True)
+                self.files[descriptor]=dict(path=path,host=os.devnull,directory=False,position=0,handle=open(os.devnull,'r+b',0),access=flags&3,append=False,writable=True,pipe=True,cloexec=bool(flags&0x01000000),clofork=bool(flags&0x08000000))
                 return descriptor,0
             target=self.writable_host(path)
             # In the writable home also O_EXCL and O_APPEND. O_SHLOCK and O_EXLOCK are granted: there is one process.
@@ -1265,7 +1280,7 @@ class MachVM:
             if flags&3 or flags&0x600:return 0,30 # EROFS: the view cannot be written or created in.
             if flags&0x100000 and not os.path.isdir(host):return 0,20 # ENOTDIR
             descriptor=self.lowest_descriptor()
-            self.files[descriptor]=dict(path=path,host=host,directory=os.path.isdir(host),position=0,handle=None if os.path.isdir(host) else open(host,'rb'))
+            self.files[descriptor]=dict(path=path,host=host,directory=os.path.isdir(host),position=0,handle=None if os.path.isdir(host) else open(host,'rb'),cloexec=bool(flags&0x01000000),clofork=bool(flags&0x08000000))
             if flags&0x40000000:self.files[descriptor]['access']=1 # Not readable, so a read is EBADF.
             return descriptor,0
     def file_call_rest(self,number,args,event):
@@ -1486,12 +1501,81 @@ class MachVM:
             if not os.path.isdir(parent):return 0,20 # ENOTDIR
             if self.writable_host(destination) is None:return 0,30 # EROFS
             return 0,45 # ENOTSUP: macrun-view is not APFS and has no copy-on-write VNOP_CLONEFILE; libcopyfile COPYFILE_CLONE falls back to byte copy.
-        if number in (6,399): # close, close_nocancel
-            entry=self.files.pop(args[0]&0xffffffff,None)
+        if number==443: # guarded_kqueue_np(guard,guardflags), xnu kern_guarded.c.
+            guardflags=args[1]&0xffffffff
+            if (guardflags&2)!=2 or guardflags&~0x1f:return 0,22
+            try:guard=struct.unpack('<Q',bytes(self.read(args[0],8)))[0]
+            except (ValueError,UcError):return 0,14
+            if not guard:return 0,22
+            descriptor=self.lowest_descriptor()
+            self.files[descriptor]=dict(path='',host=None,directory=False,position=0,handle=None,kqueue=True,guard=(guard,guardflags),cloexec=True,clofork=True)
+            return descriptor,0
+        if number==444: # change_fdguard_np(fd,guard,guardflags,nguard,nguardflags,fdflagsp), xnu kern_guarded.c.
+            fd,guard_ptr,guardflags,nguard_ptr,nguardflags,fdflagsp=args[0]&0xffffffff,args[1],args[2]&0xffffffff,args[3],args[4]&0xffffffff,args[5]
+            oldg=newg=nfdflags=0
+            try:
+                if guard_ptr:oldg=struct.unpack('<Q',bytes(self.read(guard_ptr,8)))[0]
+                if nguard_ptr:newg=struct.unpack('<Q',bytes(self.read(nguard_ptr,8)))[0]
+                if fdflagsp:nfdflags=struct.unpack('<i',bytes(self.read(fdflagsp,4)))[0]
+            except (ValueError,UcError):return 0,14
+            entry=self.files.get(fd)
+            if entry is None:return 0,9
+            if fdflagsp:
+                if not self.writable_pointer(fdflagsp,4):return 0,14
+                ofl=(1 if entry.get('cloexec') else 0)|(2 if entry.get('clofork') or entry.get('confined') else 0)
+                self.machine.mem_write(fdflagsp,struct.pack('<i',ofl))
+            cur=entry.get('guard')
+            if cur is not None:
+                if not guard_ptr or not guardflags:return 0,22
+                if not oldg:return 0,1
+            elif guard_ptr or guardflags:return 0,22
+            if nguard_ptr:
+                if not newg or (nguardflags&2)!=2 or nguardflags&~0x1f:return 0,22
+                if cur is not None and cur!=(oldg,guardflags):return 0,1
+                entry['guard']=(newg,nguardflags);entry['cloexec']=True
+                entry['clofork']=bool((nguardflags&1) or (nfdflags&2) or entry.get('confined'))
+                return 0,0
+            if cur is None or nguardflags:return 0,22
+            if cur!=(oldg,guardflags):return 0,1
+            entry.pop('guard',None);entry['cloexec']=bool(nfdflags&1);entry['clofork']=bool((nfdflags&2) or entry.get('confined'))
+            return 0,0
+        if number in (485,486,487): # guarded_write_np, guarded_pwrite_np, guarded_writev_np, xnu kern_guarded.c.
+            fd=args[0]&0xffffffff;entry=self.files.get(fd)
+            try:guard=struct.unpack('<Q',bytes(self.read(args[1],8)))[0]
+            except (ValueError,UcError):return 0,14
+            if entry is None:return 0,9
+            if entry.get('guard') is None:return 0,22
+            if entry['guard'][0]!=guard:return 0,1
+            if number==487:
+                count=args[3]&0xffffffff
+                if not 0<count<=1024:return 0,22
+                data=bytearray()
+                try:
+                    for base,length in struct.iter_unpack('<QQ',bytes(self.read(args[2],count*16))):
+                        if length>16*1024*1024 or len(data)+length>16*1024*1024:raise ValueError('File write exceeds buffer budget')
+                        if length:data.extend(self.read(base,length))
+                except (ValueError,UcError) as error:
+                    if 'budget' in str(error):raise
+                    return 0,14
+                return self.write_file(fd,data,None,guarded=True)
+            if args[3]>16*1024*1024:raise ValueError('File write exceeds buffer budget')
+            try:data=bytes(self.read(args[2],args[3]))
+            except (ValueError,UcError):return 0,14
+            return self.write_file(fd,data,args[4] if number==486 else None,guarded=True)
+        if number in (6,399,442): # close, close_nocancel, guarded_close_np
+            fd=args[0]&0xffffffff;entry=self.files.get(fd)
+            if number==442:
+                try:guard=struct.unpack('<Q',bytes(self.read(args[1],8)))[0]
+                except (ValueError,UcError):return 0,14
+                if entry is None:return 0,9
+                if entry.get('guard') is None:return 0,22
+                if entry['guard'][0]!=guard:return 0,1
+            elif entry is not None and (entry.get('guard') or (0,0))[1]&1:return 0,1 # EPERM: GUARD_CLOSE.
+            entry=self.files.pop(fd,None)
             if entry is None:return 0,9
             for other in self.files.values(): # xnu knote_fdclose: a closed descriptor's knotes go with it.
-                if other.get('knotes'):other['knotes']={key:value for key,value in other['knotes'].items() if key[0]&0xffffffff!=args[0]&0xffffffff}
-            if entry['handle'] is not None and not any(other is entry for other in self.files.values()):entry['handle'].close() # A dup may still hold it.
+                if other.get('knotes'):other['knotes']={key:value for key,value in other['knotes'].items() if key[0]&0xffffffff!=fd}
+            if entry['handle'] is not None and not any(other is entry or other.get('handle') is entry['handle'] for other in self.files.values()):entry['handle'].close() # A dup may still hold it.
             return 0,0
         if number==41: # dup: xnu shares one open file, so the position is shared; the same entry under the lowest free descriptor. FD_CLOEXEC is per descriptor and starts clear, which ProcessSupport's own set already gives.
             source=args[0]&0xffffffff;entry=self.files.get(source)
@@ -1499,6 +1583,7 @@ class MachVM:
             if entry is None and source in (1,2) and streams is not None:
                 entry=self.files.setdefault(source,dict(path=f'(captured stream {source})',host=None,directory=False,position=0,handle=CapturedStream(streams[source]),access=1,append=False,writable=True,pipe=True))
             if entry is None:return 0,9
+            if (entry.get('guard') or (0,0))[1]&2:return 0,1 # EPERM: GUARD_DUP.
             descriptor=self.lowest_descriptor();self.files[descriptor]=entry;return descriptor,0
         if number in (3,396,153,414): # read, read_nocancel, pread, pread_nocancel
             entry=self.files.get(args[0]&0xffffffff)
@@ -1603,7 +1688,38 @@ class MachVM:
             if self.files.get(descriptor,{}).get('kqueue'):
                 if command==3:return 2,0 # F_GETFL: xnu kqueue_internal opens it FREAD|FWRITE, which is O_RDWR.
                 raise ValueError(f'fcntl command {command} on a kqueue descriptor is not implemented')
-            if command==3:return self.files.get(descriptor,{}).get('access',0) if self.files.get(descriptor,{}).get('pipe') else 0,0 # F_GETFL: O_RDONLY, or a pipe's own end.
+            if command in (0,67): # F_DUPFD, F_DUPFD_CLOEXEC, xnu kern_descrip.c.
+                minimum=args[2]&0xffffffff
+                if minimum>=10240:return 0,22
+                entry=self.files.get(descriptor)
+                if entry is None:return 0,9
+                if (entry.get('guard') or (0,0))[1]&2:return 0,1
+                target=max(3,minimum)
+                while target in self.files:target+=1
+                self.files[target]=entry;return target,0
+            if command==3:return self.files.get(descriptor,{}).get('access',0)|(8 if self.files.get(descriptor,{}).get('append') else 0),0 # F_GETFL
+            if command==4: # F_SETFL: O_NONBLOCK/O_APPEND.
+                if descriptor in self.files:self.files[descriptor]['append']=bool(args[2]&8)
+                return 0,0
+            if command in (7,66,92,94,8,9,10,90,91,93): # F_GETLK/F_SETLK/F_SETLKW/F_OFD_* advisory byte-range locks, xnu kern_descrip.c (struct flock, 24 bytes).
+                entry=self.files.get(descriptor)
+                if entry is None:return 0,9
+                try:raw=bytearray(self.read(args[2],24))
+                except (ValueError,UcError):return 0,14
+                _,_,_,l_type,l_whence=struct.unpack('<qqihh',raw)
+                if l_type not in (1,2,3) or l_whence not in (0,1,2):return 0,22
+                if command in (7,66,92,94):
+                    if not self.writable_pointer(args[2],24):return 0,14
+                    struct.pack_into('<h',raw,20,2);self.machine.mem_write(args[2],bytes(raw));return 0,0
+                if l_type==1 and entry.get('access')==1:return 0,9
+                if l_type==3 and (not entry.get('writable') or entry.get('access')==0):return 0,9
+                return 0,0
+            if command==43: # F_SETSIZE: ftruncate equivalent.
+                entry=self.files.get(descriptor)
+                if entry is None:return 0,9
+                if not entry.get('writable') or entry.get('access')==0:return 0,22
+                try:os.ftruncate(entry['handle'].fileno(),args[2]);return 0,0
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
             if command==42: # F_PREALLOCATE, sys/fcntl.h (struct fstore_t, 32 bytes on LP64): libcopyfile probes preallocation and ignores ENOTSUP on non-HFS/APFS volumes.
                 if descriptor not in self.files:return 0,9
                 if not self.writable_pointer(args[2],32):return 0,14
@@ -1611,11 +1727,21 @@ class MachVM:
             if command==44: # F_RDADVISE, from memory of xnu (struct radvisory {off_t, int}): a hint to read ahead. Measured on r58: real CoreNLP as it opens its data for a double-clicked word. This read-only view has nothing to read ahead, so a hint changes nothing.
                 if not self.writable_pointer(args[2],12):return 0,14
                 return 0,0
-            if command in (63,64): # F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS, sys/fcntl.h: this disk has no data protection, so ENOTSUP for a volume without it.
+            if command in (63,64,99,100): # F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS, F_PUNCHHOLE, F_TRIM_ACTIVE_FILE: ENOTSUP on this disk.
                 return 0,45
-            if command in (48,76): # F_NOCACHE (48), F_SINGLE_WRITER (76), sys/fcntl.h, xnu kern_descrip.c: vnode caching and single-writer throttling hints.
-                return (0,0) if descriptor in self.files else (0,9)
-            if command in (51,85): # F_FULLFSYNC (51), F_BARRIERFSYNC (85), sys/fcntl.h, xnu kern_descrip.c: flush buffered writes on an open vnode descriptor.
+            if command in (45,48,55,62,73,76): # F_RDAHEAD, F_NOCACHE, F_GLOBAL_NOCACHE, F_NODIRECT, F_SETNOSIGPIPE, F_SINGLE_WRITER.
+                return (0,0) if descriptor in self.files or descriptor in (1,2) else (0,9)
+            if command==74:return 0,0 # F_GETNOSIGPIPE
+            if command in (95,96): # F_SETCONFINED (95), F_GETCONFINED (96), xnu kern_descrip.c:1175. Measured asker: real libsqlite3 on Cache.db, r91.
+                entry=self.files.get(descriptor)
+                if entry is None:return 0,9
+                if command==96:return int(bool(entry.get('confined'))),0
+                if not (args[2]&0xffffffff):return 0,1 # EPERM: FG_CONFINED is immutable.
+                if entry.get('confined'):return 0,0
+                if sum(1 for other in self.files.values() if other is entry or (entry.get('handle') is not None and other.get('handle') is entry.get('handle')))!=1:return 0,35 # EAGAIN
+                if not entry.get('clofork'):return 0,9 # EBADF: opened without O_CLOFORK.
+                entry['confined']=True;return 0,0
+            if command in (40,51,85): # F_FLUSH_DATA (40), F_FULLFSYNC (51), F_BARRIERFSYNC (85), sys/fcntl.h, xnu kern_descrip.c: flush buffered writes on an open vnode descriptor.
                 if descriptor not in self.files:return 0,9
                 handle=self.files[descriptor].get('handle')
                 if handle is not None and self.files[descriptor].get('writable'):handle.flush()

@@ -191,11 +191,16 @@ class ProcessSupport:
         if number in (92,406):
             fd,command=args[0]&0xffffffff,args[1]&0xffffffff
             if fd not in k.files and fd not in (1,2):return 0,9
-            if command==1:return int(fd in self.cloexec),0
-            if args[2]&~1:raise ValueError('F_SETFD flags other than FD_CLOEXEC are not implemented')
-            if fd in (1,2) and args[2]&1:raise ValueError('FD_CLOEXEC on captured output streams is not implemented')
+            entry=k.files.get(fd,{})
+            if command==1:return (1 if fd in self.cloexec or entry.get('cloexec') else 0)|(2 if entry.get('clofork') or entry.get('confined') else 0),0
+            if args[2]&~3:raise ValueError('F_SETFD flags other than FD_CLOEXEC|FD_CLOFORK are not implemented')
+            if fd in (1,2) and args[2]&3:raise ValueError('FD_CLOEXEC on captured output streams is not implemented')
+            if entry.get('guard') is not None and not (args[2]&1):return 0,1 # EPERM: kGUARD_EXC_NOCLOEXEC.
             if args[2]&1:self.cloexec.add(fd)
             else:self.cloexec.discard(fd)
+            if fd in k.files:
+                entry['cloexec']=bool(args[2]&1)
+                entry['clofork']=bool((args[2]&2) or entry.get('confined') or ((entry.get('guard') or (0,0))[1]&1))
             return 0,0
         try:
             if number==244:
