@@ -9,7 +9,7 @@ There is no general Foundation, Swift, or AppKit implementation here.
 import os, struct
 from collections import deque
 from types import SimpleNamespace
-from unicorn.arm64_const import UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_LR,UC_ARM64_REG_PC,UC_ARM64_REG_Q0,UC_ARM64_REG_Q1,UC_ARM64_REG_Q2,UC_ARM64_REG_Q3
+from unicorn.arm64_const import UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_LR,UC_ARM64_REG_PC,UC_ARM64_REG_TPIDRRO_EL0,UC_ARM64_REG_Q0,UC_ARM64_REG_Q1,UC_ARM64_REG_Q2,UC_ARM64_REG_Q3
 
 CORE_LIBRARIES={
     '/usr/lib/libSystem.B.dylib':'system',
@@ -23,7 +23,7 @@ class HostBridge:
     CODE=0x6000000000; DATA=0x6001000000; CODE_SIZE=65536; DATA_SIZE=2*1024*1024
     def __init__(self,machine,streams,environment=None):
         self.machine=machine; self.streams=streams; self.environment=dict(environment or {})
-        self.events=[]; self.registrations=[]; self.tls_registrations=[]; self.tls_descriptors={}; self.tls_images=set()
+        self.events=[]; self.registrations=[]; self.tls_registrations=[]; self.tls_descriptors={}; self.tls_templates={}; self.tls_storage={}; self.tls_images=set()
         self.loader=None; self.exit_code=None; self.next_data=self.DATA; self.calls={}; self.classes={}; self.string_cache={}
         self.resolvers={}
         # Opt-in per run: these calls are counted rather than traced unless they
@@ -140,11 +140,11 @@ class HostBridge:
                     if offset>=end-start: raise ValueError('Darwin TLS descriptor exceeds template')
                     entries.append((position,offset))
             if initial is None: initial=bytes(read(start,end-start))
-            storage=self.alloc(initial); key=len(self.tls_registrations)+1
+            key=len(self.tls_registrations)+1; self.tls_templates[key]=initial
             for position,offset in entries:
-                self.tls_descriptors[position]=storage+offset
+                self.tls_descriptors[position]=(key,offset)
                 self.machine.mem_write(position,struct.pack('<QQ',self.exports['system']['__tlv_bootstrap'],key))
-            self.tls_registrations.append(dict(image=str(image.path),descriptors=len(entries),bytes=end-start,guestThreads=1,sourceFormat=next(iter(formats)) if len(formats)==1 else 'mixed'))
+            self.tls_registrations.append(dict(image=str(image.path),descriptors=len(entries),bytes=end-start,guestThreads='per-tsd',sourceFormat=next(iter(formats)) if len(formats)==1 else 'mixed'))
         self.tls_images.add(image.path)
     def constant_string(self,pointer):
         isa,flags,characters,length=struct.unpack('<QQQQ',self.read(pointer,32))
@@ -204,7 +204,12 @@ class HostBridge:
             return Sequence([self.resolver_invocation(state)],result=lambda:GuestCall(state['target']))
         if name=='__tlv_bootstrap':
             if a not in self.tls_descriptors: raise ValueError('Unregistered Darwin TLS descriptor')
-            return self.tls_descriptors[a]
+            entry=self.tls_descriptors[a]
+            if isinstance(entry,int): return entry
+            key,offset=entry; tsd=self.machine.reg_read(UC_ARM64_REG_TPIDRRO_EL0)&~7
+            store=self.__dict__.setdefault('tls_storage',{}); base=store.get((tsd,key))
+            if base is None: base=store[(tsd,key)]=self.alloc(self.tls_templates[key])
+            return base+offset
         if name in ('_exit','__exit'):
             self.exit_code=a&255; self.machine.emu_stop(); return 0
         if name=='_getenv':

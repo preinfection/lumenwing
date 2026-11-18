@@ -90,6 +90,12 @@ int main(int argc, const char **argv) {
         machine.mem_write(first,struct.pack('<Q',42)); bridge.register_tls(image)
         self.assertEqual(bridge.invoke('__tlv_bootstrap',descriptor,0,0,{}),first)
         self.assertEqual(struct.unpack('<Q',bridge.read(first,8))[0],42)
+        from unicorn.arm64_const import UC_ARM64_REG_TPIDRRO_EL0
+        machine.reg_write(UC_ARM64_REG_TPIDRRO_EL0,0x100001187003)
+        other=bridge.invoke('__tlv_bootstrap',descriptor,0,0,{})
+        self.assertNotEqual(other,first)
+        self.assertEqual(struct.unpack('<QQ',bridge.read(other,16)),(41,0))
+        self.assertEqual(struct.unpack('<Q',bridge.read(first,8))[0],42)
         self.assertEqual(bridge.tls_registrations[0]['sourceFormat'],'cache-v2')
     def test_dlopen_dlsym_executes_real_arm64_dylib(self):
         runtime=self.runtime('system',['_dlopen','_dlsym'])
