@@ -108,7 +108,7 @@ static char *g_atoms[QC_MAX_ATOMS];
 static uint32_t g_atom_count = 0;
 
 uint32_t CAInternAtom(const char *name) {
-    if (!name) {
+    if (!name || !*name) {
         return 0;
     }
     pthread_mutex_lock(&g_atom_mutex);

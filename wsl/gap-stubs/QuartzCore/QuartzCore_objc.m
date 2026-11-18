@@ -1171,23 +1171,24 @@ static CADisplay *g_tvout_display = nil;
  * ============================================================================ */
 
 static CAWindowServer *g_window_server = nil;
+static pthread_mutex_t g_ws_singleton_lock = PTHREAD_MUTEX_INITIALIZER;
 
 @implementation CAWindowServer
 
 + (CAWindowServer *)server {
-    pthread_mutex_lock(&g_objc_singleton_lock);
+    pthread_mutex_lock(&g_ws_singleton_lock);
     if (!g_window_server) {
         g_window_server = [[CAWindowServer alloc] init];
     }
     CAWindowServer *ws = g_window_server;
-    pthread_mutex_unlock(&g_objc_singleton_lock);
+    pthread_mutex_unlock(&g_ws_singleton_lock);
     return ws;
 }
 
 + (CAWindowServer *)serverIfRunning {
-    pthread_mutex_lock(&g_objc_singleton_lock);
+    pthread_mutex_lock(&g_ws_singleton_lock);
     CAWindowServer *ws = (g_window_server && [g_window_server isRunning]) ? g_window_server : nil;
-    pthread_mutex_unlock(&g_objc_singleton_lock);
+    pthread_mutex_unlock(&g_ws_singleton_lock);
     return ws;
 }
 
