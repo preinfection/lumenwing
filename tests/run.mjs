@@ -199,6 +199,22 @@ if (!only || only === 'darling') {
   const st = await darlingStatus();
   if (!st.darling) console.log('skip  darling (not installed in WSL)');
   else {
+    const gapStubs = ['CoreFoundation', 'libobjc', 'libswiftDarwin', 'OSLog', 'SoftLinking', 'libMobileGestalt'];
+    for (const stub of gapStubs) {
+      const libName = stub === 'CoreFoundation' ? 'libcf_additions.so' : (stub === 'libobjc' ? 'libobjc_additions.so' : `${stub}_additions.so`);
+      const libPath = path.join(HERE, '..', 'wsl', 'gap-stubs', stub, libName);
+      if (fs.existsSync(libPath)) {
+        try {
+          const { execSync } = require('child_process');
+          execSync(`wsl -d Ubuntu-24.04 -u root bash -c "nm -D /mnt/c/Users/ekfb2/projects/macrun/wsl/gap-stubs/${stub}/${libName} | grep -q ' T ' || exit 1"`);
+          check(true, `gap-stubs: ${stub} loads and exports symbols`);
+        } catch (e) {
+          check(false, `gap-stubs: ${stub} failed check`, e.message);
+        }
+      } else {
+        check(false, `gap-stubs: ${stub} missing`, libPath);
+      }
+    }
     const dir = path.join(HERE, '.fixture-cache', 'jq-macos');
     const bin = path.join(dir, 'jq');
     fs.mkdirSync(dir, { recursive: true });
