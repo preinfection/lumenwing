@@ -1,0 +1,25 @@
+{
+  "agent": "c6",
+  "ready_for_run": true,
+  "branch": "feat/coredevice-shim-2026-11",
+  "env_flags": ["MACRUN_COREDEVICE_STUB=1"],
+  "xpc_services": [
+    "com.apple.coredevice.deviced",
+    "com.apple.dt.CoreDeviceService",
+    "com.apple.CoreDevice.CoreDeviceService",
+    "com.apple.usbmuxd"
+  ],
+  "mock_device": {
+    "name": "iPhone 16 Pro",
+    "productType": "iPhone17,1",
+    "udid": "00008130-001615562E08801E",
+    "coreDeviceUUID": "8D3A16B0-27B2-4F90-9A16-001615562E08",
+    "osVersion": "27.0",
+    "trusted": true,
+    "connected": true
+  },
+  "expected_outcomes": [
+    "launchd resolves com.apple.coredevice.deviced and com.apple.dt.CoreDeviceService without error 124",
+    "Xcode connected-devices / run-destination picker shows physical iPhone 16 Pro (iOS 27.0)"
+  ]
+}
