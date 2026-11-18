@@ -213,10 +213,14 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         loader.initializer_arguments=(len(argv),argv_pointer,environment_pointer,apple_pointer,0)
         loader.initialize(); result['libraries']=loader.library_paths
         from arm64_ipc import IPCKernel as MachVM # Mach VM plus guest threads (bsdthread, ulock, psynch, semaphores)
+        reserved_cache=[-1,None]
         def reserved_vm():
-            ranges=[(r.start,r.start+r.span) for r in loader.image_pager.ranges]
-            if cache is not None:ranges.extend((r.address,r.address+r.size) for r in cache.mappings)
-            return ranges
+            count=len(loader.image_pager.ranges)
+            if reserved_cache[0]!=count:
+                ranges=[(r.start,r.start+r.span) for r in loader.image_pager.ranges]
+                if cache is not None:ranges.extend((r.address,r.address+r.size) for r in cache.mappings)
+                reserved_cache[:]=[count,ranges]
+            return reserved_cache[1]
         kernel=MachVM(machine,loader.memory_budget,getattr(bridge,'read',None),reserved_vm)
         kernel.captured_streams=streams # So a dup of 1 or 2 keeps writing to the same captured bytes.
         from arm64_trace_paths import capture_missing_paths,capture_windowserver_requests
@@ -461,6 +465,12 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
             result['nativeObjCCallbacks']=bridge.native_objc_callbacks
             result['recentHostCalls']=list(bridge.recent)[-64:]
+        if os.environ.get('MACRUN_VM_PROFILE')=='1':
+            result['vmChurnProfile']=dict(
+                regionCache=dict(getattr(machine,'_region_cache_stats',{})),
+                liveRegions=len(list(machine.mem_regions())),
+                liveAllocations=len(kernel.allocations) if 'kernel' in locals() else 0,
+            )
         if cache is not None: cache.close()
     return result
 

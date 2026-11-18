@@ -1,22 +1,126 @@
 """Bounded Mach VM for the emulator's one virtual task, not host Mach IPC."""
-import struct,os,time
+import bisect,struct,os,time
 from unicorn import UC_HOOK_MEM_READ,UC_HOOK_MEM_UNMAPPED,UcError,arm64_const as regs
+
+def _region_slice(regions,start,end_inclusive):
+    lo=bisect.bisect_right(regions,(start,1<<64,8))-1
+    if lo<0 or regions[lo][1]<start:lo+=1
+    hi=lo
+    while hi<len(regions) and regions[hi][0]<=end_inclusive:hi+=1
+    return lo,hi
 
 def cache_mem_regions(machine):
     """Unicorn rebuilds its whole region list through ctypes on every mem_regions call, and real Xcode holds thousands of regions and makes many calls.
-    Keep a sorted copy, dropped whenever a mapping changes. Regions change only through these four calls."""
+    Keep a sorted copy, updated in O(log R) across mem_map, mem_map_ptr, mem_unmap and mem_protect, and re-synced from Unicorn on any failed call."""
     fresh=machine.mem_regions;cached=[None]
+    stats=dict(freshRebuilds=0,incrementalUpdates=0,queries=0)
     def regions():
-        if cached[0] is None:cached[0]=sorted(fresh())
+        stats['queries']+=1
+        if cached[0] is None:
+            stats['freshRebuilds']+=1
+            cached[0]=sorted(fresh())
         return cached[0]
+    def wrap_map(call):
+        def mapped(address,size,perms=7,*rest,**kwargs):
+            try:result=call(address,size,perms,*rest,**kwargs)
+            except BaseException:cached[0]=None;raise
+            items=cached[0]
+            if items is not None:
+                stats['incrementalUpdates']+=1
+                bisect.insort(items,(int(address),int(address)+int(size)-1,int(perms)))
+            return result
+        return mapped
+    def wrap_map_ptr(call):
+        def mapped_ptr(address,size,perms,ptr,*rest,**kwargs):
+            try:result=call(address,size,perms,ptr,*rest,**kwargs)
+            except BaseException:cached[0]=None;raise
+            items=cached[0]
+            if items is not None:
+                stats['incrementalUpdates']+=1
+                bisect.insort(items,(int(address),int(address)+int(size)-1,int(perms)))
+            return result
+        return mapped_ptr
+    def wrap_unmap(call):
+        def unmapped(address,size,*rest,**kwargs):
+            try:result=call(address,size,*rest,**kwargs)
+            except BaseException:cached[0]=None;raise
+            items=cached[0]
+            if items is not None and size:
+                stats['incrementalUpdates']+=1
+                addr=int(address);end=addr+int(size)-1;lo,hi=_region_slice(items,addr,end);kept=[]
+                if lo<hi:
+                    if items[lo][0]<addr:kept.append((items[lo][0],addr-1,items[lo][2]))
+                    if items[hi-1][1]>end:kept.append((end+1,items[hi-1][1],items[hi-1][2]))
+                items[lo:hi]=kept
+            return result
+        return unmapped
+    def wrap_protect(call):
+        def protected(address,size,perms=7,*rest,**kwargs):
+            try:result=call(address,size,perms,*rest,**kwargs)
+            except BaseException:cached[0]=None;raise
+            items=cached[0]
+            if items is not None and size:
+                stats['incrementalUpdates']+=1
+                addr=int(address);end=addr+int(size)-1;prot=int(perms);lo,hi=_region_slice(items,addr,end);pieces=[]
+                for first,last,old in items[lo:hi]:
+                    if first<addr:pieces.append((first,addr-1,old))
+                    pieces.append((max(first,addr),min(last,end),prot))
+                    if last>end:pieces.append((end+1,last,old))
+                items[lo:hi]=pieces
+            return result
+        return protected
     def changing(call):
         def changed(*args,**kwargs):
             cached[0]=None
             try:return call(*args,**kwargs)
             finally:cached[0]=None
         return changed
-    machine.mem_regions=regions;machine.fresh_mem_regions=fresh
-    for name in ('mem_map','mem_map_ptr','mem_unmap','mem_protect'):setattr(machine,name,changing(getattr(machine,name)))
+    machine.mem_regions=regions;machine.fresh_mem_regions=fresh;machine._region_cache_stats=stats
+    machine.mem_map=wrap_map(machine.mem_map)
+    machine.mem_map_ptr=wrap_map_ptr(machine.mem_map_ptr)
+    machine.mem_unmap=wrap_unmap(machine.mem_unmap)
+    machine.mem_protect=wrap_protect(machine.mem_protect)
+    if hasattr(machine,'mmio_map'):machine.mmio_map=changing(machine.mmio_map)
+
+class AllocationMap(dict):
+    """Disjoint guest kernel allocations {base: span} with a sorted base index for O(log A) range queries."""
+    def __init__(self,*args,**kwargs):
+        super().__init__();self.bases=[]
+        if args or kwargs:self.update(*args,**kwargs)
+    def __setitem__(self,base,span):
+        if base not in self:bisect.insort(self.bases,base)
+        super().__setitem__(base,span)
+    def __delitem__(self,base):
+        super().__delitem__(base)
+        index=bisect.bisect_left(self.bases,base)
+        if index<len(self.bases) and self.bases[index]==base:self.bases.pop(index)
+    def pop(self,base,*default):
+        if base in self:
+            value=super().pop(base)
+            index=bisect.bisect_left(self.bases,base)
+            if index<len(self.bases) and self.bases[index]==base:self.bases.pop(index)
+            return value
+        if default:return default[0]
+        raise KeyError(base)
+    def setdefault(self,base,default=None):
+        if base in self:return self[base]
+        self[base]=default;return default
+    def clear(self):
+        super().clear();self.bases.clear()
+    def update(self,*args,**kwargs):
+        for base,span in dict(*args,**kwargs).items():self[base]=span
+    def containing(self,address):
+        index=bisect.bisect_right(self.bases,address)-1
+        if index<0:return None
+        base=self.bases[index];span=self[base]
+        return (base,span) if address<base+span else None
+    def overlapping(self,start,end):
+        if start>=end or not self.bases:return
+        index=bisect.bisect_right(self.bases,start)-1
+        if index<0 or self.bases[index]+self[self.bases[index]]<=start:index+=1
+        bases=self.bases
+        while index<len(bases) and bases[index]<end:
+            base=bases[index];yield base,self[base];index+=1
 class GuestPipe:
     """One pipe inside this guest's kernel, for threads of this task only: it does not cross to a child process, and a child's task cannot use it. Reads take what is there; the last writer gone means end of file.
     A read on an empty pipe with a writer still open would wait, which is not implemented: it stops by name, so nothing is answered for it. So does a write with no reader."""
@@ -164,7 +268,7 @@ class MachVM:
         self.task_identity=(os.getpid(),os.getppid(),os.getpgrp())
         self.machine=machine;self.budget=budget;self.read=reader or machine.mem_read
         self.reserved=reserved or (lambda:[])
-        self.next_address=0x100000000000;self.allocations={}; # Below 2^45: real libmalloc's xzone segment table asserts on higher addresses.
+        self.next_address=0x100000000000;self.allocations=AllocationMap(); # Below 2^45: real libmalloc's xzone segment table asserts on higher addresses.
         self.hosts={};self.unbacked=[];self.tags=set();self.max_protections={};self.events=[];self.mapped_bytes=0 # hosts: allocation base -> (HostRegion, offset).
         machine.hook_add(UC_HOOK_MEM_UNMAPPED,self.tagged_fault)
         self.signal_mask=0;self.commpage_reads={};self.file_roots=None;self.thread_registration=None;self.main_header=None;self.main_path=None
@@ -272,13 +376,26 @@ class MachVM:
     VM_FLAGS_OVERWRITE=0x4000 # xnu mach/vm_statistics.h: delete any existing mappings first
     VM_FLAGS_PURGABLE=0x2 # Ordinary memory here: a kernel may purge, or may never purge, and this one never does.
     VM_MAP_FLAGS=0xff000001|VM_FLAGS_OVERWRITE|VM_FLAGS_PURGABLE # VM_FLAGS_ALIAS_MASK (ignored tag), ANYWHERE, OVERWRITE, PURGABLE
+    def _regions(self):
+        regions=self.machine.mem_regions()
+        return regions if isinstance(regions,list) else sorted(regions)
+    def _overlapping_regions(self,start,end):
+        if start>=end:return
+        regions=self._regions()
+        if not regions:return
+        index=bisect.bisect_right(regions,(start,1<<64,8))-1
+        if index<0 or regions[index][1]<start:index+=1
+        while index<len(regions) and regions[index][0]<end:
+            yield regions[index];index+=1
     def claimed(self):
         """Address ranges in use, including reservations the CPU emulator does not hold."""
         return [(a,b+1) for a,b,p in self.machine.mem_regions()]+list(self.reserved())+self.unbacked
     def available(self,address,size):
         end=address+size
         if address<self.PAGE or end>1<<48 or end<=address:return False
-        return not any(address<last and first<end for first,last in self.claimed())
+        if next(self._overlapping_regions(address,end),None) is not None:return False
+        if any(address<last and first<end for first,last in self.unbacked):return False
+        return not any(address<last and first<end for first,last in self.reserved())
     def sysctl_value(self,mib):
         """Bytes for a defined read-only MIB, or None. Unknown MIBs block instead of guessing."""
         if mib==(1,59): # CTL_KERN, KERN_USRSTACK64: the top of this guest's real stack mapping.
@@ -638,7 +755,8 @@ class MachVM:
             if address&(self.PAGE-1) or protection&~7:error=22
             else:
                 end=(address+length+self.PAGE-1)&~(self.PAGE-1)
-                owner=next((base for base,size in self.allocations.items() if base<=address and end<=base+size),None)
+                hit=self.allocations.containing(address) or (self.allocations.containing(address-1) if end==address and address else None)
+                owner=hit[0] if hit is not None and end<=hit[0]+hit[1] else None
                 if owner is None:
                     raise ValueError(f'mprotect outside guest Mach VM allocations is not implemented: {address:#x}+{length:#x}')
                 if protection&self.max_protections.get(owner,7)!=protection:error=13 # EACCES: KERN_PROTECTION_FAILURE
@@ -970,11 +1088,11 @@ class MachVM:
                 raise ValueError('mmap whole pages beyond file EOF requires SIGBUS support; not implemented')
             contents=min(span,max(0,info.st_size-offset))
         if not fixed:
-            ranges=sorted(self.claimed())
             candidate=((address or self.next_address)+self.PAGE-1)&~(self.PAGE-1)
             candidate=max(candidate,self.PAGE)
-            for first,last in ranges:
-                if candidate<last and first<candidate+span:candidate=(last+self.PAGE-1)&~(self.PAGE-1)
+            if not self.available(candidate,span):
+                for first,last in sorted(self.claimed()):
+                    if candidate<last and first<candidate+span:candidate=(last+self.PAGE-1)&~(self.PAGE-1)
             if candidate+span>1<<48:return 0,12
             address=candidate
         # Writable/execute-only protections imply read on Darwin arm64.
@@ -1002,8 +1120,8 @@ class MachVM:
         address,length=args[:2]
         if address&(self.PAGE-1) or not length or address+length>1<<48:return 0,22
         end=(address+length+self.PAGE-1)&~(self.PAGE-1)
-        owned=sorted((base,base+size) for base,size in self.allocations.items())
-        for first,last,protection in self.machine.mem_regions():
+        owned=[(base,base+size) for base,size in self.allocations.overlapping(address,end)]
+        for first,last,protection in self._overlapping_regions(address,end):
             cursor=max(address,first);stop=min(end,last+1)
             for base,finish in owned:
                 if base<=cursor<finish:cursor=finish
@@ -1489,8 +1607,8 @@ class MachVM:
             try:contents=bytes(self.read(source,size)) # Maps image and cache pages on the way.
             except (ValueError,UcError):return False,ndr+struct.pack('<i',1) # copyin: KERN_INVALID_ADDRESS
             def covered(start,length,need):
-                cursor=start;mapped=True
-                for low,high,protection in sorted(self.machine.mem_regions()):
+                cursor=start
+                for low,high,protection in self._overlapping_regions(start,start+length):
                     if low<=cursor<=high:
                         if protection&need!=need:return 2 # KERN_PROTECTION_FAILURE
                         cursor=high+1
@@ -1512,9 +1630,10 @@ class MachVM:
             if not copy:
                 # Shared: both addresses show the same pages, as xnu's copy=FALSE. Needs one allocation this kernel backs with host memory, which
                 # can be mapped twice. Image and cache pages, and a range crossing allocations, stop by name.
-                owner=next((base for base,length in self.allocations.items() if base<=first and first+span<=base+length),None)
+                hit=self.allocations.containing(first)
+                owner=hit[0] if hit is not None and first+span<=hit[0]+hit[1] else None
                 if owner is None or owner not in self.hosts:raise ValueError(f'mach_vm_remap sharing {first:#x}+{span:#x}, which is not one host-backed allocation, is not implemented; no reply was synthesized')
-                current=next((protection for low,high,protection in self.machine.mem_regions() if low<=first<=high),0);maximum=self.max_protections.get(owner,7)
+                current=next((protection for low,high,protection in self._overlapping_regions(first,first+1) if low<=first<=high),0);maximum=self.max_protections.get(owner,7)
                 result,mapped=self.map_anonymous(target,span,flags&0xffffffff,mask,current,maximum)
                 if result:return False,ndr+struct.pack('<i',result)
                 host,offset=self.hosts[owner];offset+=first-owner
@@ -1525,13 +1644,14 @@ class MachVM:
             try:contents=bytes(self.read(first,span)) # Maps image and cache pages on the way.
             except (ValueError,UcError):return False,ndr+struct.pack('<i',1) # KERN_INVALID_ADDRESS
             current=7;covered=first
-            for low,high,protection in sorted(self.machine.mem_regions()):
+            for low,high,protection in self._overlapping_regions(first,first+span):
                 if low<=covered<=high:
                     current&=protection;covered=high+1
                     if covered>=first+span:break
             if covered<first+span:return False,ndr+struct.pack('<i',1)
             # The source's own maximum where this kernel recorded one. Image segments record none, so their current protection stands for it.
-            owner=next((base for base,length in self.allocations.items() if base<=first<base+length),None)
+            hit=self.allocations.containing(first)
+            owner=hit[0] if hit is not None else None
             maximum=self.max_protections.get(owner,7) if owner is not None else current
             result,mapped=self.map_anonymous(target,span,flags&0xffffffff,mask,current,maximum)
             if result:return False,ndr+struct.pack('<i',result)
@@ -1544,13 +1664,12 @@ class MachVM:
             address,flavor,count=struct.unpack_from('<QiI',body,8)
             if flavor!=9:raise ValueError(f'mach_vm_region flavor {flavor} is not implemented; no reply was synthesized') # VM_REGION_BASIC_INFO_64
             if count<9:return False,ndr+struct.pack('<i',4)
-            owner=next(((base,length) for base,length in self.allocations.items() if base<=address<base+length),None)
+            owner=self.allocations.containing(address)
             if owner is None:raise ValueError(f'mach_vm_region of {address:#x}, outside this kernel\'s allocations, is not implemented; no reply was synthesized')
             base,end=owner[0],owner[0]+owner[1]
             # Stretches of one protection, as vm_map entries would be. Not given to Unicorn means protection none (unbacked).
             pieces=[];at=base
-            for low,high,current in self.machine.mem_regions():
-                if high<base or low>=end:continue
+            for low,high,current in self._overlapping_regions(base,end):
                 if low>at:pieces.append([at,low,0])
                 first=max(low,base);last=min(high+1,end)
                 if pieces and pieces[-1][1]==first and pieces[-1][2]==current:pieces[-1][1]=last
@@ -1693,11 +1812,11 @@ class MachVM:
         tag=address>>56
         if not tag or address>>55&1:return False # Bit 55 set selects the kernel half of the address space.
         clean=address&((1<<56)-1)
-        owner=next(((base,length) for base,length in self.allocations.items() if base<=clean<base+length),None)
+        owner=self.allocations.containing(clean)
         if owner is None or owner[0] not in self.hosts:return False
         base,length=owner;host,offset=self.hosts[base];alias=tag<<56|base
         machine.mem_map_ptr(alias,length,7,host.address+offset)
-        for first,last,protection in machine.mem_regions():
+        for first,last,protection in list(self._overlapping_regions(base,base+length)):
             low,high=max(first,base),min(last+1,base+length)
             if low<high and protection!=7:machine.mem_protect(alias+low-base,high-low,protection)
         self.tags.add(tag);return True
@@ -1707,19 +1826,19 @@ class MachVM:
         if address&(self.PAGE-1):raise ValueError(f'madvise MADV_ZERO at unaligned {address:#x} is not implemented: xnu widens it to whole pages')
         end=(address+length+self.PAGE-1)&~(self.PAGE-1);pieces=[];cursor=address
         if end<=address or end>1<<48:return 22
-        for base,size in sorted(self.allocations.items()):
+        for base,size in self.allocations.overlapping(address,end):
             first,last=max(address,base),min(end,base+size)
-            if first>=last:continue
             if first!=cursor:break
             pieces.append((base,first,last));cursor=last
         if cursor!=end:
             # Memory this kernel does not own, such as images or stacks, stops by name rather than being zeroed through another route.
-            if any(first<=cursor<last for first,last in self.claimed()):raise ValueError(f'madvise MADV_ZERO outside guest Mach VM allocations is not implemented: {cursor:#x}')
+            if next(self._overlapping_regions(cursor,cursor+1),None) is not None or any(first<=cursor<last for first,last in self.unbacked) or any(first<=cursor<last for first,last in self.reserved()):
+                raise ValueError(f'madvise MADV_ZERO outside guest Mach VM allocations is not implemented: {cursor:#x}')
             return 22 # KERN_INVALID_ADDRESS: a hole.
         for base,first,last in pieces:
             if base not in self.hosts:return 1 # A reservation with no access at all: KERN_PROTECTION_FAILURE.
             covered=first
-            for low,high,protection in sorted(self.machine.mem_regions()):
+            for low,high,protection in self._overlapping_regions(first,last):
                 if low<=covered<=high:
                     if protection&2==0 or protection&4:return 1 # KERN_PROTECTION_FAILURE, which madvise reports as EPERM.
                     covered=high+1
@@ -1730,10 +1849,10 @@ class MachVM:
     def tagged_views(self,start,end):
         """The (address,size) pieces of tagged aliases covering [start,end) of untagged memory."""
         if not self.tags:return []
-        regions=self.machine.mem_regions();views=[]
+        views=[]
         for tag in self.tags:
             low,high=tag<<56|start,tag<<56|end
-            for first,last,protection in regions:
+            for first,last,protection in self._overlapping_regions(low,high):
                 a,b=max(first,low),min(last+1,high)
                 if a<b:views.append((a,b-a))
         return views
@@ -1755,8 +1874,8 @@ class MachVM:
         address=requested&~(self.PAGE-1);end=address+span
         if address&(alignment-1):return 4,0
         if address<self.PAGE or end>1<<48 or end<=address:return 3,0 # KERN_NO_SPACE
-        owned=[(max(address,base),min(end,base+length)) for base,length in sorted(self.allocations.items()) if base<end and address<base+length]
-        for first,last in [(a,b+1) for a,b,p in self.machine.mem_regions()]+list(self.reserved()):
+        owned=[(max(address,base),min(end,base+length)) for base,length in self.allocations.overlapping(address,end)]
+        for first,last in [(a,b+1) for a,b,p in self._overlapping_regions(address,end)]+[(f,l) for f,l in self.reserved() if address<l and f<end]:
             cursor=max(first,address);stop=min(last,end)
             for start,finish in owned:
                 if cursor<stop and start<=cursor:cursor=max(cursor,finish)
@@ -1782,18 +1901,17 @@ class MachVM:
         return False
     def clip_allocation(self,at):
         """Split the allocation holding this address in two there, keeping host pages and maximum protection, as unmap_owned does for what remains. Nothing is mapped or changed."""
-        for base,length in self.allocations.items():
-            if base<at<base+length:
-                self.allocations[base]=at-base;self.allocations[at]=base+length-at
-                if base in self.hosts:
-                    host,offset=self.hosts[base];self.hosts[at]=(host,offset+at-base)
-                if base in self.max_protections:self.max_protections[at]=self.max_protections[base]
-                return
+        owner=self.allocations.containing(at)
+        if owner is not None and owner[0]<at<owner[0]+owner[1]:
+            base,length=owner
+            self.allocations[base]=at-base;self.allocations[at]=base+length-at
+            if base in self.hosts:
+                host,offset=self.hosts[base];self.hosts[at]=(host,offset+at-base)
+            if base in self.max_protections:self.max_protections[at]=self.max_protections[base]
     def unmap_owned(self,start,end):
         """Unmap this task's allocations inside [start,end), keeping what remains of each and its maximum protection."""
-        for base,length in sorted(self.allocations.items()):
+        for base,length in list(self.allocations.overlapping(start,end)):
             first=max(start,base);last=min(end,base+length)
-            if first>=last:continue
             for view,size in self.tagged_views(first,last):self.machine.mem_unmap(view,size)
             if not self.release_unbacked(first,last):self.machine.mem_unmap(first,last-first)
             del self.allocations[base]
@@ -1832,9 +1950,8 @@ class MachVM:
         for owned in [a for a in self.__dict__.get('purgable',{}) if start<=a<end]:del self.purgable[owned]
         if end<=start or end>1<<48:return 4 # KERN_INVALID_ARGUMENT
         pieces=[];covered=start
-        for base,length in sorted(self.allocations.items()):
+        for base,length in self.allocations.overlapping(start,end):
             first=max(start,base);last=min(end,base+length)
-            if first>=last:continue
             if first!=covered:raise ValueError('Mach VM deallocation outside guest kernel allocations is not implemented')
             pieces.append((base,length,first,last));covered=last
         if covered!=end:raise ValueError('Mach VM deallocation outside guest kernel allocations is not implemented')
@@ -1850,25 +1967,23 @@ class MachVM:
         start=address&~(self.PAGE-1);end=(address+size+self.PAGE-1)&~(self.PAGE-1)
         if end<=start or end>1<<48:return 4
         pieces=[];cursor=start
-        for base,length in sorted(self.allocations.items()):
+        for base,length in self.allocations.overlapping(start,end):
             first=max(start,base);last=min(end,base+length)
-            if first>=last:continue
             if first!=cursor:break
             pieces.append((base,length,first,last));cursor=last
         if cursor!=end:
-            mapped=[(a,b+1) for a,b,p in self.machine.mem_regions()]+list(self.reserved())
-            if any(first<=cursor<last for first,last in mapped):
+            if next(self._overlapping_regions(cursor,cursor+1),None) is not None or any(first<=cursor<last for first,last in self.reserved()):
                 raise ValueError(f'mach_vm_protect outside guest Mach VM allocations is not implemented: {cursor:#x}')
             return 1 # KERN_INVALID_ADDRESS: part of the range is not mapped at all.
         if set_maximum:
             # xnu vm_map_protect clips the map entries at both edges, so a maximum belongs to exactly the range asked. Real ImageIO makes guard pages this way (r40).
             self.clip_allocation(start);self.clip_allocation(end)
-            pieces=[(base,length,base,base+length) for base,length in sorted(self.allocations.items()) if start<=base and base+length<=end]
+            pieces=[(base,length,base,base+length) for base,length in self.allocations.overlapping(start,end) if start<=base and base+length<=end]
             # vm_map_protect: a maximum cannot rise, so (new & old maximum) must equal new, checked over the whole range first. Execute may be added back where code signing is not enforced (inferred here).
             if any(protection&(self.max_protections.get(base,7)|(protection&4))!=protection for base,length,first,last in pieces):return 2 # KERN_PROTECTION_FAILURE
             for base,length,first,last in pieces:
                 # The new maximum also limits the current protection of every page in the range.
-                for low,high,current in list(self.machine.mem_regions()):
+                for low,high,current in list(self._overlapping_regions(first,last)):
                     a,b=max(low,first),min(high+1,last)
                     if a<b:self.set_protection(a,b-a,current&protection)
                 if protection==7:self.max_protections.pop(base,None)
