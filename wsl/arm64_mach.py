@@ -1425,11 +1425,16 @@ class MachVM:
             if command==44: # F_RDADVISE, from memory of xnu (struct radvisory {off_t, int}): a hint to read ahead. Measured on r58: real CoreNLP as it opens its data for a double-clicked word. This read-only view has nothing to read ahead, so a hint changes nothing.
                 if not self.writable_pointer(args[2],12):return 0,14
                 return 0,0
-            if command==63: # F_GETPROTECTIONCLASS, number from memory of fcntl.h: this disk has no data protection, so ENOTSUP, from memory of xnu for a volume without it. Measured on r72, on the welcome window's path.
+            if command in (63,64): # F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS, sys/fcntl.h: this disk has no data protection, so ENOTSUP for a volume without it.
                 return 0,45
-            if command==48: # F_NOCACHE, xnu kern_descrip.c: sets a caching hint on a vnode's descriptor. Nothing a reader of this read-only view can see.
+            if command in (48,76): # F_NOCACHE (48), F_SINGLE_WRITER (76), sys/fcntl.h, xnu kern_descrip.c: vnode caching and single-writer throttling hints.
                 return (0,0) if descriptor in self.files else (0,9)
-            if command==50: # F_GETPATH: the descriptor's path as this guest opened it, normalized. Streams have none.
+            if command in (51,85): # F_FULLFSYNC (51), F_BARRIERFSYNC (85), sys/fcntl.h, xnu kern_descrip.c: flush buffered writes on an open vnode descriptor.
+                if descriptor not in self.files:return 0,9
+                handle=self.files[descriptor].get('handle')
+                if handle is not None and self.files[descriptor].get('writable'):handle.flush()
+                return 0,0
+            if command in (50,102): # F_GETPATH (50), F_GETPATH_NOFIRMLINK (102): the descriptor's path as this guest opened it, normalized. Streams have none, and macrun-view has no firmlinks.
                 if descriptor not in self.files:return 0,9
                 if not self.writable_pointer(args[2],1024):return 0,14 # The caller's buffer must hold MAXPATHLEN.
                 text=os.path.normpath(self.files[descriptor]['path']).encode('utf8')+b'\0'
