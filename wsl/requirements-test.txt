@@ -1,0 +1,3 @@
+# Needed by the prototype and codesign test modules; the emulator's custom
+# Unicorn and native toolchain are provisioned separately under macrun-tools.
+pytest==8.3.5

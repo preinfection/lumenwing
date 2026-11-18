@@ -26,6 +26,8 @@ integration. The original feature branches remain available.
   code. These include placeholders, mock devices and simulated build plans; their
   presence is not evidence of working Xcode IDE integration or successful builds.
 - Removed checked-in generated ELF/object files so tests rebuild from source.
+- Preserved the truncated libSystem audit export as `.json.incomplete`; it is
+  not a valid machine-readable audit and is not used as coverage evidence.
 
 ## Installer integration
 
@@ -46,6 +48,18 @@ make -C wsl/gap-stubs/Network test
 ```
 
 The C/Objective-C additions were built and exercised in a disposable Linux copy.
+All 23 components compiled, and their harnesses passed (including the added
+Network lifecycle regression). The Windows unit run passed 44 checks. The
+emulator, runtime-thunk, translation-cache, shader and Metal suites passed.
+Eight prototype pytest cases also passed with the dependency from
+`wsl/requirements-test.txt` installed into an isolated test directory.
+
+The translation-cache regression now asserts unchanged fixture cache bytes and
+warm loads for both fixture UUIDs. It permits newly discovered system-library
+startup blocks only when their saved-file owner is the Darwin shared cache;
+randomized allocator startup does not invalidate the fixture-cache invariant.
+
+These checks do not constitute an end-to-end Xcode project open/build test.
 The original branches and dirty worktrees were backed up before integration.
 The baseline is also retained as `backup/master-before-nov17-integration`.
 

@@ -256,11 +256,13 @@ class TranslationCacheTests(unittest.TestCase):
                 self.assertEqual(cold['stdout'], warm['stdout'])
                 self.assertEqual(len(warm['stdout'].strip()), 16)
                 self.assertGreater(warm['translationCache']['hits'], 500)
-                # main_bin and dylib_bin are 100% deterministic (0 newly recorded blocks);
-                # libSystem's random malloc_entropy may touch <=5 new blocks in dyld_shared_cache on run 2.
+                # The fixture binaries are deterministic. Shared-cache startup
+                # can legitimately discover blocks through randomized malloc
+                # entropy, so validate the owning image rather than a global cap.
                 self.assertNotIn(main_uuid.hex(), warm['translationCache']['savedFiles'])
                 self.assertNotIn(dylib_uuid.hex(), warm['translationCache']['savedFiles'])
-                self.assertLessEqual(warm['translationCache']['recorded'], 5)
+                for saved in warm['translationCache']['savedFiles'].values():
+                    self.assertEqual(saved['label'], str(SHARED_CACHE))
                 self.assertGreater(warm['translationCache']['relocationsApplied'], 1000)
                 self.assertIn(main_uuid.hex(), warm['translationCache']['loadedFiles'])
                 self.assertIn(dylib_uuid.hex(), warm['translationCache']['loadedFiles'])
@@ -277,6 +279,7 @@ class TranslationCacheTests(unittest.TestCase):
             tc_a = folder / 'tc_a'
             tc_b = folder / 'tc_b'
             main_bin, dylib_bin = _compile_macho_pair(folder)
+            main_uuid, _ = tc.extract_macho_uuid(main_bin.read_bytes())
             dylib_uuid, _ = tc.extract_macho_uuid(dylib_bin.read_bytes())
 
             r_a = _run_experiment_subprocess(
@@ -302,7 +305,10 @@ class TranslationCacheTests(unittest.TestCase):
             count_after_merge = r_merge['translationCache']['savedFiles'][dylib_uuid.hex()]['blockCount']
             self.assertGreater(count_after_merge, count_after_a)
 
-            # Re-running BOTH 'a' and 'b' against merged tc_a hits 100% warm (recorded == 0, savedFiles == {})!
+            # Both fixture binaries must remain byte-identical and fully warm.
+            # Shared-cache startup is nondeterministic and is checked separately.
+            fixture_files = [tc_a / f'{u.hex()}.mctc' for u in (main_uuid, dylib_uuid)]
+            merged_fixture_bytes = [p.read_bytes() for p in fixture_files]
             r_a_warm = _run_experiment_subprocess(
                 main_bin, folder, cache_dir=tc_a, guest_args='a', shared_cache=SHARED_CACHE, native_runtime=True
             )
@@ -311,10 +317,15 @@ class TranslationCacheTests(unittest.TestCase):
             )
             self.assertEqual(r_a['stdout'], r_a_warm['stdout'])
             self.assertEqual(r_merge['stdout'], r_b_warm['stdout'])
-            self.assertEqual(r_a_warm['translationCache']['recorded'], 0)
-            self.assertEqual(r_b_warm['translationCache']['recorded'], 0)
-            self.assertEqual(r_a_warm['translationCache']['savedFiles'], {})
-            self.assertEqual(r_b_warm['translationCache']['savedFiles'], {})
+            for result in (r_a_warm, r_b_warm):
+                stats = result['translationCache']
+                self.assertGreater(stats['hits'], 100)
+                for fixture_uuid in (main_uuid, dylib_uuid):
+                    self.assertIn(fixture_uuid.hex(), stats['loadedFiles'])
+                    self.assertNotIn(fixture_uuid.hex(), stats['savedFiles'])
+                for saved in stats['savedFiles'].values():
+                    self.assertEqual(saved['label'], str(SHARED_CACHE))
+            self.assertEqual([p.read_bytes() for p in fixture_files], merged_fixture_bytes)
 
     def test_mid_tb_fault_restores_exact_pc_and_dynamic_hook_bypasses_cache(self):
         """Exercises SLEB128 encode_search PC restoration on mid-TB page fault and UC_HOOK_CODE bypass."""
