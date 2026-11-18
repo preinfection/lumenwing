@@ -494,3 +494,104 @@ SL_EXPORT const char *inet_ntop4_darwin(const uint8_t src[4], char *dst, size_t 
     dst[pos] = '\0';
     return dst;
 }
+
+/* =========================================================================
+ * Phase 8 Extensions: `libsystem_dnssd.dylib` Attribute & Browse APIs
+ * (`DNSServiceAttribute*`, `DNSServiceAttr*`, `DNSServiceBrowseEx`)
+ * ========================================================================= */
+struct sl_dns_service_attr_s {
+    uint32_t aaaa_policy;
+    uint32_t failover_policy;
+    uint32_t timestamp;
+    uint8_t  host_key_hash[32];
+    bool     has_resolver_override;
+};
+
+struct sl_dns_service_ref_s {
+    int  sockfd;
+    char regtype[128];
+    char domain[128];
+};
+
+SL_EXPORT const struct sl_dns_service_attr_s kDNSServiceAttributeAAAAFallback = {
+    .aaaa_policy = 1u,
+    .failover_policy = 0u,
+    .timestamp = 0u,
+    .host_key_hash = {0},
+    .has_resolver_override = false,
+};
+
+SL_EXPORT void *DNSServiceAttributeCreate(void) {
+    return sl_calloc(1, sizeof(struct sl_dns_service_attr_s));
+}
+
+SL_EXPORT void DNSServiceAttributeDeallocate(void *attr) {
+    sl_free(attr);
+}
+
+SL_EXPORT int32_t DNSServiceAttributeSetAAAAPolicy(void *attr, uint32_t policy) {
+    if (attr == NULL) return -65540; /* kDNSServiceErr_BadParam */
+    ((struct sl_dns_service_attr_s *)attr)->aaaa_policy = policy;
+    return 0; /* kDNSServiceErr_NoError */
+}
+
+SL_EXPORT int32_t DNSServiceAttributeSetTimestamp(void *attr, uint32_t timestamp) {
+    if (attr == NULL) return -65540;
+    ((struct sl_dns_service_attr_s *)attr)->timestamp = timestamp;
+    return 0;
+}
+
+SL_EXPORT int32_t DNSServiceAttributeSetHostKeyHash(void *attr, uint32_t hash_len, const void *hash_bytes) {
+    if (attr == NULL || (hash_len > 0 && hash_bytes == NULL)) return -65540;
+    struct sl_dns_service_attr_s *a = (struct sl_dns_service_attr_s *)attr;
+    size_t copy = hash_len < sizeof(a->host_key_hash) ? hash_len : sizeof(a->host_key_hash);
+    if (copy > 0) memcpy(a->host_key_hash, hash_bytes, copy);
+    return 0;
+}
+
+SL_EXPORT int32_t DNSServiceAttributeSetResolverOverride(void *attr, const void *resolver_uuid) {
+    (void)resolver_uuid;
+    if (attr == NULL) return -65540;
+    ((struct sl_dns_service_attr_s *)attr)->has_resolver_override = true;
+    return 0;
+}
+
+SL_EXPORT void *DNSServiceAttrCreate(void) {
+    return DNSServiceAttributeCreate();
+}
+
+SL_EXPORT void DNSServiceAttrFree(void *attr) {
+    DNSServiceAttributeDeallocate(attr);
+}
+
+SL_EXPORT int32_t DNSServiceAttrSetFailoverPolicy(void *attr, uint32_t policy) {
+    if (attr == NULL) return -65540;
+    ((struct sl_dns_service_attr_s *)attr)->failover_policy = policy;
+    return 0;
+}
+
+SL_EXPORT int32_t DNSServiceBrowseEx(
+    void **sdRef_out,
+    uint32_t flags,
+    uint32_t interfaceIndex,
+    const char *regtype,
+    const char *domain,
+    void *callBack,
+    void *context,
+    const void *attr
+) {
+    (void)flags;
+    (void)interfaceIndex;
+    (void)callBack;
+    (void)context;
+    (void)attr;
+    if (sdRef_out == NULL || regtype == NULL) return -65540;
+    struct sl_dns_service_ref_s *ref =
+        (struct sl_dns_service_ref_s *)sl_calloc(1, sizeof(*ref));
+    if (ref == NULL) return -65539; /* kDNSServiceErr_NoMemory */
+    ref->sockfd = necp_open(0);
+    strlcpy(ref->regtype, regtype, sizeof(ref->regtype));
+    strlcpy(ref->domain, domain ? domain : "local.", sizeof(ref->domain));
+    *sdRef_out = ref;
+    return 0;
+}
