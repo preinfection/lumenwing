@@ -15,8 +15,8 @@ from dataclasses import dataclass
 NDR=bytes((0,0,0,0,1,0,0,0))
 SETEXEC=0x40
 CLOEXEC_DEFAULT=0x4000 # POSIX_SPAWN_CLOEXEC_DEFAULT
-_CURRENT_PROCESS=contextvars.ContextVar('arm64_process',default=None)
-_CURRENT_ARGV0=contextvars.ContextVar('arm64_argv0',default=None)
+_CURRENT_PROCESS=globals().get('_CURRENT_PROCESS') or contextvars.ContextVar('arm64_process',default=None)
+_CURRENT_ARGV0=globals().get('_CURRENT_ARGV0') or contextvars.ContextVar('arm64_argv0',default=None)
 
 def process_entrypoint(function):
     """Optional process injection without changing the runner's public signature."""
@@ -71,7 +71,7 @@ class ProcessSupport:
         if self.spawn_children:self.attach_world(kernel)
         kernel.other_task_paths=getattr(self,'other_task_paths',{})
         kernel.files=self.files;kernel.next_descriptor=self.next_descriptor;kernel.signal_mask=self.signal_mask
-        original=kernel.bsd_trap
+        original=kernel.bsd_trap if 'bsd_trap' in vars(kernel) else (lambda number,pc,k=kernel:type(k).bsd_trap(k,number,pc))
         kernel.BSD_SYSCALLS=kernel.BSD_SYSCALLS|{59,244}|({7,400} if self.spawn_children else set())
         def trap(number,pc):
             args=[kernel.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(8)]
@@ -191,11 +191,16 @@ class ProcessSupport:
         if number in (92,406):
             fd,command=args[0]&0xffffffff,args[1]&0xffffffff
             if fd not in k.files and fd not in (1,2):return 0,9
-            if command==1:return int(fd in self.cloexec),0
-            if args[2]&~1:raise ValueError('F_SETFD flags other than FD_CLOEXEC are not implemented')
-            if fd in (1,2) and args[2]&1:raise ValueError('FD_CLOEXEC on captured output streams is not implemented')
+            entry=k.files.get(fd,{})
+            if command==1:return (1 if fd in self.cloexec or entry.get('cloexec') else 0)|(2 if entry.get('clofork') or entry.get('confined') else 0),0
+            if args[2]&~3:raise ValueError('F_SETFD flags other than FD_CLOEXEC|FD_CLOFORK are not implemented')
+            if fd in (1,2) and args[2]&3:raise ValueError('FD_CLOEXEC on captured output streams is not implemented')
+            if entry.get('guard') is not None and not (args[2]&1):return 0,1 # EPERM: kGUARD_EXC_NOCLOEXEC.
             if args[2]&1:self.cloexec.add(fd)
             else:self.cloexec.discard(fd)
+            if fd in k.files:
+                entry['cloexec']=bool(args[2]&1)
+                entry['clofork']=bool((args[2]&2) or entry.get('confined') or ((entry.get('guard') or (0,0))[1]&1))
             return 0,0
         try:
             if number==244:
@@ -564,6 +569,15 @@ def main():
     execute=runtime.run_image
     runtime.run_image=lambda path,**options:run_exec_chain(execute,path,**options)
     return runtime.main()
+
+_live_proc=_CURRENT_PROCESS.get()
+if _live_proc is not None and getattr(_live_proc,'kernel',None) is not None:
+    _k=_live_proc.kernel
+    for _cell in getattr(vars(_k).get('bsd_trap'),'__closure__',None) or ():
+        try:_val=_cell.cell_contents
+        except ValueError:continue
+        if getattr(_val,'__self__',None) is _k and getattr(getattr(_val,'__func__',None),'__name__',None)=='bsd_trap':
+            _cell.cell_contents=lambda n,p,k=_k:type(k).bsd_trap(k,n,p)
 
 if __name__=='__main__':
     import sys

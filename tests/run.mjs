@@ -87,8 +87,8 @@ const only = process.argv[2];
   // macrun's osascript: dry-run mode prints the Windows action instead of doing it
   // (no music paused, no keys sent, no toasts on the user's screen).
   const OSA = path.join(HERE, '..', 'src', 'engine', 'shim', 'osascript.js');
-  const osa = (args, input) => {
-    const r = require('child_process').spawnSync(process.execPath, [OSA].concat(args), { encoding: 'utf8', input, env: Object.assign({}, process.env, { MACRUN_OSASCRIPT_DRYRUN: '1', MACRUN_OSASCRIPT_PROCESSES: 'Spotify,explorer' }) });
+  const osa = (args, input, extraEnv) => {
+    const r = require('child_process').spawnSync(process.execPath, [OSA].concat(args), { encoding: 'utf8', input, env: Object.assign({}, process.env, { MACRUN_OSASCRIPT_DRYRUN: '1', MACRUN_OSASCRIPT_PROCESSES: 'Spotify,explorer' }, extraEnv || {}) });
     return { out: r.stdout, err: r.stderr, code: r.status };
   };
   let r = osa(['-e', 'tell application "Spotify" to playpause']);
@@ -120,6 +120,49 @@ const only = process.argv[2];
   check(r.out === 'b\n' && rt.out === 'a, b, c\n', 'osascript: run handler arguments and text item delimiters', r.out + rt.out + r.err + rt.err);
   r = osa(['-ss'], 'tell application "Spotify" to previous track');
   check(r.code === 0 && /media previous/.test(r.err), 'osascript: script on stdin (node "applescript" module style)', r.err);
+
+  const rc = osa(['-e', 'set the clipboard to "copied"', '-e', 'the clipboard'], undefined, { MACRUN_OSASCRIPT_DRY_CLIPBOARD: 'copied' });
+  const ro = osa(['-e', 'open location "https://example.com/mac"', '-e', 'tell application "Spotify" to activate', '-e', 'tell application "Spotify" to quit']);
+  const rp = osa(['-e', 'tell application "System Events" to set p to name of every process', '-e', '{application "Spotify" is running, application "Safari" is running, p}']);
+  check(rc.out === 'copied\n' && /clipboard set "copied"/.test(rc.err) && /open https:\/\/example\.com\/mac/.test(ro.err) && /activate Spotify/.test(ro.err) && /quit Spotify/.test(ro.err) && rp.out === 'true, false, Spotify, explorer\n', 'osascript: clipboard, open location, app lifecycle and System Events processes', rc.out + rc.err + ro.err + rp.out);
+
+  const rk = osa(['-e', 'tell application "System Events" to key code 36', '-e', 'tell application "System Events" to keystroke "a+b" using {option down, shift down}']);
+  const rkb = osa(['-e', 'tell application "System Events" to key code 999']);
+  const rdc = osa(['-e', 'try', '-e', 'display dialog "Confirm?"', '-e', 'on error m number n', '-e', '(n as text) & ": " & m', '-e', 'end try'], undefined, { MACRUN_OSASCRIPT_DRY_BUTTON: 'Cancel' });
+  check(/sendkeys \{ENTER\}/.test(rk.err) && /sendkeys %\+\(a\{\+\}b\)/.test(rk.err) && rkb.code === 1 && /\(-1728\)/.test(rkb.err) && rdc.out === '-128: User canceled.\n', 'osascript: key code mapping, SendKeys escaping and try / Cancel (-128)', rk.err + rkb.err + rdc.out + rdc.err);
+
+  const rsh = osa(['-e', 'set a to do shell script "echo x&echo y"', '-e', 'set b to do shell script "echo x&echo y" without altering line endings', '-e', 'set dp to POSIX path of (path to desktop)', '-e', '{ascii number (character 2 of a), ascii number (character 2 of b), quoted form of "a\'b", dp contains "Desktop", round 2.5, round 3.5}'], undefined, { MACRUN_OSASCRIPT_SHELL: 'cmd' });
+  check(rsh.code === 0 && rsh.out === "13, 10, 'a'\\''b', true, 2, 4\n", 'osascript: do shell script line endings, POSIX path / quoted form and banker\'s round', rsh.out + rsh.err);
+
+  const rjxa = osa(['-l', 'JavaScript', '-e', '1+1']);
+  const rso = osa(['-so', '-e', 'nope']);
+  const scpt = path.join(os.tmpdir(), `macrun-test-${Date.now()}.scpt`);
+  fs.writeFileSync(scpt, Buffer.from('FasdUAS \x00\x01', 'latin1'));
+  const rscpt = osa([scpt]);
+  fs.rmSync(scpt, { force: true });
+  const shimSrc = fs.readFileSync(path.join(HERE, '..', 'src', 'engine', 'shim', 'electron-shim.js'), 'utf8');
+  const shimDir = path.join(HERE, '..', 'src', 'engine', 'shim');
+  const directRoute = new Function('path', '__dirname', 'cfg', 'which', shimSrc.slice(shimSrc.indexOf('const MAC_DIR'), shimSrc.indexOf('const whereCache')) + '\n' + shimSrc.slice(shimSrc.indexOf('const MAC_COMMANDS'), shimSrc.indexOf('const guard')) + '\n' + shimSrc.slice(shimSrc.indexOf('function shellWords'), shimSrc.indexOf('const origExec')) + '; return directRoute;')(path, shimDir, { name: 'Baritone', redirects: [] }, () => null);
+  const dr = directRoute(`osascript -e 'tell application "Spotify" to playpause'`);
+  check(rjxa.code === 1 && /JavaScript for Automation/.test(rjxa.err) && rso.code === 1 && /execution error/.test(rso.out) && rso.err === '' && rscpt.code === 1 && /compiled scripts/.test(rscpt.err) && dr && dr[0] === process.execPath && dr[1][0] === OSA && dr[2].ELECTRON_RUN_AS_NODE === '1' && dr[2].MACRUN_APP_NAME === 'Baritone', 'osascript: -l JavaScript, compiled .scpt rejection and shim redirect env', JSON.stringify({ jxa: rjxa.err, so: rso.out, scpt: rscpt.err, dr }));
+}
+
+{
+  // Darling additions: exercise wsl/apply-darling-additions.sh against a disposable
+  // synthetic Darling tree in WSL /tmp (never touches /root/darling) plus recently-landed C stubs.
+  const testSh = path.join(HERE, 'darling-additions-test.sh');
+  const testShWsl = '/mnt/' + testSh[0].toLowerCase() + testSh.slice(2).replace(/\\/g, '/');
+  const probe = require('child_process').spawnSync('wsl.exe', ['-e', 'bash', '-c', 'command -v python3 >/dev/null && command -v gcc >/dev/null && echo ok'], { encoding: 'utf8', windowsHide: true });
+  if (probe.status !== 0 || !/^ok/.test(probe.stdout || '')) {
+    console.log('skip  darling-additions (WSL python3/gcc not available)');
+  } else {
+    const wr = require('child_process').spawnSync('wsl.exe', ['-e', 'bash', testShWsl], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    const wout = (wr.stdout || '') + (wr.stderr || '');
+    check(/STEP1_OK/.test(wout), 'darling-additions: apply-darling-additions.sh --no-build patches all 17 components', wout);
+    check(/STEP2_OK/.test(wout), 'darling-additions: re-running is idempotent and preserves .macrun-orig backups', wout);
+    check(/STEP3_OK/.test(wout), 'darling-additions: build/install loop writes outputs and keeps .bak-macrun once', wout);
+    check(wr.status === 0 && /STEP4_OK/.test(wout), 'darling-additions: C stubs (xar_get_safe_path, AX trust, hot-key stack, CATransform3D, drbg, os_log)', wout);
+  }
 }
 
 /* ------------------------------------------------------------- end to end */

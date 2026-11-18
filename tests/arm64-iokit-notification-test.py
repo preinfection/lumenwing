@@ -62,6 +62,11 @@ def main():
     assert not complex_ and struct.unpack_from('<i', reply, 8)[0] == kIOReturnNotFound
     complex_, reply = single({'BSD Name': 'macrun-view'}) # No disk media here: the same not-found answer.
     assert not complex_ and struct.unpack_from('<i', reply, 8)[0] == kIOReturnNotFound
+    bsd_iomedia = bytes.fromhex(
+        '000000000100000048000000d30000000200008109000008425344204e616d65000000000b0000096d616372756e2d7669657700'
+        '10000008494f50726f7669646572436c6173730007000089494f4d6564696100')
+    complex_, reply = iokit.rpc(master, iokit.master, 2880, 0, bsd_iomedia)
+    assert not complex_ and struct.unpack_from('<i', reply, 8)[0] == kIOReturnNotFound
     complex_, reply = single({'IONameMatch': 'IOSurfaceRoot'})
     assert complex_ and kernel.ports[struct.unpack_from('<I', reply, 4)[0]]['object']['cls'] == 'IOSurfaceRoot'
     try: single({'IOProviderClass': 'IOPMrootDomain'}); raise AssertionError('claimed a kernel class absent')

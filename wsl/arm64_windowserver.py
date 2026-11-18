@@ -106,8 +106,9 @@ class WindowServer:
         return True
     def update_unobscured(self):
         """Connection notifications 1319 and 1318, a layer context's region of interest became unoccluded or occluded. Real AppKit's NSOcclusionDetectionView registers both, and its real clickjacking guard keeps a real save panel's default button off until 1319 arrives for its context: reason 2 of -[NSOcclusionDetectionView occlusionReason], measured on a real NSLocalSavePanel. Layout from the real sender, recalculate_unobscured_state at SkyLight 0x182a8aa9c, and the real handlers at AppKit 0x18aa754c0 and 0x18aa7565c: 16 bytes, u32 context, u32 0, u64 mach_absolute_time as a token.
-        Inferred, labelled, as for 912 above: on this server's one display and one desktop, with no overlap computed, an ordered-in window's region is uncovered. The real server compares the region with what lies above it. Using the token, SLSValidateUnobscuredLayerSecurityToken, stops by name, since nothing here checks it."""
+        Inferred, labelled, as for 912 above: on this server's one display and one desktop, with no overlap computed, an ordered-in window's region is uncovered. The real server compares the region with what lies above it; 30479 checks the issued token."""
         told=self.__dict__.setdefault('unobscured_told',set())
+        tokens=self.__dict__.setdefault('unobscured_tokens',{})
         for ident,window in self.windows.items():
             context=window.get('layer_context')
             if not context:continue
@@ -115,9 +116,10 @@ class WindowServer:
             if visible==(context in told):continue
             owner=next((n for n,c in self.connections.items() if window['endpoint'] in c['endpoints']),None)
             if owner is None:continue
-            if self.post_connection_notification(owner,1319 if visible else 1318,struct.pack('<IIQ',context,0,time.monotonic_ns())):
-                if visible:told.add(context)
-                else:told.discard(context)
+            token=time.monotonic_ns()
+            if self.post_connection_notification(owner,1319 if visible else 1318,struct.pack('<IIQ',context,0,token)):
+                if visible:told.add(context);tokens[context]=token
+                else:told.discard(context);tokens.pop(context,None)
     def queue_datagram(self,owner,datagram_type,payload):
         """write_datagram (0x1828d1aa0): append {u32 type, u32 length, payload} to the connection's buffer, which 30117 hands
         over and empties. When the buffer was empty, ping the client the way send_datagram_available_ping (0x1828d7714)
@@ -354,6 +356,25 @@ class WindowServer:
             self.kernel.record(dict(kind='window',action='transaction complete, port gone',transaction=transaction));return
         self.kernel._enqueue(port,Message(0,port,0,0,30668,b'',destination_type=17,sender_audit=audit or self.kernel._audit()))
         self.kernel.record(dict(kind='window',action='transaction complete signalled',transaction=transaction,port=port))
+    def _set_window_ordered(self,ident,ordered,order,how,**extra):
+        """Visibility: the real occlusion routine (around SkyLight 0x182940cd0) posts 912 "window became visible" with
+        the u32 window number when the window's visibility turns on; AppKit's only path to occlusionState Visible is
+        that notification (callback 0x18a524660, registered at 0x18a4ecbcc). Inferred, labelled: on this server's one
+        display and one desktop, with no other window covering it, an ordered-in window is visible at once.
+        (The real routine also gates on window flag bit 11 at +2408, server state not modelled here.)"""
+        target=self.windows[ident]
+        if ordered:
+            target['ordered']=True;target['order']=order
+            self.desktop_members.add(ident)
+            self.kernel.record(dict(kind='window',action='ordered',id=ident,how=how,origin=target.get('origin'),**extra))
+        else:
+            target['ordered']=False;self.desktop_members.discard(ident)
+            self.kernel.record(dict(kind='window',action='ordered-out',id=ident,how=how,**extra))
+        if bool(target.get('visible'))!=ordered:
+            target['visible']=ordered
+            owner=next((n for n,c in self.connections.items() if target['endpoint'] in c['endpoints']),None)
+            if owner is not None:self.post_connection_notification(owner,912 if ordered else 913,struct.pack('<I',ident))
+            self.update_unobscured()
     def apply_transaction_operation(self,name,fields):
         if name=='SetMenuBars':
             # Kept as sent, one per commit, and not drawn: a menu bar is the server's to draw, so these bytes are not pixels yet. Their layout is not read.
@@ -390,36 +411,63 @@ class WindowServer:
             applications=getattr(self,'applications',{})
             if fields['psn'] not in applications:raise ValueError(f"Conditional order front for unregistered process {fields['psn']}")
             if len(applications)!=1:raise ValueError('Conditional order front among several applications needs the front-process rule')
-            window['ordered']=True;window['order']='front'
-            self.desktop_members.add(ident)
-            self.kernel.record(dict(kind='window',action='ordered',id=ident,how='group front conditionally',origin=window.get('origin')))
-            # Visibility: the real occlusion routine (around SkyLight 0x182940cd0) posts 912 "window became visible" with
-            # the u32 window number when the window's visibility turns on; AppKit's only path to occlusionState Visible is
-            # that notification (callback 0x18a524660, registered at 0x18a4ecbcc). Inferred, labelled: on this server's one
-            # display and one desktop, with no other window covering it, an ordered-in window is visible at once.
-            # (The real routine also gates on window flag bit 11 at +2408, server state not modelled here.)
-            if not window.get('visible'):
-                window['visible']=True
-                owner=next((n for n,c in self.connections.items() if window['endpoint'] in c['endpoints']),None)
-                if owner is not None:self.post_connection_notification(owner,912,struct.pack('<I',ident))
-                self.update_unobscured()
+            for member in list(window.get('ordering_group') or (ident,)):
+                order='front' if member==ident or not self.windows[member].get('ordered') else self.windows[member]['order']
+                self._set_window_ordered(member,True,order,'group front conditionally')
         elif name in ('OrderWindow','OrderWindowGroup','SafeOrderWindowGroup'):
             # Read ahead of real Xcode's modal license window, which the test client's path does not show. Inferred, as for the conditional form: with one display, one desktop and nothing covering
-            # it, ordered in is visible at once. Order among several windows is kept as given, not computed; nothing draws from it yet. The group forms treat the named window alone: groups are not modelled.
+            # it, ordered in is visible at once. Order among several windows is kept as given, not computed; nothing draws from it yet.
+            # Group ordering (PKGTransactionOrderWindowGroup 0x182a58654 -> 0x182938284): propagates across kCGSWindowOrderingGroup when place != 0, and skips group members when place == 0 (0x1829383e8).
             if fields['place']:
-                window['ordered']=True;window['order']=('above' if fields['place']>0 else 'below',fields['relative'])
-                self.desktop_members.add(ident)
-                self.kernel.record(dict(kind='window',action='ordered',id=ident,how=name,place=fields['place'],relative=fields['relative'],origin=window.get('origin')))
-                visible=True
+                order=('above' if fields['place']>0 else 'below',fields['relative'])
+                members=list(window.get('ordering_group') or (ident,)) if name!='OrderWindow' else [ident]
+                for member in members:
+                    member_order=order if member==ident or not self.windows[member].get('ordered') else self.windows[member]['order']
+                    self._set_window_ordered(member,True,member_order,name,place=fields['place'],relative=fields['relative'])
             else:
-                window['ordered']=False;self.desktop_members.discard(ident)
-                self.kernel.record(dict(kind='window',action='ordered-out',id=ident,how=name))
-                visible=False
-            if bool(window.get('visible'))!=visible:
-                window['visible']=visible
-                owner=next((n for n,c in self.connections.items() if window['endpoint'] in c['endpoints']),None)
-                if owner is not None:self.post_connection_notification(owner,912 if visible else 913,struct.pack('<I',ident))
-                self.update_unobscured()
+                self._set_window_ordered(ident,False,None,name)
+        elif name=='AddWindowToWindowOrderingGroup':
+            # PKGTransactionAddWindowToWindowOrderingGroup 0x182a5f1f8 -> CGXAddWindowToWindowOrderingGroup 0x182939998:
+            # links `window` relative to `group` in a shared kCGSWindowOrderingGroup list (0x1e226b2d0).
+            # Real AppKit orders a sheet in via _SLSTransactionCommitUsingMethod(..., 3/4) -> sls_transaction_commit_ca (0x18274a2c4),
+            # which drops the commit with "SLSTransaction commit with no context" while +[CAContext remoteContext] has no CARenderServer,
+            # and in parallel links the sheet to its ordered parent with AddWindowToWindowOrderingGroup (measured on r73 window 10 and
+            # r89 window 12 NSLocalSavePanel). Inferred, labelled: joining an already-ordered target window's ordering group orders the
+            # attached window in relative to that target on this single desktop.
+            target=fields['group'];place=fields['place']
+            if target not in self.windows:raise ValueError(f'Transaction {name} for unknown group window {target}')
+            if not place or ident==target:raise ValueError(f'Transaction {name} with place={place} window={ident} group={target} is not implemented')
+            g_win=window.get('ordering_group');g_target=self.windows[target].get('ordering_group')
+            if g_win is not None and g_target is not None and g_win is not g_target:
+                raise ValueError(f'Transaction {name} between distinct ordering groups is not implemented')
+            group=g_target if g_target is not None else g_win
+            if group is None:
+                group=[ident,target] if place<0 else [target,ident]
+            else:
+                if ident in group:group.remove(ident)
+                if target not in group:group.append(target)
+                idx=group.index(target)
+                group.insert(idx if place<0 else idx+1,ident)
+            for member in group:self.windows[member]['ordering_group']=group
+            self.kernel.record(dict(kind='window',action='ordering-group-add',id=ident,place=place,group=target,members=list(group)))
+            if self.windows[target].get('ordered') and not window.get('ordered'):
+                self._set_window_ordered(ident,True,('above' if place>0 else 'below',target),name,place=place,group=target)
+        elif name=='RemoveWindowFromWindowOrderingGroup':
+            # PKGTransactionRemoveWindowFromWindowOrderingGroup 0x182a5f30c -> CGXRemoveWindowFromWindowOrderingGroup 0x182939ea0.
+            group=window.pop('ordering_group',None)
+            if group is not None:
+                if ident in group:group.remove(ident)
+                if len(group)<=1:
+                    for member in list(group):self.windows.get(member,{}).pop('ordering_group',None)
+                    group.clear()
+            self.kernel.record(dict(kind='window',action='ordering-group-remove',id=ident))
+        elif name=='ClearWindowOrderingGroup':
+            # PKGTransactionClearWindowOrderingGroup 0x182a5f3bc -> CGXClearWindowOrderingGroup 0x182939654.
+            group=window.pop('ordering_group',None)
+            if group is not None:
+                for member in list(group):self.windows.get(member,{}).pop('ordering_group',None)
+                group.clear()
+            self.kernel.record(dict(kind='window',action='ordering-group-clear',id=ident))
         elif name in ('SetWindowLevel','SetWindowSubLevel'):window['level' if name=='SetWindowLevel' else 'sublevel']=fields['level']
         else:raise ValueError(f'Transaction operation {name} is not implemented')
     def record_notification_port_state(self):
@@ -1468,6 +1516,20 @@ class WindowServer:
             if len(message['body'])!=12 or message['descriptors']:raise ValueError('Malformed WindowServer display-seed request')
             valid=struct.unpack_from('<I',message['body'],8)[0]==self.DISPLAY_CHANGED_SEED
             return dict(id=30573,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iB3x',0,valid),descriptors=[])
+        if message['id']==30479:
+            # SLSValidateUnobscuredLayerSecurityToken (client SkyLight 0x1829b9668, called by -[NSOcclusionDetectionView validateNoOcclusionSinceToken:]
+            # at AppKit 0x18aa75068 whenNSLocalSavePanel's default Create button fires); real server __XValidateUnobscuredRemoteRegionSecurityToken
+            # 0x182b52b3c..c54: simple 44-byte request, NDR, u32 context at +32, u64 token at +36. Checks that the connection endpoint is known (else 1003),
+            # the context is currently unobscured (+536 == 1), and its stored unobscured timestamp (+544) <= token (0x182b52bc0..bc4); reply 30579 simple,
+            # 40 bytes: NDR, RetCode 0, u8 valid at +36.
+            if len(message['body'])!=20 or message['descriptors']:raise ValueError('Malformed WindowServer unobscured-token validation request')
+            if not any(message['local'] in c['endpoints'] for c in self.connections.values()):
+                raise ValueError('WindowServer unobscured-token validation on an unknown connection endpoint')
+            context,token=struct.unpack_from('<IQ',message['body'],8)
+            tokens=getattr(self,'unobscured_tokens',{})
+            valid=int(context in getattr(self,'unobscured_told',set()) and context in tokens and tokens[context]<=token)
+            self.kernel.record(dict(kind='window',action='validate-unobscured-token',context=context,token=token,valid=valid))
+            return dict(id=30579,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iB3x',0,valid),descriptors=[])
         if message['id']==32015:
             # SLSGetSymbolicHotKeyValuesAndStates, SkyLight, client read at 0x182ae7408..0x182ae7640, r72's stop 12: NDR, u32 count at +8, then count u32 ids; reply 32115. A 36-byte reply with a nonzero return code is returned as is, and HIToolbox's caller 0x18eefed74 branches past on any failure.
             # As for 32011 next to it: this server's session has no hot keys, so it answers 1007 for the whole list. Inferred; the real server's stub for this one was not read.

@@ -110,6 +110,24 @@ class Image:
         if self._mapped_file is not None:
             if hasattr(self,'data'): self.data.release()
             self._mapped_file.close(); self._mapped_file=None
+    def install_name(self):
+        """MH_DYLIB's LC_ID_DYLIB install path, used by dyld2.cpp:3711 to match already-loaded @rpath dylibs."""
+        if '_install_name' not in self.__dict__:
+            name=None
+            if hasattr(self,'data') and len(self.data)>=32 and struct.unpack_from('<I',self.data,12)[0]==6:
+                ncmds=struct.unpack_from('<I',self.data,16)[0]; offset=32
+                for _ in range(ncmds):
+                    if offset+8>len(self.data): break
+                    cmd,size=struct.unpack_from('<II',self.data,offset)
+                    if size<8 or offset+size>len(self.data): break
+                    if cmd==0xd and size>=12:
+                        str_off=struct.unpack_from('<I',self.data,offset+8)[0]
+                        if 12<=str_off<size:
+                            name=bytes(self.data[offset+str_off:offset+size]).split(b'\0',1)[0].decode('utf8','replace')
+                        break
+                    offset+=size
+            self._install_name=name
+        return self._install_name
     def __del__(self):
         try: self.close()
         except Exception: pass
@@ -387,8 +405,18 @@ class Loader:
             # plugin loads by full path resolve. The containment check below keeps every other host path out.
             candidates=[*(r/name.lstrip('/') for r in self.roots),Path(name)]
         else: raise ValueError('Relative library install names are unsupported')
-        for path in candidates:
-            path=path.resolve()
+        resolved=[path.resolve() for path in candidates]
+        cache=self.__dict__.get('cache')
+        if cache:
+            for path in resolved:
+                if path in cache: return path
+        if name.startswith('@rpath/'):
+            # dyld2.cpp:3711 (loadPhase5check pass 1): "an install name starting with @rpath should match by install name, not just real path".
+            # Measured need: IDESwiftPackageUI loads @rpath/SwiftBuild then @rpath/SWBProjectModel without SWBBuildService's Frameworks rpath (r91).
+            for loaded in self.__dict__.get('images',()):
+                ident=loaded.install_name() if callable(getattr(loaded,'install_name',None)) else getattr(loaded,'info',{}).get('install_name')
+                if ident==name and getattr(loaded,'path',None) is not None: return loaded.path
+        for path in resolved:
             if any(path.is_relative_to(root) for root in self.allowed_roots) and path.is_file(): return path
         return None
     def check_registration(self,image):
@@ -651,6 +679,7 @@ class Loader:
             path=self.resolve(name,self.image_containing(caller) or self.main)
             if path is None: return self.open_failed(name,mode,caller,'Library not found'),None
             present=self.cache.get(path)
+            if present is not None and hasattr(present,'sections') and present.path not in self.fixed: present=None
             self.bridge.recent[-1]['resolvedPath']=str(path) # recent also holds quiet calls, which events omits.
             load=lambda:self.map_library(path)
         # dyld's getLoader skips the delayed list for RTLD_NOLOAD, and NOLOAD never activates an image.
@@ -659,7 +688,8 @@ class Loader:
             image=present
         else:
             image=load()
-            self.partition_delay_loads(self.images[before:],[image])
+            unfixed=[i for i in self.images if hasattr(i,'sections') and i.path not in self.fixed]
+            self.partition_delay_loads(unfixed or self.images[before:],[image])
             self.fix_new_images()
         # RTLD_LOCAL only affects the top image, when it is the load that brought it in; a later global open unhides it.
         if mode&self.RTLD_LOCAL:

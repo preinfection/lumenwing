@@ -1,22 +1,126 @@
 """Bounded Mach VM for the emulator's one virtual task, not host Mach IPC."""
-import struct,os,time
+import bisect,struct,os,time
 from unicorn import UC_HOOK_MEM_READ,UC_HOOK_MEM_UNMAPPED,UcError,arm64_const as regs
+
+def _region_slice(regions,start,end_inclusive):
+    lo=bisect.bisect_right(regions,(start,1<<64,8))-1
+    if lo<0 or regions[lo][1]<start:lo+=1
+    hi=lo
+    while hi<len(regions) and regions[hi][0]<=end_inclusive:hi+=1
+    return lo,hi
 
 def cache_mem_regions(machine):
     """Unicorn rebuilds its whole region list through ctypes on every mem_regions call, and real Xcode holds thousands of regions and makes many calls.
-    Keep a sorted copy, dropped whenever a mapping changes. Regions change only through these four calls."""
+    Keep a sorted copy, updated in O(log R) across mem_map, mem_map_ptr, mem_unmap and mem_protect, and re-synced from Unicorn on any failed call."""
     fresh=machine.mem_regions;cached=[None]
+    stats=dict(freshRebuilds=0,incrementalUpdates=0,queries=0)
     def regions():
-        if cached[0] is None:cached[0]=sorted(fresh())
+        stats['queries']+=1
+        if cached[0] is None:
+            stats['freshRebuilds']+=1
+            cached[0]=sorted(fresh())
         return cached[0]
+    def wrap_map(call):
+        def mapped(address,size,perms=7,*rest,**kwargs):
+            try:result=call(address,size,perms,*rest,**kwargs)
+            except BaseException:cached[0]=None;raise
+            items=cached[0]
+            if items is not None:
+                stats['incrementalUpdates']+=1
+                bisect.insort(items,(int(address),int(address)+int(size)-1,int(perms)))
+            return result
+        return mapped
+    def wrap_map_ptr(call):
+        def mapped_ptr(address,size,perms,ptr,*rest,**kwargs):
+            try:result=call(address,size,perms,ptr,*rest,**kwargs)
+            except BaseException:cached[0]=None;raise
+            items=cached[0]
+            if items is not None:
+                stats['incrementalUpdates']+=1
+                bisect.insort(items,(int(address),int(address)+int(size)-1,int(perms)))
+            return result
+        return mapped_ptr
+    def wrap_unmap(call):
+        def unmapped(address,size,*rest,**kwargs):
+            try:result=call(address,size,*rest,**kwargs)
+            except BaseException:cached[0]=None;raise
+            items=cached[0]
+            if items is not None and size:
+                stats['incrementalUpdates']+=1
+                addr=int(address);end=addr+int(size)-1;lo,hi=_region_slice(items,addr,end);kept=[]
+                if lo<hi:
+                    if items[lo][0]<addr:kept.append((items[lo][0],addr-1,items[lo][2]))
+                    if items[hi-1][1]>end:kept.append((end+1,items[hi-1][1],items[hi-1][2]))
+                items[lo:hi]=kept
+            return result
+        return unmapped
+    def wrap_protect(call):
+        def protected(address,size,perms=7,*rest,**kwargs):
+            try:result=call(address,size,perms,*rest,**kwargs)
+            except BaseException:cached[0]=None;raise
+            items=cached[0]
+            if items is not None and size:
+                stats['incrementalUpdates']+=1
+                addr=int(address);end=addr+int(size)-1;prot=int(perms);lo,hi=_region_slice(items,addr,end);pieces=[]
+                for first,last,old in items[lo:hi]:
+                    if first<addr:pieces.append((first,addr-1,old))
+                    pieces.append((max(first,addr),min(last,end),prot))
+                    if last>end:pieces.append((end+1,last,old))
+                items[lo:hi]=pieces
+            return result
+        return protected
     def changing(call):
         def changed(*args,**kwargs):
             cached[0]=None
             try:return call(*args,**kwargs)
             finally:cached[0]=None
         return changed
-    machine.mem_regions=regions;machine.fresh_mem_regions=fresh
-    for name in ('mem_map','mem_map_ptr','mem_unmap','mem_protect'):setattr(machine,name,changing(getattr(machine,name)))
+    machine.mem_regions=regions;machine.fresh_mem_regions=fresh;machine._region_cache_stats=stats
+    machine.mem_map=wrap_map(machine.mem_map)
+    machine.mem_map_ptr=wrap_map_ptr(machine.mem_map_ptr)
+    machine.mem_unmap=wrap_unmap(machine.mem_unmap)
+    machine.mem_protect=wrap_protect(machine.mem_protect)
+    if hasattr(machine,'mmio_map'):machine.mmio_map=changing(machine.mmio_map)
+
+class AllocationMap(dict):
+    """Disjoint guest kernel allocations {base: span} with a sorted base index for O(log A) range queries."""
+    def __init__(self,*args,**kwargs):
+        super().__init__();self.bases=[]
+        if args or kwargs:self.update(*args,**kwargs)
+    def __setitem__(self,base,span):
+        if base not in self:bisect.insort(self.bases,base)
+        super().__setitem__(base,span)
+    def __delitem__(self,base):
+        super().__delitem__(base)
+        index=bisect.bisect_left(self.bases,base)
+        if index<len(self.bases) and self.bases[index]==base:self.bases.pop(index)
+    def pop(self,base,*default):
+        if base in self:
+            value=super().pop(base)
+            index=bisect.bisect_left(self.bases,base)
+            if index<len(self.bases) and self.bases[index]==base:self.bases.pop(index)
+            return value
+        if default:return default[0]
+        raise KeyError(base)
+    def setdefault(self,base,default=None):
+        if base in self:return self[base]
+        self[base]=default;return default
+    def clear(self):
+        super().clear();self.bases.clear()
+    def update(self,*args,**kwargs):
+        for base,span in dict(*args,**kwargs).items():self[base]=span
+    def containing(self,address):
+        index=bisect.bisect_right(self.bases,address)-1
+        if index<0:return None
+        base=self.bases[index];span=self[base]
+        return (base,span) if address<base+span else None
+    def overlapping(self,start,end):
+        if start>=end or not self.bases:return
+        index=bisect.bisect_right(self.bases,start)-1
+        if index<0 or self.bases[index]+self[self.bases[index]]<=start:index+=1
+        bases=self.bases
+        while index<len(bases) and bases[index]<end:
+            base=bases[index];yield base,self[base];index+=1
 class GuestPipe:
     """One pipe inside this guest's kernel, for threads of this task only: it does not cross to a child process, and a child's task cannot use it. Reads take what is there; the last writer gone means end of file.
     A read on an empty pipe with a writer still open would wait, which is not implemented: it stops by name, so nothing is answered for it. So does a write with no reader."""
@@ -115,7 +219,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,228,234,235,240,241,266,286,327,336,338,339,340,344,345,346,366,381,396,398,399,406,414,461,463,464,465,466,470,472,475,483,500,494,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -164,7 +268,7 @@ class MachVM:
         self.task_identity=(os.getpid(),os.getppid(),os.getpgrp())
         self.machine=machine;self.budget=budget;self.read=reader or machine.mem_read
         self.reserved=reserved or (lambda:[])
-        self.next_address=0x100000000000;self.allocations={}; # Below 2^45: real libmalloc's xzone segment table asserts on higher addresses.
+        self.next_address=0x100000000000;self.allocations=AllocationMap(); # Below 2^45: real libmalloc's xzone segment table asserts on higher addresses.
         self.hosts={};self.unbacked=[];self.tags=set();self.max_protections={};self.events=[];self.mapped_bytes=0 # hosts: allocation base -> (HostRegion, offset).
         machine.hook_add(UC_HOOK_MEM_UNMAPPED,self.tagged_fault)
         self.signal_mask=0;self.commpage_reads={};self.file_roots=None;self.thread_registration=None;self.main_header=None;self.main_path=None
@@ -272,13 +376,26 @@ class MachVM:
     VM_FLAGS_OVERWRITE=0x4000 # xnu mach/vm_statistics.h: delete any existing mappings first
     VM_FLAGS_PURGABLE=0x2 # Ordinary memory here: a kernel may purge, or may never purge, and this one never does.
     VM_MAP_FLAGS=0xff000001|VM_FLAGS_OVERWRITE|VM_FLAGS_PURGABLE # VM_FLAGS_ALIAS_MASK (ignored tag), ANYWHERE, OVERWRITE, PURGABLE
+    def _regions(self):
+        regions=self.machine.mem_regions()
+        return regions if isinstance(regions,list) else sorted(regions)
+    def _overlapping_regions(self,start,end):
+        if start>=end:return
+        regions=self._regions()
+        if not regions:return
+        index=bisect.bisect_right(regions,(start,1<<64,8))-1
+        if index<0 or regions[index][1]<start:index+=1
+        while index<len(regions) and regions[index][0]<end:
+            yield regions[index];index+=1
     def claimed(self):
         """Address ranges in use, including reservations the CPU emulator does not hold."""
         return [(a,b+1) for a,b,p in self.machine.mem_regions()]+list(self.reserved())+self.unbacked
     def available(self,address,size):
         end=address+size
         if address<self.PAGE or end>1<<48 or end<=address:return False
-        return not any(address<last and first<end for first,last in self.claimed())
+        if next(self._overlapping_regions(address,end),None) is not None:return False
+        if any(address<last and first<end for first,last in self.unbacked):return False
+        return not any(address<last and first<end for first,last in self.reserved())
     def sysctl_value(self,mib):
         """Bytes for a defined read-only MIB, or None. Unknown MIBs block instead of guessing."""
         if mib==(1,59): # CTL_KERN, KERN_USRSTACK64: the top of this guest's real stack mapping.
@@ -391,12 +508,13 @@ class MachVM:
             handle=os.fdopen(os.open(target,wanted,mode&0o7777),'r+b',0)
         except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
         descriptor=self.lowest_descriptor()
-        self.files[descriptor]=dict(path=path,host=target,directory=False,position=0,handle=handle,access=flags&3,append=bool(flags&8),writable=True)
+        self.files[descriptor]=dict(path=path,host=target,directory=False,position=0,handle=handle,access=flags&3,append=bool(flags&8),writable=True,cloexec=bool(flags&0x01000000),clofork=bool(flags&0x08000000))
         return descriptor,0
-    def write_file(self,descriptor,data,offset=None):
+    def write_file(self,descriptor,data,offset=None,guarded=False):
         """write or pwrite on an opened file: (count, errno). A file not opened for writing is EBADF."""
         entry=self.files.get(descriptor)
         if entry is None or not entry.get('writable') or entry['access']==0:return 0,9
+        if not guarded and (entry.get('guard') or (0,0))[1]&0x10:return 0,1 # EPERM: GUARD_WRITE.
         handle=entry['handle'];position=offset
         if position is None:position=os.fstat(handle.fileno()).st_size if entry['append'] else entry['position']
         handle.seek(position);count=handle.write(bytes(data))
@@ -638,7 +756,8 @@ class MachVM:
             if address&(self.PAGE-1) or protection&~7:error=22
             else:
                 end=(address+length+self.PAGE-1)&~(self.PAGE-1)
-                owner=next((base for base,size in self.allocations.items() if base<=address and end<=base+size),None)
+                hit=self.allocations.containing(address) or (self.allocations.containing(address-1) if end==address and address else None)
+                owner=hit[0] if hit is not None and end<=hit[0]+hit[1] else None
                 if owner is None:
                     raise ValueError(f'mprotect outside guest Mach VM allocations is not implemented: {address:#x}+{length:#x}')
                 if protection&self.max_protections.get(owner,7)!=protection:error=13 # EACCES: KERN_PROTECTION_FAILURE
@@ -796,8 +915,11 @@ class MachVM:
                 event.update(returnValue=17);self.bsd_finish(pc,17,True);return # EEXIST
             handle=self.__dict__.get('next_semaphore',0x1000);self.next_semaphore=handle+8;opened[handle]=name
             event.update(returnValue=handle);self.bsd_finish(pc,handle,False);return
-        if number==501: # necp_open(flags), number from memory of syscalls.master. Measured asker: real nw_path_shared_necp_fd, from real nw_path_monitor_start, r73, real Xcode's workspace window. This kernel has no network policy layer and no network path, and nothing is to leave this machine, so it refuses: ENOTSUP, a stand-in's choice. Real code's handling of it is not read; what it does next shows in the run.
+        if number in (501,522): # necp_open(flags), necp_session_open(flags), xnu bsd/net/necp_client.c. This kernel has no network policy layer and no network path: ENOTSUP.
             event.update(returnValue=45);self.bsd_finish(pc,45,True);return
+        if number in (502,523): # necp_client_action(necp_fd,...), necp_session_action(necp_fd,...), xnu bsd/net/necp_client.c:6524: necp_find_fd_data returns EBADF on -1/unopened fd and EINVAL on a non-NECP fd (r91).
+            err=22 if (args[0]&0xffffffff) in self.files else 9
+            event.update(action=args[1]&0xffffffff,returnValue=err);self.bsd_finish(pc,err,True);return
         if number==500: # getentropy(buffer,size): real host randomness; the kernel limit is 256 bytes.
             buffer,size=args[0],args[1]
             if size>256:error=22
@@ -915,8 +1037,8 @@ class MachVM:
         if len(self.events)>=4096:
             del self.events[:2048];self.events_dropped+=2048
         self.events.append(event)
-    # O_NONBLOCK, O_NOFOLLOW, O_NOCTTY, O_DIRECTORY, O_CLOEXEC are meaningful or harmless on a read-only view.
-    OPEN_FLAGS=0x4|0x100|0x8000|0x20000|0x100000|0x1000000|0x20000000|0x40000000 # 0x40000000 O_EXEC, with O_DIRECTORY that is O_SEARCH (bsd/sys/fcntl.h): opened for searching or running, not reading. 0x20000000 O_NOFOLLOW_ANY, checked in open_path. 0x8000 O_EVTONLY: a descriptor for event notification, which on a read-only view is any read-only descriptor.
+    # O_NONBLOCK, O_NOFOLLOW, O_NOCTTY, O_DIRECTORY, O_CLOEXEC, O_CLOFORK are meaningful or harmless on a read-only view.
+    OPEN_FLAGS=0x4|0x100|0x8000|0x20000|0x100000|0x1000000|0x8000000|0x20000000|0x40000000 # 0x8000000 O_CLOFORK. 0x40000000 O_EXEC, with O_DIRECTORY that is O_SEARCH (bsd/sys/fcntl.h). 0x20000000 O_NOFOLLOW_ANY, checked in open_path. 0x8000 O_EVTONLY.
     @staticmethod
     def stat_bytes(info):
         """Darwin's 144-byte struct stat, with 64-bit inodes, from a real host stat result."""
@@ -970,11 +1092,11 @@ class MachVM:
                 raise ValueError('mmap whole pages beyond file EOF requires SIGBUS support; not implemented')
             contents=min(span,max(0,info.st_size-offset))
         if not fixed:
-            ranges=sorted(self.claimed())
             candidate=((address or self.next_address)+self.PAGE-1)&~(self.PAGE-1)
             candidate=max(candidate,self.PAGE)
-            for first,last in ranges:
-                if candidate<last and first<candidate+span:candidate=(last+self.PAGE-1)&~(self.PAGE-1)
+            if not self.available(candidate,span):
+                for first,last in sorted(self.claimed()):
+                    if candidate<last and first<candidate+span:candidate=(last+self.PAGE-1)&~(self.PAGE-1)
             if candidate+span>1<<48:return 0,12
             address=candidate
         # Writable/execute-only protections imply read on Darwin arm64.
@@ -1002,8 +1124,8 @@ class MachVM:
         address,length=args[:2]
         if address&(self.PAGE-1) or not length or address+length>1<<48:return 0,22
         end=(address+length+self.PAGE-1)&~(self.PAGE-1)
-        owned=sorted((base,base+size) for base,size in self.allocations.items())
-        for first,last,protection in self.machine.mem_regions():
+        owned=[(base,base+size) for base,size in self.allocations.overlapping(address,end)]
+        for first,last,protection in self._overlapping_regions(address,end):
             cursor=max(address,first);stop=min(end,last+1)
             for base,finish in owned:
                 if base<=cursor<finish:cursor=finish
@@ -1039,12 +1161,30 @@ class MachVM:
                 if (args[0]&0xffffffff) not in self.files:return 0,9
             else:
                 path=self.c_string(args[0]);event.update(path=path)
-                if self.host_path(path) is None:return 0,2
+                if self.host_path(path) is None and (not (options&1) or self.link_at(path) is None):return 0,2
             if number in (240,241):return 0,0
             name=self.c_string(args[1]);event.update(attribute=name)
             if not name:return 0,22
             if len(name.encode())>127:return 0,63 # XATTR_MAXNAMELEN
             return 0,93 # ENOATTR
+        if number in (236,237,238,239): # setxattr, fsetxattr, removexattr, fremovexattr: xnu vfs_syscalls.c.
+            descriptor_form=number in (237,239);options=(args[5] if number in (236,237) else args[2])&0xffffffff
+            event.update(options=hex(options))
+            if options&0x18:return 0,22
+            if descriptor_form and options&1:return 0,22
+            if options&~0x27:raise ValueError(f'extended attribute call {number} options {options:#x} are not implemented')
+            if descriptor_form:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                if self.writable_host(entry['path']) is None:return 0,30 # EROFS
+            else:
+                path=self.c_string(args[0]);event.update(path=path)
+                target=self.writable_host(path)
+                if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            name=self.c_string(args[1]);event.update(attribute=name)
+            if not name:return 0,22
+            if len(name.encode())>127:return 0,63
+            return (0,93) if number in (238,239) else (0,45) # ENOATTR on remove; ENOTSUP on set (volume holds no Darwin xattrs).
         if number==73:return self.bsd_munmap(args)
         if number==42: # pipe(), xnu sys_pipe.c: the read end in x0, the write end in x1. Measured asker: real NSPipe, under real DVTTask, r70.
             reader=self.lowest_descriptor();self.files[reader]=None
@@ -1080,6 +1220,26 @@ class MachVM:
                 path=entry['path'].rstrip('/')+'/'+path
             event.update(directory=directory)
             return self.open_path(path,args[2]&0xffffffff,event,args[3]&0xffffffff)
+        if number==277: # open_extended(path,flags,uid,gid,mode,xsecurity), xnu vfs_syscalls.c.
+            descriptor,error=self.open_path(self.c_string(args[0]),args[1]&0xffffffff,event,args[4]&0xffffffff)
+            if not error and descriptor in self.files:
+                target=self.writable_host(self.files[descriptor]['path'])
+                if target is not None and ((args[2]&0xffffffff)!=0xffffffff or (args[3]&0xffffffff)!=0xffffffff):self.set_owner(target,args[2],args[3])
+            return descriptor,error
+        if number in (441,484): # guarded_open_np(path,guard,guardflags,flags,mode), guarded_open_dprotected_np(...,dpclass,dpflags,mode), xnu kern_guarded.c. Measured asker: real libsqlite3 opening Cache.db, r91.
+            guard_ptr,guardflags,flags=args[1],args[2]&0xffffffff,args[3]&0xffffffff
+            mode=(args[4] if number==441 else args[6])&0xffffffff
+            if number==484:
+                if args[5]&0xffffffff:raise ValueError(f'guarded_open_dprotected_np dpflags {args[5]:#x} are not implemented')
+                event.update(protectionClass=args[4]&0xffffffff)
+            if not flags&0x01000000 or (guardflags&2)!=2 or guardflags&~0x1f:return 0,22 # O_CLOEXEC and GUARD_DUP required; GUARD_ALL=0x1f.
+            try:guard=struct.unpack('<Q',bytes(self.read(guard_ptr,8)))[0]
+            except (ValueError,UcError):return 0,14
+            if not guard:return 0,22
+            descriptor,error=self.open_path(self.c_string(args[0]),flags|0x08000000,event,mode)
+            if not error and descriptor in self.files:
+                self.files[descriptor]['guard']=(guard,guardflags);self.files[descriptor]['cloexec']=True;self.files[descriptor]['clofork']=True
+            return descriptor,error
         if number in (5,398): # open, open_nocancel
             return self.open_path(self.c_string(args[0]),args[1]&0xffffffff,event,args[2]&0xffffffff)
         return self.file_call_rest(number,args,event)
@@ -1104,7 +1264,7 @@ class MachVM:
             event.update(path=path,flags=hex(flags))
             if path=='/dev/null': # A real Mac's null device, which no view holds: real NSTask opens it before every launch. Reads end at once; writes vanish.
                 descriptor=self.lowest_descriptor()
-                self.files[descriptor]=dict(path=path,host=os.devnull,directory=False,position=0,handle=open(os.devnull,'r+b',0),access=flags&3,append=False,writable=True,pipe=True)
+                self.files[descriptor]=dict(path=path,host=os.devnull,directory=False,position=0,handle=open(os.devnull,'r+b',0),access=flags&3,append=False,writable=True,pipe=True,cloexec=bool(flags&0x01000000),clofork=bool(flags&0x08000000))
                 return descriptor,0
             target=self.writable_host(path)
             # In the writable home also O_EXCL and O_APPEND. O_SHLOCK and O_EXLOCK are granted: there is one process.
@@ -1123,11 +1283,134 @@ class MachVM:
             if flags&3 or flags&0x600:return 0,30 # EROFS: the view cannot be written or created in.
             if flags&0x100000 and not os.path.isdir(host):return 0,20 # ENOTDIR
             descriptor=self.lowest_descriptor()
-            self.files[descriptor]=dict(path=path,host=host,directory=os.path.isdir(host),position=0,handle=None if os.path.isdir(host) else open(host,'rb'))
+            self.files[descriptor]=dict(path=path,host=host,directory=os.path.isdir(host),position=0,handle=None if os.path.isdir(host) else open(host,'rb'),cloexec=bool(flags&0x01000000),clofork=bool(flags&0x08000000))
             if flags&0x40000000:self.files[descriptor]['access']=1 # Not readable, so a read is EBADF.
             return descriptor,0
     def file_call_rest(self,number,args,event):
         if number in (154,415,201,95,408,131,124,139,15,138,123,16):return self.writable_call(number,args)
+        if number in (242,245,249): # fsctl(path,cmd,data,options), ffsctl(fd,cmd,data,options), fsctlat(dirfd,path,cmd,data,options), xnu vfs_syscalls.c fsctl_internal.
+            base=1 if number==249 else 0
+            cmd,udata,options=args[base+1]&0xffffffff,args[base+2],args[base+3]&0xffffffff
+            event.update(command=hex(cmd),options=hex(options))
+            if number==245:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                if entry.get('pipe') or entry.get('kqueue'):return 0,25 # ENOTTY
+            else:
+                if cmd==0x80046820:return 0,22 # FSIOC_FD_ONLY_OPEN_ONCE via path is EINVAL.
+                raw_path=self.c_string(args[base])
+                path,error=self.at_path(args[0]&0xffffffff,raw_path) if number==249 else (raw_path,0)
+                if error:return 0,error
+                event.update(path=path)
+                if self.host_path(path) is None and (not (options&1) or self.link_at(path) is None):return 0,2
+            size=(cmd>>16)&0x1fff
+            if size>8192:return 0,22 # IOCPARM_MAX
+            if (cmd&0x80000000) and size:
+                try:bytes(self.read(udata,size))
+                except (ValueError,UcError):return 0,14
+            if cmd==0x80044101:return 0,0 # FSIOC_SYNC_VOLUME
+            return 0,25 # ENOTTY: err_ioctl on a non-APFS/HFS volume.
+        if number in (221,229,524): # setattrlist(path,alist,buf,size,options), fsetattrlist(fd,...), setattrlistat(dirfd,path,alist,buf,size,options), xnu vfs_attrlist.c.
+            base=1 if number==524 else 0
+            alist_ptr,buf_ptr,buf_size,options=args[base+1],args[base+2],args[base+3],args[base+4]&0xffffffff
+            try:count,_,common,volume,directory,file_attributes,fork=struct.unpack('<HHIIIII',bytes(self.read(alist_ptr,24)))
+            except (ValueError,UcError):return 0,14
+            event.update(common=hex(common),options=hex(options))
+            if count!=5 or volume or directory or fork or (common&~0x51c7ff00) or (file_attributes&~0x20):return 0,22 # ATTR_BIT_MAP_COUNT, ATTR_CMN_SETMASK, ATTR_FILE_SETMASK.
+            if buf_size>65536:return 0,12 # ENOMEM: ATTR_MAX_BUFFER
+            if number==229:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                target=self.writable_host(entry['path'])
+                if target is None:return 0,30
+            else:
+                raw_path=self.c_string(args[base])
+                path,error=self.at_path(args[0]&0xffffffff,raw_path) if number==524 else (raw_path,0)
+                if error:return 0,error
+                event.update(path=path)
+                if options&0x800 and self.symlink_in_path(path,False):return 0,62 # FSOPT_NOFOLLOW_ANY
+                target=self.writable_host(path)
+                if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            if not common and not file_attributes:return 0,0
+            try:raw=bytes(self.read(buf_ptr,buf_size))
+            except (ValueError,UcError):return 0,14
+            cursor=0;mtime_ns=None;atime_ns=None;uid=0xffffffff;gid=0xffffffff;mode=None
+            def take(n):
+                nonlocal cursor
+                if cursor+n>len(raw):raise ValueError('short')
+                part=raw[cursor:cursor+n];cursor+=n;return part
+            try:
+                if common&0x100:take(4) # ATTR_CMN_SCRIPT
+                if common&0x200:take(16) # ATTR_CMN_CRTIME
+                if common&0x400:sec,nsec=struct.unpack('<qq',take(16));mtime_ns=sec*10**9+nsec # ATTR_CMN_MODTIME
+                if common&0x800:take(16) # ATTR_CMN_CHGTIME (advisory, ignored by xnu)
+                if common&0x1000:sec,nsec=struct.unpack('<qq',take(16));atime_ns=sec*10**9+nsec # ATTR_CMN_ACCTIME
+                if common&0x2000:take(16) # ATTR_CMN_BKUPTIME
+                if common&0x4000:take(32) # ATTR_CMN_FNDRINFO
+                if common&0x8000:uid=struct.unpack('<I',take(4))[0] # ATTR_CMN_OWNERID
+                if common&0x10000:gid=struct.unpack('<I',take(4))[0] # ATTR_CMN_GRPID
+                if common&0x20000:mode=struct.unpack('<I',take(4))[0] # ATTR_CMN_ACCESSMASK
+                if common&0x40000:take(4) # ATTR_CMN_FLAGS
+                if common&0x400000:take(8) # ATTR_CMN_EXTENDED_SECURITY (attrreference_t)
+                if common&0x800000:take(16) # ATTR_CMN_UUID
+                if common&0x1000000:take(16) # ATTR_CMN_GRPUUID
+                if common&0x10000000:take(16) # ATTR_CMN_ADDEDTIME
+                if common&0x40000000:return 0,45 # ATTR_CMN_DATA_PROTECT_FLAGS: ENOTSUP on this disk.
+                if file_attributes&0x20:take(4) # ATTR_FILE_DEVTYPE
+            except ValueError:return 0,22
+            if uid!=0xffffffff or gid!=0xffffffff:
+                _,err=self.set_owner(target,uid,gid)
+                if err:return 0,err
+            if mode is not None and not os.path.islink(target):
+                try:os.chmod(target,mode&0o7777)
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+            if mtime_ns is not None or atime_ns is not None:
+                info=os.lstat(target) if (options&1 or os.path.islink(target)) else os.stat(target)
+                try:os.utime(target,ns=(info.st_atime_ns if atime_ns is None else atime_ns,info.st_mtime_ns if mtime_ns is None else mtime_ns),follow_symlinks=not (options&1 and os.path.islink(target)))
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+            return 0,0
+        if number in (34,35): # chflags(path,flags), fchflags(fd,flags), xnu vfs_syscalls.c: libcopyfile copies st_flags (0 here).
+            if number==35:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                return (0,30) if self.writable_host(entry['path']) is None else (0,0)
+            path=self.c_string(args[0]);event.update(path=path);target=self.writable_host(path)
+            if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            return 0,0
+        if number in (282,283): # chmod_extended(path,uid,gid,mode,xsecurity), fchmod_extended(fd,uid,gid,mode,xsecurity), xnu vfs_syscalls.c.
+            uid,gid,mode,xsecurity=args[1]&0xffffffff,args[2]&0xffffffff,args[3]&0xffffffff,args[4]
+            if xsecurity not in (0,1,0xffffffffffffffff):
+                try:magic,entrycount=struct.unpack_from('<I32xI',bytes(self.read(xsecurity,40)))
+                except (ValueError,UcError):return 0,14
+                if magic!=0x012cc16d:return 0,22 # KAUTH_FILESEC_MAGIC
+                if entrycount not in (0,0xffffffff):return 0,45 # KAUTH_FILESEC_NOACL; real ACL entries are ENOTSUP on this volume.
+            if number==283:
+                entry=self.files.get(args[0]&0xffffffff)
+                if entry is None:return 0,9
+                target=self.writable_host(entry['path'])
+                if target is None:return 0,30
+            else:
+                path=self.c_string(args[0]);event.update(path=path);target=self.writable_host(path)
+                if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            if uid!=0xffffffff or gid!=0xffffffff:
+                _,err=self.set_owner(target,uid,gid)
+                if err:return 0,err
+            if mode!=0xffffffff and not os.path.islink(target):
+                try:os.chmod(target,mode&0o7777)
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+            return 0,0
+        if number in (467,468): # fchmodat(fd,path,mode,flag), fchownat(fd,path,uid,gid,flag), xnu vfs_syscalls.c.
+            flag=args[3 if number==467 else 4]&0xffffffff
+            if flag&~0x20:return 0,22 # AT_SYMLINK_NOFOLLOW
+            path,error=self.at_path(args[0]&0xffffffff,self.c_string(args[1]))
+            if error:return 0,error
+            event.update(path=path);target=self.writable_host(path)
+            if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
+            if number==467:
+                if os.path.islink(target) and flag&0x20:return 0,45 # ENOTSUP: symlink mode change on Linux.
+                try:os.chmod(target,args[2]&0o7777);return 0,0
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+            return self.set_owner(target,args[2],args[3])
         if number==142: # gethostuuid(uuid,timeout), xnu sys_generic.c: copyin the timespec, then copyout the platform UUID. This machine's real identity, its machine-id; a Mac's IOPlatformUUID is not invented.
             try:bytes(self.read(args[1],16))
             except (ValueError,UcError):return 0,14
@@ -1173,8 +1456,8 @@ class MachVM:
                 else:os.unlink(target)
             except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
             return 0,0
-        if number in (136,475): # mkdir(path,mode), mkdirat(fd,path,mode). This view is read-only, as open with O_CREAT says: xnu resolves first, so EEXIST and ENOENT come before EROFS.
-            path=self.c_string(args[0] if number==136 else args[1])
+        if number in (136,292,475): # mkdir(path,mode), mkdir_extended(path,uid,gid,mode,xsecurity), mkdirat(fd,path,mode).
+            path=self.c_string(args[1] if number==475 else args[0])
             if number==475:
                 path,error=self.at_path(args[0]&0xffffffff,path)
                 if error:return 0,error
@@ -1186,14 +1469,116 @@ class MachVM:
             if not os.path.isdir(parent):return 0,20 # ENOTDIR
             target=self.writable_host(path)
             if target is None:return 0,30 # EROFS. A real Mac's home is writable; set MACRUN_WRITABLE_ROOT for that.
-            try:os.mkdir(target,(args[1] if number==136 else args[2])&0o7777);return 0,0
+            mode=(args[1] if number==136 else (args[3] if number==292 else args[2]))&0o7777
+            try:
+                os.mkdir(target,mode)
+                if number==292 and ((args[1]&0xffffffff)!=0xffffffff or (args[2]&0xffffffff)!=0xffffffff):self.set_owner(target,args[1],args[2])
+                return 0,0
             except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
-        if number in (6,399): # close, close_nocancel
-            entry=self.files.pop(args[0]&0xffffffff,None)
+        if number==517: # fclonefileat(src_fd,dst_dirfd,dst,flags), xnu vfs_syscalls.c.
+            flags=args[3]&0xffffffff;event.update(flags=hex(flags))
+            if flags&~0xe:return 0,22
+            if (args[0]&0xffffffff) not in self.files:return 0,9
+            destination,error=self.at_path(args[1]&0xffffffff,self.c_string(args[2]))
+            if error:return 0,error
+            event.update(destination=destination)
+            if self.host_path(destination) is not None or self.link_at(destination) is not None:return 0,17
+            parent=self.host_path(os.path.dirname(destination.rstrip('/')) or '/')
+            if parent is None:return 0,2
+            if not os.path.isdir(parent):return 0,20
+            if self.writable_host(destination) is None:return 0,30
+            return 0,45 # ENOTSUP: non-APFS view.
+        if number==462: # clonefileat(src_dirfd,src,dst_dirfd,dst,flags), xnu vfs_syscalls.c clonefileat_internal, sys/clonefile.h. Measured asker: real libcopyfile COPYFILE_CLONE under Xcode3ProjectTemplateFactory after Save panel Create, r91.
+            flags=args[4]&0xffffffff;event.update(flags=hex(flags))
+            if flags&~0xf:return 0,22 # EINVAL: CLONE_NOFOLLOW|CLONE_NOOWNERCOPY|CLONE_ACL|CLONE_NOFOLLOW_ANY.
+            source,error=self.at_path(args[0]&0xffffffff,self.c_string(args[1]))
+            if error:return 0,error
+            destination,error=self.at_path(args[2]&0xffffffff,self.c_string(args[3]))
+            if error:return 0,error
+            event.update(path=source,destination=destination)
+            if flags&8 and (self.symlink_in_path(source,False) or self.symlink_in_path(destination,False)):return 0,62 # ELOOP: CLONE_NOFOLLOW_ANY.
+            if self.host_path(source) is None and not (flags&1 and self.link_at(source) is not None):return 0,2 # ENOENT
+            if self.host_path(destination) is not None or self.link_at(destination) is not None:return 0,17 # EEXIST
+            parent=self.host_path(os.path.dirname(destination.rstrip('/')) or '/')
+            if parent is None:return 0,2 # ENOENT
+            if not os.path.isdir(parent):return 0,20 # ENOTDIR
+            if self.writable_host(destination) is None:return 0,30 # EROFS
+            return 0,45 # ENOTSUP: macrun-view is not APFS and has no copy-on-write VNOP_CLONEFILE; libcopyfile COPYFILE_CLONE falls back to byte copy.
+        if number==443: # guarded_kqueue_np(guard,guardflags), xnu kern_guarded.c.
+            guardflags=args[1]&0xffffffff
+            if (guardflags&2)!=2 or guardflags&~0x1f:return 0,22
+            try:guard=struct.unpack('<Q',bytes(self.read(args[0],8)))[0]
+            except (ValueError,UcError):return 0,14
+            if not guard:return 0,22
+            descriptor=self.lowest_descriptor()
+            self.files[descriptor]=dict(path='',host=None,directory=False,position=0,handle=None,kqueue=True,guard=(guard,guardflags),cloexec=True,clofork=True)
+            return descriptor,0
+        if number==444: # change_fdguard_np(fd,guard,guardflags,nguard,nguardflags,fdflagsp), xnu kern_guarded.c.
+            fd,guard_ptr,guardflags,nguard_ptr,nguardflags,fdflagsp=args[0]&0xffffffff,args[1],args[2]&0xffffffff,args[3],args[4]&0xffffffff,args[5]
+            oldg=newg=nfdflags=0
+            try:
+                if guard_ptr:oldg=struct.unpack('<Q',bytes(self.read(guard_ptr,8)))[0]
+                if nguard_ptr:newg=struct.unpack('<Q',bytes(self.read(nguard_ptr,8)))[0]
+                if fdflagsp:nfdflags=struct.unpack('<i',bytes(self.read(fdflagsp,4)))[0]
+            except (ValueError,UcError):return 0,14
+            entry=self.files.get(fd)
+            if entry is None:return 0,9
+            if fdflagsp:
+                if not self.writable_pointer(fdflagsp,4):return 0,14
+                ofl=(1 if entry.get('cloexec') else 0)|(2 if entry.get('clofork') or entry.get('confined') else 0)
+                self.machine.mem_write(fdflagsp,struct.pack('<i',ofl))
+            cur=entry.get('guard')
+            if cur is not None:
+                if not guard_ptr or not guardflags:return 0,22
+                if not oldg:return 0,1
+            elif guard_ptr or guardflags:return 0,22
+            if nguard_ptr:
+                if not newg or (nguardflags&2)!=2 or nguardflags&~0x1f:return 0,22
+                if cur is not None and cur!=(oldg,guardflags):return 0,1
+                entry['guard']=(newg,nguardflags);entry['cloexec']=True
+                entry['clofork']=bool((nguardflags&1) or (nfdflags&2) or entry.get('confined'))
+                return 0,0
+            if cur is None or nguardflags:return 0,22
+            if cur!=(oldg,guardflags):return 0,1
+            entry.pop('guard',None);entry['cloexec']=bool(nfdflags&1);entry['clofork']=bool((nfdflags&2) or entry.get('confined'))
+            return 0,0
+        if number in (485,486,487): # guarded_write_np, guarded_pwrite_np, guarded_writev_np, xnu kern_guarded.c.
+            fd=args[0]&0xffffffff;entry=self.files.get(fd)
+            try:guard=struct.unpack('<Q',bytes(self.read(args[1],8)))[0]
+            except (ValueError,UcError):return 0,14
+            if entry is None:return 0,9
+            if entry.get('guard') is None:return 0,22
+            if entry['guard'][0]!=guard:return 0,1
+            if number==487:
+                count=args[3]&0xffffffff
+                if not 0<count<=1024:return 0,22
+                data=bytearray()
+                try:
+                    for base,length in struct.iter_unpack('<QQ',bytes(self.read(args[2],count*16))):
+                        if length>16*1024*1024 or len(data)+length>16*1024*1024:raise ValueError('File write exceeds buffer budget')
+                        if length:data.extend(self.read(base,length))
+                except (ValueError,UcError) as error:
+                    if 'budget' in str(error):raise
+                    return 0,14
+                return self.write_file(fd,data,None,guarded=True)
+            if args[3]>16*1024*1024:raise ValueError('File write exceeds buffer budget')
+            try:data=bytes(self.read(args[2],args[3]))
+            except (ValueError,UcError):return 0,14
+            return self.write_file(fd,data,args[4] if number==486 else None,guarded=True)
+        if number in (6,399,442): # close, close_nocancel, guarded_close_np
+            fd=args[0]&0xffffffff;entry=self.files.get(fd)
+            if number==442:
+                try:guard=struct.unpack('<Q',bytes(self.read(args[1],8)))[0]
+                except (ValueError,UcError):return 0,14
+                if entry is None:return 0,9
+                if entry.get('guard') is None:return 0,22
+                if entry['guard'][0]!=guard:return 0,1
+            elif entry is not None and (entry.get('guard') or (0,0))[1]&1:return 0,1 # EPERM: GUARD_CLOSE.
+            entry=self.files.pop(fd,None)
             if entry is None:return 0,9
             for other in self.files.values(): # xnu knote_fdclose: a closed descriptor's knotes go with it.
-                if other.get('knotes'):other['knotes']={key:value for key,value in other['knotes'].items() if key[0]&0xffffffff!=args[0]&0xffffffff}
-            if entry['handle'] is not None and not any(other is entry for other in self.files.values()):entry['handle'].close() # A dup may still hold it.
+                if other.get('knotes'):other['knotes']={key:value for key,value in other['knotes'].items() if key[0]&0xffffffff!=fd}
+            if entry['handle'] is not None and not any(other is entry or other.get('handle') is entry['handle'] for other in self.files.values()):entry['handle'].close() # A dup may still hold it.
             return 0,0
         if number==41: # dup: xnu shares one open file, so the position is shared; the same entry under the lowest free descriptor. FD_CLOEXEC is per descriptor and starts clear, which ProcessSupport's own set already gives.
             source=args[0]&0xffffffff;entry=self.files.get(source)
@@ -1201,6 +1586,7 @@ class MachVM:
             if entry is None and source in (1,2) and streams is not None:
                 entry=self.files.setdefault(source,dict(path=f'(captured stream {source})',host=None,directory=False,position=0,handle=CapturedStream(streams[source]),access=1,append=False,writable=True,pipe=True))
             if entry is None:return 0,9
+            if (entry.get('guard') or (0,0))[1]&2:return 0,1 # EPERM: GUARD_DUP.
             descriptor=self.lowest_descriptor();self.files[descriptor]=entry;return descriptor,0
         if number in (3,396,153,414): # read, read_nocancel, pread, pread_nocancel
             entry=self.files.get(args[0]&0xffffffff)
@@ -1237,14 +1623,32 @@ class MachVM:
             if host is None and link is None:return 0,2
             if not self.writable_pointer(args[2],144):return 0,14
             self.machine.mem_write(args[2],self.stat_bytes(os.lstat(link) if link is not None else os.stat(host)));return 0,0
-        if number in (338,340): # stat64, lstat64
-            path=self.c_string(args[0]);event.update(path=path);link=self.link_at(path) if number==340 else None;host=self.host_path(path)
+        if number in (338,340,341,342): # stat64, lstat64, stat64_extended, lstat64_extended: xnu vfs_syscalls.c fstatat_internal.
+            path=self.c_string(args[0]);event.update(path=path);link=self.link_at(path) if number in (340,342) else None;host=self.host_path(path)
             if host is None and link is None:return 0,2
             if not self.writable_pointer(args[1],144):return 0,14
-            self.machine.mem_write(args[1],self.stat_bytes(os.lstat(link) if link is not None else os.stat(host)));return 0,0
-        if number==339 and (args[0]&0xffffffff) in self.files: # fstat64 of an opened file
+            if number in (341,342) and args[2] and not self.writable_pointer(args[3],8):return 0,14 # susize(xsecurity_size, 0)
+            self.machine.mem_write(args[1],self.stat_bytes(os.lstat(link) if link is not None else os.stat(host)))
+            if number in (341,342) and args[2]:self.machine.mem_write(args[3],struct.pack('<Q',0)) # KAUTH_FILESEC_NONE
+            return 0,0
+        if number in (339,343) and (args[0]&0xffffffff) in self.files: # fstat64, fstat64_extended of an opened file
+            entry=self.files[args[0]&0xffffffff]
             if not self.writable_pointer(args[1],144):return 0,14
-            self.machine.mem_write(args[1],self.stat_bytes(os.stat(self.files[args[0]&0xffffffff]['host'])));return 0,0
+            if number==343 and args[2] and not self.writable_pointer(args[3],8):return 0,14
+            if entry.get('pipe'):
+                data=bytearray(144);struct.pack_into('<H',data,4,0o010600);struct.pack_into('<H',data,6,1);payload=bytes(data)
+            else:payload=self.stat_bytes(os.stat(entry['host']))
+            self.machine.mem_write(args[1],payload)
+            if number==343 and args[2]:self.machine.mem_write(args[3],struct.pack('<Q',0))
+            return 0,0
+        if number==343: # fstat64_extended on captured streams (1,2) or an unallocated descriptor.
+            descriptor=args[0]&0xffffffff
+            if descriptor not in (1,2):return 0,9
+            if not self.writable_pointer(args[1],144) or (args[2] and not self.writable_pointer(args[3],8)):return 0,14
+            data=bytearray(144);struct.pack_into('<H',data,4,0o010600);struct.pack_into('<H',data,6,1);struct.pack_into('<Q',data,8,descriptor);struct.pack_into('<i',data,112,4096)
+            self.machine.mem_write(args[1],bytes(data))
+            if args[2]:self.machine.mem_write(args[3],struct.pack('<Q',0))
+            return 0,0
         if number in (345,346): # statfs64(path,buffer), fstatfs64(fd,buffer): real counts for this read-only view's volume.
             if number==346:
                 if (args[0]&0xffffffff) not in self.files:return 0,9
@@ -1287,15 +1691,65 @@ class MachVM:
             if self.files.get(descriptor,{}).get('kqueue'):
                 if command==3:return 2,0 # F_GETFL: xnu kqueue_internal opens it FREAD|FWRITE, which is O_RDWR.
                 raise ValueError(f'fcntl command {command} on a kqueue descriptor is not implemented')
-            if command==3:return self.files.get(descriptor,{}).get('access',0) if self.files.get(descriptor,{}).get('pipe') else 0,0 # F_GETFL: O_RDONLY, or a pipe's own end.
+            if command in (0,67): # F_DUPFD, F_DUPFD_CLOEXEC, xnu kern_descrip.c.
+                minimum=args[2]&0xffffffff
+                if minimum>=10240:return 0,22
+                entry=self.files.get(descriptor)
+                if entry is None:return 0,9
+                if (entry.get('guard') or (0,0))[1]&2:return 0,1
+                target=max(3,minimum)
+                while target in self.files:target+=1
+                self.files[target]=entry;return target,0
+            if command==3:return self.files.get(descriptor,{}).get('access',0)|(8 if self.files.get(descriptor,{}).get('append') else 0),0 # F_GETFL
+            if command==4: # F_SETFL: O_NONBLOCK/O_APPEND.
+                if descriptor in self.files:self.files[descriptor]['append']=bool(args[2]&8)
+                return 0,0
+            if command in (7,66,92,94,8,9,10,90,91,93): # F_GETLK/F_SETLK/F_SETLKW/F_OFD_* advisory byte-range locks, xnu kern_descrip.c (struct flock, 24 bytes).
+                entry=self.files.get(descriptor)
+                if entry is None:return 0,9
+                try:raw=bytearray(self.read(args[2],24))
+                except (ValueError,UcError):return 0,14
+                _,_,_,l_type,l_whence=struct.unpack('<qqihh',raw)
+                if l_type not in (1,2,3) or l_whence not in (0,1,2):return 0,22
+                if command in (7,66,92,94):
+                    if not self.writable_pointer(args[2],24):return 0,14
+                    struct.pack_into('<h',raw,20,2);self.machine.mem_write(args[2],bytes(raw));return 0,0
+                if l_type==1 and entry.get('access')==1:return 0,9
+                if l_type==3 and (not entry.get('writable') or entry.get('access')==0):return 0,9
+                return 0,0
+            if command==43: # F_SETSIZE: ftruncate equivalent.
+                entry=self.files.get(descriptor)
+                if entry is None:return 0,9
+                if not entry.get('writable') or entry.get('access')==0:return 0,22
+                try:os.ftruncate(entry['handle'].fileno(),args[2]);return 0,0
+                except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+            if command==42: # F_PREALLOCATE, sys/fcntl.h (struct fstore_t, 32 bytes on LP64): libcopyfile probes preallocation and ignores ENOTSUP on non-HFS/APFS volumes.
+                if descriptor not in self.files:return 0,9
+                if not self.writable_pointer(args[2],32):return 0,14
+                return 0,45
             if command==44: # F_RDADVISE, from memory of xnu (struct radvisory {off_t, int}): a hint to read ahead. Measured on r58: real CoreNLP as it opens its data for a double-clicked word. This read-only view has nothing to read ahead, so a hint changes nothing.
                 if not self.writable_pointer(args[2],12):return 0,14
                 return 0,0
-            if command==63: # F_GETPROTECTIONCLASS, number from memory of fcntl.h: this disk has no data protection, so ENOTSUP, from memory of xnu for a volume without it. Measured on r72, on the welcome window's path.
+            if command in (63,64,99,100): # F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS, F_PUNCHHOLE, F_TRIM_ACTIVE_FILE: ENOTSUP on this disk.
                 return 0,45
-            if command==48: # F_NOCACHE, xnu kern_descrip.c: sets a caching hint on a vnode's descriptor. Nothing a reader of this read-only view can see.
-                return (0,0) if descriptor in self.files else (0,9)
-            if command==50: # F_GETPATH: the descriptor's path as this guest opened it, normalized. Streams have none.
+            if command in (45,48,55,62,73,76): # F_RDAHEAD, F_NOCACHE, F_GLOBAL_NOCACHE, F_NODIRECT, F_SETNOSIGPIPE, F_SINGLE_WRITER.
+                return (0,0) if descriptor in self.files or descriptor in (1,2) else (0,9)
+            if command==74:return 0,0 # F_GETNOSIGPIPE
+            if command in (95,96): # F_SETCONFINED (95), F_GETCONFINED (96), xnu kern_descrip.c:1175. Measured asker: real libsqlite3 on Cache.db, r91.
+                entry=self.files.get(descriptor)
+                if entry is None:return 0,9
+                if command==96:return int(bool(entry.get('confined'))),0
+                if not (args[2]&0xffffffff):return 0,1 # EPERM: FG_CONFINED is immutable.
+                if entry.get('confined'):return 0,0
+                if sum(1 for other in self.files.values() if other is entry or (entry.get('handle') is not None and other.get('handle') is entry.get('handle')))!=1:return 0,35 # EAGAIN
+                if not entry.get('clofork'):return 0,9 # EBADF: opened without O_CLOFORK.
+                entry['confined']=True;return 0,0
+            if command in (40,51,85): # F_FLUSH_DATA (40), F_FULLFSYNC (51), F_BARRIERFSYNC (85), sys/fcntl.h, xnu kern_descrip.c: flush buffered writes on an open vnode descriptor.
+                if descriptor not in self.files:return 0,9
+                handle=self.files[descriptor].get('handle')
+                if handle is not None and self.files[descriptor].get('writable'):handle.flush()
+                return 0,0
+            if command in (50,102): # F_GETPATH (50), F_GETPATH_NOFIRMLINK (102): the descriptor's path as this guest opened it, normalized. Streams have none, and macrun-view has no firmlinks.
                 if descriptor not in self.files:return 0,9
                 if not self.writable_pointer(args[2],1024):return 0,14 # The caller's buffer must hold MAXPATHLEN.
                 text=os.path.normpath(self.files[descriptor]['path']).encode('utf8')+b'\0'
@@ -1489,8 +1943,8 @@ class MachVM:
             try:contents=bytes(self.read(source,size)) # Maps image and cache pages on the way.
             except (ValueError,UcError):return False,ndr+struct.pack('<i',1) # copyin: KERN_INVALID_ADDRESS
             def covered(start,length,need):
-                cursor=start;mapped=True
-                for low,high,protection in sorted(self.machine.mem_regions()):
+                cursor=start
+                for low,high,protection in self._overlapping_regions(start,start+length):
                     if low<=cursor<=high:
                         if protection&need!=need:return 2 # KERN_PROTECTION_FAILURE
                         cursor=high+1
@@ -1512,9 +1966,10 @@ class MachVM:
             if not copy:
                 # Shared: both addresses show the same pages, as xnu's copy=FALSE. Needs one allocation this kernel backs with host memory, which
                 # can be mapped twice. Image and cache pages, and a range crossing allocations, stop by name.
-                owner=next((base for base,length in self.allocations.items() if base<=first and first+span<=base+length),None)
+                hit=self.allocations.containing(first)
+                owner=hit[0] if hit is not None and first+span<=hit[0]+hit[1] else None
                 if owner is None or owner not in self.hosts:raise ValueError(f'mach_vm_remap sharing {first:#x}+{span:#x}, which is not one host-backed allocation, is not implemented; no reply was synthesized')
-                current=next((protection for low,high,protection in self.machine.mem_regions() if low<=first<=high),0);maximum=self.max_protections.get(owner,7)
+                current=next((protection for low,high,protection in self._overlapping_regions(first,first+1) if low<=first<=high),0);maximum=self.max_protections.get(owner,7)
                 result,mapped=self.map_anonymous(target,span,flags&0xffffffff,mask,current,maximum)
                 if result:return False,ndr+struct.pack('<i',result)
                 host,offset=self.hosts[owner];offset+=first-owner
@@ -1525,13 +1980,14 @@ class MachVM:
             try:contents=bytes(self.read(first,span)) # Maps image and cache pages on the way.
             except (ValueError,UcError):return False,ndr+struct.pack('<i',1) # KERN_INVALID_ADDRESS
             current=7;covered=first
-            for low,high,protection in sorted(self.machine.mem_regions()):
+            for low,high,protection in self._overlapping_regions(first,first+span):
                 if low<=covered<=high:
                     current&=protection;covered=high+1
                     if covered>=first+span:break
             if covered<first+span:return False,ndr+struct.pack('<i',1)
             # The source's own maximum where this kernel recorded one. Image segments record none, so their current protection stands for it.
-            owner=next((base for base,length in self.allocations.items() if base<=first<base+length),None)
+            hit=self.allocations.containing(first)
+            owner=hit[0] if hit is not None else None
             maximum=self.max_protections.get(owner,7) if owner is not None else current
             result,mapped=self.map_anonymous(target,span,flags&0xffffffff,mask,current,maximum)
             if result:return False,ndr+struct.pack('<i',result)
@@ -1544,13 +2000,12 @@ class MachVM:
             address,flavor,count=struct.unpack_from('<QiI',body,8)
             if flavor!=9:raise ValueError(f'mach_vm_region flavor {flavor} is not implemented; no reply was synthesized') # VM_REGION_BASIC_INFO_64
             if count<9:return False,ndr+struct.pack('<i',4)
-            owner=next(((base,length) for base,length in self.allocations.items() if base<=address<base+length),None)
+            owner=self.allocations.containing(address)
             if owner is None:raise ValueError(f'mach_vm_region of {address:#x}, outside this kernel\'s allocations, is not implemented; no reply was synthesized')
             base,end=owner[0],owner[0]+owner[1]
             # Stretches of one protection, as vm_map entries would be. Not given to Unicorn means protection none (unbacked).
             pieces=[];at=base
-            for low,high,current in self.machine.mem_regions():
-                if high<base or low>=end:continue
+            for low,high,current in self._overlapping_regions(base,end):
                 if low>at:pieces.append([at,low,0])
                 first=max(low,base);last=min(high+1,end)
                 if pieces and pieces[-1][1]==first and pieces[-1][2]==current:pieces[-1][1]=last
@@ -1693,11 +2148,11 @@ class MachVM:
         tag=address>>56
         if not tag or address>>55&1:return False # Bit 55 set selects the kernel half of the address space.
         clean=address&((1<<56)-1)
-        owner=next(((base,length) for base,length in self.allocations.items() if base<=clean<base+length),None)
+        owner=self.allocations.containing(clean)
         if owner is None or owner[0] not in self.hosts:return False
         base,length=owner;host,offset=self.hosts[base];alias=tag<<56|base
         machine.mem_map_ptr(alias,length,7,host.address+offset)
-        for first,last,protection in machine.mem_regions():
+        for first,last,protection in list(self._overlapping_regions(base,base+length)):
             low,high=max(first,base),min(last+1,base+length)
             if low<high and protection!=7:machine.mem_protect(alias+low-base,high-low,protection)
         self.tags.add(tag);return True
@@ -1707,19 +2162,19 @@ class MachVM:
         if address&(self.PAGE-1):raise ValueError(f'madvise MADV_ZERO at unaligned {address:#x} is not implemented: xnu widens it to whole pages')
         end=(address+length+self.PAGE-1)&~(self.PAGE-1);pieces=[];cursor=address
         if end<=address or end>1<<48:return 22
-        for base,size in sorted(self.allocations.items()):
+        for base,size in self.allocations.overlapping(address,end):
             first,last=max(address,base),min(end,base+size)
-            if first>=last:continue
             if first!=cursor:break
             pieces.append((base,first,last));cursor=last
         if cursor!=end:
             # Memory this kernel does not own, such as images or stacks, stops by name rather than being zeroed through another route.
-            if any(first<=cursor<last for first,last in self.claimed()):raise ValueError(f'madvise MADV_ZERO outside guest Mach VM allocations is not implemented: {cursor:#x}')
+            if next(self._overlapping_regions(cursor,cursor+1),None) is not None or any(first<=cursor<last for first,last in self.unbacked) or any(first<=cursor<last for first,last in self.reserved()):
+                raise ValueError(f'madvise MADV_ZERO outside guest Mach VM allocations is not implemented: {cursor:#x}')
             return 22 # KERN_INVALID_ADDRESS: a hole.
         for base,first,last in pieces:
             if base not in self.hosts:return 1 # A reservation with no access at all: KERN_PROTECTION_FAILURE.
             covered=first
-            for low,high,protection in sorted(self.machine.mem_regions()):
+            for low,high,protection in self._overlapping_regions(first,last):
                 if low<=covered<=high:
                     if protection&2==0 or protection&4:return 1 # KERN_PROTECTION_FAILURE, which madvise reports as EPERM.
                     covered=high+1
@@ -1730,10 +2185,10 @@ class MachVM:
     def tagged_views(self,start,end):
         """The (address,size) pieces of tagged aliases covering [start,end) of untagged memory."""
         if not self.tags:return []
-        regions=self.machine.mem_regions();views=[]
+        views=[]
         for tag in self.tags:
             low,high=tag<<56|start,tag<<56|end
-            for first,last,protection in regions:
+            for first,last,protection in self._overlapping_regions(low,high):
                 a,b=max(first,low),min(last+1,high)
                 if a<b:views.append((a,b-a))
         return views
@@ -1755,8 +2210,8 @@ class MachVM:
         address=requested&~(self.PAGE-1);end=address+span
         if address&(alignment-1):return 4,0
         if address<self.PAGE or end>1<<48 or end<=address:return 3,0 # KERN_NO_SPACE
-        owned=[(max(address,base),min(end,base+length)) for base,length in sorted(self.allocations.items()) if base<end and address<base+length]
-        for first,last in [(a,b+1) for a,b,p in self.machine.mem_regions()]+list(self.reserved()):
+        owned=[(max(address,base),min(end,base+length)) for base,length in self.allocations.overlapping(address,end)]
+        for first,last in [(a,b+1) for a,b,p in self._overlapping_regions(address,end)]+[(f,l) for f,l in self.reserved() if address<l and f<end]:
             cursor=max(first,address);stop=min(last,end)
             for start,finish in owned:
                 if cursor<stop and start<=cursor:cursor=max(cursor,finish)
@@ -1782,18 +2237,17 @@ class MachVM:
         return False
     def clip_allocation(self,at):
         """Split the allocation holding this address in two there, keeping host pages and maximum protection, as unmap_owned does for what remains. Nothing is mapped or changed."""
-        for base,length in self.allocations.items():
-            if base<at<base+length:
-                self.allocations[base]=at-base;self.allocations[at]=base+length-at
-                if base in self.hosts:
-                    host,offset=self.hosts[base];self.hosts[at]=(host,offset+at-base)
-                if base in self.max_protections:self.max_protections[at]=self.max_protections[base]
-                return
+        owner=self.allocations.containing(at)
+        if owner is not None and owner[0]<at<owner[0]+owner[1]:
+            base,length=owner
+            self.allocations[base]=at-base;self.allocations[at]=base+length-at
+            if base in self.hosts:
+                host,offset=self.hosts[base];self.hosts[at]=(host,offset+at-base)
+            if base in self.max_protections:self.max_protections[at]=self.max_protections[base]
     def unmap_owned(self,start,end):
         """Unmap this task's allocations inside [start,end), keeping what remains of each and its maximum protection."""
-        for base,length in sorted(self.allocations.items()):
+        for base,length in list(self.allocations.overlapping(start,end)):
             first=max(start,base);last=min(end,base+length)
-            if first>=last:continue
             for view,size in self.tagged_views(first,last):self.machine.mem_unmap(view,size)
             if not self.release_unbacked(first,last):self.machine.mem_unmap(first,last-first)
             del self.allocations[base]
@@ -1832,9 +2286,8 @@ class MachVM:
         for owned in [a for a in self.__dict__.get('purgable',{}) if start<=a<end]:del self.purgable[owned]
         if end<=start or end>1<<48:return 4 # KERN_INVALID_ARGUMENT
         pieces=[];covered=start
-        for base,length in sorted(self.allocations.items()):
+        for base,length in self.allocations.overlapping(start,end):
             first=max(start,base);last=min(end,base+length)
-            if first>=last:continue
             if first!=covered:raise ValueError('Mach VM deallocation outside guest kernel allocations is not implemented')
             pieces.append((base,length,first,last));covered=last
         if covered!=end:raise ValueError('Mach VM deallocation outside guest kernel allocations is not implemented')
@@ -1850,25 +2303,23 @@ class MachVM:
         start=address&~(self.PAGE-1);end=(address+size+self.PAGE-1)&~(self.PAGE-1)
         if end<=start or end>1<<48:return 4
         pieces=[];cursor=start
-        for base,length in sorted(self.allocations.items()):
+        for base,length in self.allocations.overlapping(start,end):
             first=max(start,base);last=min(end,base+length)
-            if first>=last:continue
             if first!=cursor:break
             pieces.append((base,length,first,last));cursor=last
         if cursor!=end:
-            mapped=[(a,b+1) for a,b,p in self.machine.mem_regions()]+list(self.reserved())
-            if any(first<=cursor<last for first,last in mapped):
+            if next(self._overlapping_regions(cursor,cursor+1),None) is not None or any(first<=cursor<last for first,last in self.reserved()):
                 raise ValueError(f'mach_vm_protect outside guest Mach VM allocations is not implemented: {cursor:#x}')
             return 1 # KERN_INVALID_ADDRESS: part of the range is not mapped at all.
         if set_maximum:
             # xnu vm_map_protect clips the map entries at both edges, so a maximum belongs to exactly the range asked. Real ImageIO makes guard pages this way (r40).
             self.clip_allocation(start);self.clip_allocation(end)
-            pieces=[(base,length,base,base+length) for base,length in sorted(self.allocations.items()) if start<=base and base+length<=end]
+            pieces=[(base,length,base,base+length) for base,length in self.allocations.overlapping(start,end) if start<=base and base+length<=end]
             # vm_map_protect: a maximum cannot rise, so (new & old maximum) must equal new, checked over the whole range first. Execute may be added back where code signing is not enforced (inferred here).
             if any(protection&(self.max_protections.get(base,7)|(protection&4))!=protection for base,length,first,last in pieces):return 2 # KERN_PROTECTION_FAILURE
             for base,length,first,last in pieces:
                 # The new maximum also limits the current protection of every page in the range.
-                for low,high,current in list(self.machine.mem_regions()):
+                for low,high,current in list(self._overlapping_regions(first,last)):
                     a,b=max(low,first),min(high+1,last)
                     if a<b:self.set_protection(a,b-a,current&protection)
                 if protection==7:self.max_protections.pop(base,None)

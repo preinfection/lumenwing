@@ -109,8 +109,13 @@ class IOKit:
             if cls=='IOResources':return [self.service('IOResources')]
             if cls in KERNEL_CLASSES|ALWAYS_PRESENT_NAMES:raise ValueError(f'IOKit matching for kernel class {cls!r} needs implementation')
             return []
-        # This registry holds no disk media, so no BSD name selects one; the view's device name, macrun-view, is not a disk. Measured asker: real APFS.framework under real sharedfilelistd, given the device from statfs.
-        if set(matching)=={'BSD Name'} and isinstance(matching['BSD Name'],str):return []
+        # This registry holds no disk media, so no BSD name selects one; the view's device name, macrun-view, is not a disk.
+        # Measured askers: real APFS.framework under sharedfilelistd ({'BSD Name': ...}) and real CoreServicesInternal
+        # under Xcode workspace DerivedData volume lookup ({'BSD Name': 'macrun-view', 'IOProviderClass': 'IOMedia'}, r91).
+        if 'BSD Name' in matching and isinstance(matching['BSD Name'],str) and set(matching)<={'BSD Name','IOProviderClass'}:
+            cls=matching.get('IOProviderClass')
+            if cls is None:return []
+            if isinstance(cls,str) and cls not in KERNEL_CLASSES|ALWAYS_PRESENT_NAMES|{'IOSurfaceRoot'}:return []
         raise ValueError(f'IOKit matching {matching!r} needs implementation')
     def iterator(self,items):
         return self.kernel.new_port('iokit_iterator',items=list(items),position=0)

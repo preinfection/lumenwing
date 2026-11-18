@@ -705,9 +705,14 @@ class IPCKernel(ThreadedMachVM):
         if volume&0x200000:payload+=struct.pack('<I',0) # ATTR_VOL_FSSUBTYPE
         if volume&0x400000:payload+=struct.pack('<I',0) # ATTR_VOL_OWNER: root.
         if directory&1:payload+=struct.pack('<I',info.st_nlink) # ATTR_DIR_LINKCOUNT, first in xnu attr_pack_dir. Measured asker: real code on r75, once ATTR_VOL_ATTRIBUTES says so.
+        if directory&2:payload+=struct.pack('<I',max(0,len(self.directory_listing(dict(path=path,host=host,directory=True)))-2)) # ATTR_DIR_ENTRYCOUNT: children excluding "." and "..", r91.
         if directory&4:payload+=struct.pack('<I',1 if os.path.normpath(path)=='/' else 0)
-        # xnu attr_pack_file's order: LINKCOUNT, ALLOCSIZE, IOBLOCKSIZE, DEVTYPE, DATALENGTH are what real code has asked for.
+        if directory&8:payload+=struct.pack('<q',info.st_blocks*512) # ATTR_DIR_ALLOCSIZE
+        if directory&0x10:payload+=struct.pack('<I',info.st_blksize) # ATTR_DIR_IOBLOCKSIZE
+        if directory&0x20:payload+=struct.pack('<q',info.st_size) # ATTR_DIR_DATALENGTH
+        # xnu attr_pack_file's order: LINKCOUNT, TOTALSIZE, ALLOCSIZE, IOBLOCKSIZE, DEVTYPE, DATALENGTH, DATAALLOCSIZE, RSRCLENGTH, RSRCALLOCSIZE.
         if file&1:payload+=struct.pack('<I',info.st_nlink)
+        if file&2:payload+=struct.pack('<q',info.st_size) # ATTR_FILE_TOTALSIZE
         if file&4:payload+=struct.pack('<q',info.st_blocks*512)
         if file&8:payload+=struct.pack('<I',info.st_blksize)
         if file&0x20:payload+=struct.pack('<I',info.st_rdev&0xffffffff if stat.S_ISBLK(info.st_mode) or stat.S_ISCHR(info.st_mode) else 0)
@@ -728,7 +733,7 @@ class IPCKernel(ThreadedMachVM):
         args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(5)]
         count,reserved,common,volume,directory,file,fork=struct.unpack('<HHIIIII',bytes(self.read(args[1],24)))
         # reserved is not read: xnu checks only the count, from memory. Real CarbonCore FSMount::_getattrs passes an attrlist it may not have zeroed, r75.
-        if count==5 and not common&~0xee27de2f and not directory&~5 and not file&~0x3e2d and not fork&~0x20 and not volume&~0xc07ef001:
+        if count==5 and not common&~0xee27de2f and not directory&~0x3f and not file&~0x3e2f and not fork&~0x20 and not volume&~0xc07ef001:
             path=self.c_string(args[0]);event=dict(kind='bsd',number=220,pc=hex(pc),path=path,common=hex(common),volume=hex(volume),directory=hex(directory));self.record(event)
             host=(self.link_at(path) if args[4]&1 else None) or self.host_path(path) # FSOPT_NOFOLLOW: the link itself, as libc's realpath asks.
             if host is None:self.bsd_return(pc,event,0,2);return True
@@ -827,15 +832,16 @@ class IPCKernel(ThreadedMachVM):
             count,reserved,common,volume,directory,file,fork=struct.unpack('<HHIIIII',bytes(self.read(args[1],24)))
             event.update(path=entry['path'],common=hex(common),directory=hex(directory),file=hex(file),fork=hex(fork))
             if volume or common&0x80000001!=0x80000001:return self.bsd_return(pc,event,0,22) # ATTR_BULK_REQUIRED: the name and the returned set; no volume attributes.
-            if count!=5 or reserved or common&~0xee27de2f or directory&~5 or file&~0x3e2d or fork or options&~0x2f:
+            if count!=5 or reserved or common&~0xee27de2f or directory&~0x3f or file&~0x3e2f or fork&~0x20 or options&~0x2f:
                 raise ValueError(f"getattrlistbulk common={common:#x} directory={directory:#x} file={file:#x} fork={fork:#x} options={options:#x} is not implemented")
+            if fork and not options&0x20:return self.bsd_return(pc,event,0,22) # FSOPT_ATTR_CMN_EXTENDED required for fork/cmnext attributes.
             names=self.directory_listing(entry);index=max(entry['position'],2);data=bytearray();packed=0 # ".." and "." are not listed by this call.
             while index<len(names):
                 name=names[index][0];child=entry['children'][name]
                 try:info=os.lstat(child)
                 except OSError:raise ValueError(f'getattrlistbulk per-entry error for {child} is not implemented')
                 # Objects are never followed here: an entry's attributes are its own.
-                payload=self.attribute_payload(os.path.join(entry['path'],name),child,info,common,0,directory,options|0x21,name=name,file=file)
+                payload=self.attribute_payload(os.path.join(entry['path'],name),child,info,common,0,directory,options|0x21,name=name,fork=fork,file=file)
                 if isinstance(payload,int):raise ValueError(f'getattrlistbulk per-entry error {payload} for {child} is not implemented')
                 # Each entry starts with its own length, aligned to 8 only if that still fits. An entry that does not fit waits for the next call.
                 length=4+len(payload);aligned=(length+7)&~7

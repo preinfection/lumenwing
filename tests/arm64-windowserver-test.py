@@ -302,6 +302,26 @@ class Handlers(unittest.TestCase):
         self.server.update_unobscured()
         record = self.server.handle(request(30117, local=endpoint))['descriptors'][0]['data']
         self.assertEqual(struct.unpack_from('<3I', record, 8), (1318, self.server.notification_sequence, 0))
+    def test_30479_validates_the_issued_unobscured_security_token_until_occluded(self):
+        self.kernel.ports[1] = dict(kind='guest')
+        endpoint = self.connect()['descriptors'][0]['name']
+        self.server.windows[12] = dict(endpoint=endpoint, visible=True, layer_context=12)
+        self.server.handle(request(30379, NDR + struct.pack('<III', 2, 1318, 1319), local=endpoint))
+        record = self.server.handle(request(30117, local=endpoint))['descriptors'][0]['data']
+        token, = struct.unpack_from('<Q', record, 28)
+        for check, expected in ((token, 1), (token + 5, 1), (token - 1, 0)):
+            reply = self.server.handle(request(30479, NDR + struct.pack('<IQ', 12, check), local=endpoint))
+            self.assertEqual(reply, dict(id=30579, body=NDR + struct.pack('<iB3x', 0, expected), descriptors=[]))
+            self.assertEqual(24 + len(reply['body']), 40)
+        # Unknown context or occluded again (1318) returns valid=0.
+        self.assertEqual(self.server.handle(request(30479, NDR + struct.pack('<IQ', 99, token), local=endpoint))['body'], NDR + struct.pack('<iB3x', 0, 0))
+        self.server.windows[12]['visible'] = False
+        self.server.update_unobscured()
+        self.assertEqual(self.server.handle(request(30479, NDR + struct.pack('<IQ', 12, token), local=endpoint))['body'], NDR + struct.pack('<iB3x', 0, 0))
+        with self.assertRaisesRegex(ValueError, 'unknown connection'):
+            self.server.handle(request(30479, NDR + struct.pack('<IQ', 12, token), local=0xdead))
+        with self.assertRaisesRegex(ValueError, 'Malformed'):
+            self.server.handle(request(30479, NDR + struct.pack('<I', 12), local=endpoint))
     def test_a_window_on_a_connection_that_did_not_register_is_not_told(self):
         self.kernel.ports[1] = dict(kind='guest')
         endpoint = self.connect()['descriptors'][0]['name']
@@ -852,6 +872,41 @@ class UpdateTokens(unittest.TestCase):
         self.assertEqual((server.windows[7]['level'], server.windows[7]['order']), (3, ('below', 2)))
         server.apply_transaction_operation(*operations[3])
         self.assertFalse(server.windows[7]['ordered'] or server.windows[7]['visible'] or 7 in server.desktop_members)
+    def test_ordering_groups_propagate_visibility_and_unobscured_notifications(self):
+        from arm64_skylight_transaction import decode
+        kernel = Kernel()
+        kernel.ports[1] = dict(kind='guest')
+        server = WindowServer(kernel)
+        endpoint = server.handle(request(32000, connect_body(), [dict(kind='port', name=1, disposition=17), dict(kind='port', name=2, disposition=17)]))['descriptors'][0]['name']
+        server.handle(request(30379, NDR + struct.pack('<4I', 3, 912, 1318, 1319), local=endpoint))
+        for ident in (9, 10, 12):
+            server.windows[ident] = dict(endpoint=endpoint, ordered=False, visible=False, layer_context=ident)
+        # Grouping two unordered windows keeps both unordered until the group is ordered in.
+        ops = decode(bytes((0x59, 0x10, 10, 0xff, 0x10, 9, 0xff)))
+        self.assertEqual(ops, [('AddWindowToWindowOrderingGroup', dict(window=10, place=-1, group=9))])
+        server.apply_transaction_operation(*ops[0])
+        self.assertEqual(server.windows[9]['ordering_group'], [10, 9])
+        self.assertFalse(server.windows[9]['ordered'] or server.windows[10]['ordered'])
+        # Ordering the group orders both members in; attaching sheet 12 above 10 immediately orders 12 in and posts 912 + 1319.
+        server.apply_transaction_operation('SafeOrderWindowGroup', dict(window=9, place=1, relative=0))
+        self.assertTrue(server.windows[9]['ordered'] and server.windows[10]['ordered'])
+        server.handle(request(30117, local=endpoint))  # drain 9 and 10's notifications
+        server.apply_transaction_operation(*decode(bytes((0x59, 0x10, 12, 1, 0x10, 10, 0xff)))[0])
+        self.assertEqual(server.windows[12]['ordering_group'], [10, 12, 9])
+        self.assertTrue(server.windows[12]['ordered'] and server.windows[12]['visible'] and 12 in server.desktop_members)
+        self.assertIn(12, server.unobscured_told)
+        # Ordering out 12 alone leaves 9 and 10 ordered (0x1829383e8); Remove and Clear dissolve membership.
+        server.apply_transaction_operation('SafeOrderWindowGroup', dict(window=12, place=0, relative=0))
+        self.assertFalse(server.windows[12]['ordered'])
+        self.assertTrue(server.windows[9]['ordered'] and server.windows[10]['ordered'])
+        server.apply_transaction_operation(*decode(bytes((0x5a, 0x10, 12, 0xff)))[0])
+        self.assertNotIn('ordering_group', server.windows[12])
+        self.assertEqual(server.windows[9]['ordering_group'], [10, 9])
+        server.apply_transaction_operation(*decode(bytes((0x5b, 0x10, 9, 0xff)))[0])
+        self.assertNotIn('ordering_group', server.windows[9])
+        self.assertNotIn('ordering_group', server.windows[10])
+        with self.assertRaisesRegex(ValueError, 'unknown group window'):
+            server.apply_transaction_operation('AddWindowToWindowOrderingGroup', dict(window=9, place=1, group=99))
     def test_operations_decode_the_bytes_apples_own_encoders_wrote(self):
         # outputs/claude-2/tx-truth.txt: real encoders in a guest, with integers 0x11, 0x22, 0x33, 0x44, 0x55 and doubles 1.5, 2.5, ...
         from arm64_skylight_transaction import decode
