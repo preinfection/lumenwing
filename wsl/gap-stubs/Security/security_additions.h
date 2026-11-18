@@ -58,8 +58,12 @@ CFTypeRef SecTransformGetAttribute(SecTransformRef transformRef, CFStringRef key
 CFTypeRef SecTransformExecute(SecTransformRef transformRef, CFErrorRef *error);
 
 CFDataRef SecCertificateCopyData(SecCertificateRef certificate);
+SecCertificateRef SecCertificateCreateWithData(const void *allocator, CFDataRef data);
 CFStringRef SecCertificateCopySubjectSummary(SecCertificateRef certificate);
 CFDataRef SecCertificateCopySerialNumberData(SecCertificateRef certificate, CFErrorRef *error);
+SecPolicyRef SecPolicyCreateBasicX509(void);
+int32_t SecIdentityCopyCertificate(SecIdentityRef identityRef, SecCertificateRef *certificateRef);
+int32_t SecIdentityCopyPrivateKey(SecIdentityRef identityRef, SecKeyRef *privateKeyRef);
 CFDictionaryRef SecPolicyCopyProperties(SecPolicyRef policyRef);
 
 /* Test & standalone helpers */

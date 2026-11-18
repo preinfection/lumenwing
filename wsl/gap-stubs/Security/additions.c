@@ -470,6 +470,58 @@ CFDataRef SecCertificateCopyData(SecCertificateRef certificate) {
     return sec_stub_cfdata_create(certificate->der, certificate->der_len);
 }
 
+SecCertificateRef SecCertificateCreateWithData(const void *allocator, CFDataRef data) {
+    (void)allocator;
+    sec_log("SecCertificateCreateWithData", "data=%p", (const void *)data);
+    const uint8_t *bytes = sec_stub_cfdata_bytes(data);
+    size_t len = sec_stub_cfdata_length(data);
+    if (!bytes || len < 8 || bytes[0] != 0x30) return NULL;
+    SecCertificateRef cert = (SecCertificateRef)sec_alloc(sizeof(struct __SecCertificate), SEC_KIND_CERT);
+    if (!cert) return NULL;
+    snprintf(cert->subject_summary, sizeof(cert->subject_summary), "Imported DER Certificate");
+    snprintf(cert->issuer_summary, sizeof(cert->issuer_summary), "Imported DER Issuer");
+    cert->serial[0] = 0x01;
+    cert->serial_len = 1;
+    cert->der = (uint8_t *)malloc(len);
+    if (!cert->der) {
+        free(cert);
+        return NULL;
+    }
+    memcpy(cert->der, bytes, len);
+    cert->der_len = len;
+    return cert;
+}
+
+SecPolicyRef SecPolicyCreateBasicX509(void) {
+    sec_log("SecPolicyCreateBasicX509", "oid=1.2.840.113635.100.1.2");
+    SecPolicyRef pol = (SecPolicyRef)sec_alloc(sizeof(struct __SecPolicy), SEC_KIND_POLICY);
+    if (!pol) return NULL;
+    snprintf(pol->oid, sizeof(pol->oid), "1.2.840.113635.100.1.2");
+    snprintf(pol->name, sizeof(pol->name), "BasicX509");
+    CFStringRef s_oid = sec_stub_cfstring_create(pol->oid);
+    CFStringRef s_name = sec_stub_cfstring_create(pol->name);
+    CFStringRef keys[2] = { kSecPolicyOidKey, kSecPolicyNameKey };
+    CFTypeRef vals[2] = { s_oid, s_name };
+    pol->props = sec_stub_cfdict_create(keys, vals, 2);
+    sec_stub_cfrelease(s_oid);
+    sec_stub_cfrelease(s_name);
+    return pol;
+}
+
+int32_t SecIdentityCopyCertificate(SecIdentityRef identityRef, SecCertificateRef *certificateRef) {
+    sec_log("SecIdentityCopyCertificate", "identity=%p", (const void *)identityRef);
+    if (!sec_is_kind(identityRef, SEC_KIND_IDENTITY) || !certificateRef) return -50;
+    *certificateRef = sec_build_x509_cert(identityRef->issuer_cn, identityRef->issuer_cn, NULL, "identity");
+    return *certificateRef ? 0 : -108;
+}
+
+int32_t SecIdentityCopyPrivateKey(SecIdentityRef identityRef, SecKeyRef *privateKeyRef) {
+    sec_log("SecIdentityCopyPrivateKey", "identity=%p", (const void *)identityRef);
+    if (!sec_is_kind(identityRef, SEC_KIND_IDENTITY) || !privateKeyRef || !identityRef->priv_key) return -50;
+    *privateKeyRef = (SecKeyRef)sec_retain(identityRef->priv_key);
+    return 0;
+}
+
 CFStringRef SecCertificateCopySubjectSummary(SecCertificateRef certificate) {
     sec_log("SecCertificateCopySubjectSummary", "cert=%p", (const void *)certificate);
     if (!sec_is_kind(certificate, SEC_KIND_CERT)) return NULL;
