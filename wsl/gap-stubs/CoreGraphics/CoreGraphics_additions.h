@@ -214,6 +214,29 @@ typedef struct __CFMachPort *CFMachPortRef;
 typedef struct CGDisplayMode *CGDisplayModeRef;
 typedef struct CGPDFDocument *CGPDFDocumentRef;
 typedef const struct __CFUUID *CFUUIDRef;
+typedef struct CGPDFOperatorTable *CGPDFOperatorTableRef;
+typedef struct CGPDFContentStream *CGPDFContentStreamRef;
+typedef struct CGPDFScanner *CGPDFScannerRef;
+typedef struct CGPDFStream *CGPDFStreamRef;
+typedef struct CGPDFDictionary *CGPDFDictionaryRef;
+typedef struct CGPDFArray *CGPDFArrayRef;
+typedef struct CGPDFString *CGPDFStringRef;
+typedef union CGPDFObject *CGPDFObjectRef;
+typedef unsigned char CGPDFBoolean;
+typedef long int CGPDFInteger;
+typedef CGFloat CGPDFReal;
+typedef void (*CGPDFOperatorCallback)(CGPDFScannerRef scanner, void *info);
+
+typedef struct CGDisplayStream *CGDisplayStreamRef;
+typedef const struct CGDisplayStreamUpdate *CGDisplayStreamUpdateRef;
+typedef struct __CFRunLoopSource *CFRunLoopSourceRef;
+
+typedef enum CGDisplayStreamUpdateRectType {
+    kCGDisplayStreamUpdateRefreshedRects    = 0,
+    kCGDisplayStreamUpdateMovedRects        = 1,
+    kCGDisplayStreamUpdateDirtyRects        = 2,
+    kCGDisplayStreamUpdateReducedDirtyRects = 3
+} CGDisplayStreamUpdateRectType;
 
 /* Sequential CGDataProvider Callbacks */
 typedef size_t (*CGDataProviderGetBytesCallback)(void *info, void *buffer, size_t count);
@@ -264,6 +287,8 @@ size_t           CGAdditionsPathGetElementCount(CGPathRef path);
 CGFontRef        CGAdditionsFontCreate(const char *name);
 CGFunctionRef    CGAdditionsFunctionCreateLinear(CGFloat scale, CGFloat bias, bool isIdentity);
 CGDisplayModeRef CGAdditionsDisplayModeCreate(size_t width, size_t height, size_t pixelWidth, size_t pixelHeight, double refreshRate);
+CGPDFContentStreamRef    CGAdditionsPDFContentStreamCreateWithCommands(const char *commands);
+CGDisplayStreamUpdateRef CGAdditionsDisplayStreamUpdateCreate(CGRect dirtyRect, CGFloat moveDx, CGFloat moveDy, size_t dropCount);
 
 /* ============================================================================
  * 3. Exported Global Constants (22 Xcode 27.2 Symbols)
@@ -757,6 +782,78 @@ CGError           CGSGetOnScreenWindowCount(CGSConnectionID cid, CGSConnectionID
 CGError           CGSGetOnScreenWindowList(CGSConnectionID cid, CGSConnectionID targetCid, int32_t maxCount, CGWindowID *outList, int32_t *outCount);
 CGError           CGSGetWorkspaceWindowCount(CGSConnectionID cid, int32_t workspace, int32_t *outCount);
 CGError           CGSGetWorkspaceWindowList(CGSConnectionID cid, int32_t workspace, int32_t maxCount, CGWindowID *outList, int32_t *outCount);
+
+/* ============================================================================
+ * 11. Phase 8 & 9 Extensions: PDF Content-Stream RPN Scanner, Calibrated/Lab/
+ *     DeviceN ColorSpaces, CGDisplayStream & CGS Window Properties (56 Syms)
+ * ============================================================================ */
+
+/* TypeIDs & Calibrated / Lab / DeviceN ColorSpaces */
+CFTypeID          CGColorSpaceGetTypeID(void);
+CFTypeID          CGContextGetTypeID(void);
+CFTypeID          CGDataConsumerGetTypeID(void);
+bool              CGColorSpaceSupportsHighDynamicRange(CGColorSpaceRef space);
+CGColorSpaceRef   CGColorSpaceCreateLab(const CGFloat whitePoint[3], const CGFloat blackPoint[3], const CGFloat range[4]);
+CGColorSpaceRef   CGColorSpaceCreateCalibratedGray(const CGFloat whitePoint[3], const CGFloat blackPoint[3], CGFloat gamma);
+CGColorSpaceRef   CGColorSpaceCreateCalibratedRGB(const CGFloat whitePoint[3], const CGFloat blackPoint[3], const CGFloat gamma[3], const CGFloat matrix[9]);
+CGColorSpaceRef   CGColorSpaceCreateDeviceN(size_t numComponents, CGColorSpaceRef alternate, void *tintTransform);
+
+/* CGPDFOperatorTable, CGPDFContentStream & Stack-Based RPN CGPDFScanner */
+CGPDFOperatorTableRef CGPDFOperatorTableCreate(void);
+CGPDFOperatorTableRef CGPDFOperatorTableRetain(CGPDFOperatorTableRef table);
+void                  CGPDFOperatorTableRelease(CGPDFOperatorTableRef table);
+void                  CGPDFOperatorTableSetCallback(CGPDFOperatorTableRef table, const char *name, CGPDFOperatorCallback callback);
+
+CGPDFContentStreamRef CGPDFContentStreamCreateWithPage(CGPDFPageRef page);
+CGPDFContentStreamRef CGPDFContentStreamCreateWithStream(CGPDFStreamRef stream, CGPDFDictionaryRef streamResources, CGPDFContentStreamRef parent);
+CGPDFContentStreamRef CGPDFContentStreamRetain(CGPDFContentStreamRef cs);
+void                  CGPDFContentStreamRelease(CGPDFContentStreamRef cs);
+CFArrayRef            CGPDFContentStreamGetStreams(CGPDFContentStreamRef cs);
+CGPDFObjectRef        CGPDFContentStreamGetResource(CGPDFContentStreamRef cs, const char *category, const char *name);
+
+CGPDFScannerRef       CGPDFScannerCreate(CGPDFContentStreamRef cs, CGPDFOperatorTableRef table, void *info);
+CGPDFScannerRef       CGPDFScannerRetain(CGPDFScannerRef scanner);
+void                  CGPDFScannerRelease(CGPDFScannerRef scanner);
+bool                  CGPDFScannerScan(CGPDFScannerRef scanner);
+CGPDFContentStreamRef CGPDFScannerGetContentStream(CGPDFScannerRef scanner);
+bool                  CGPDFScannerPopObject(CGPDFScannerRef scanner, CGPDFObjectRef *value);
+bool                  CGPDFScannerPopBoolean(CGPDFScannerRef scanner, CGPDFBoolean *value);
+bool                  CGPDFScannerPopInteger(CGPDFScannerRef scanner, CGPDFInteger *value);
+bool                  CGPDFScannerPopNumber(CGPDFScannerRef scanner, CGPDFReal *value);
+bool                  CGPDFScannerPopName(CGPDFScannerRef scanner, const char **value);
+bool                  CGPDFScannerPopString(CGPDFScannerRef scanner, CGPDFStringRef *value);
+bool                  CGPDFScannerPopArray(CGPDFScannerRef scanner, CGPDFArrayRef *value);
+bool                  CGPDFScannerPopDictionary(CGPDFScannerRef scanner, CGPDFDictionaryRef *value);
+bool                  CGPDFScannerPopStream(CGPDFScannerRef scanner, CGPDFStreamRef *value);
+
+/* CGDisplayStream & CGDisplayStreamUpdate */
+extern CFStringRef kCGDisplayStreamSourceRect;
+extern CFStringRef kCGDisplayStreamDestinationRect;
+extern CFStringRef kCGDisplayStreamPreserveAspectRatio;
+extern CFStringRef kCGDisplayStreamColorSpace;
+extern CFStringRef kCGDisplayStreamMinimumFrameTime;
+extern CFStringRef kCGDisplayStreamQueueDepth;
+extern CFStringRef kCGDisplayStreamYCbCrMatrix;
+
+CFTypeID                 CGDisplayStreamGetTypeID(void);
+CFTypeID                 CGDisplayStreamUpdateGetTypeID(void);
+CGDisplayStreamRef       CGDisplayStreamCreate(CGDirectDisplayID display, size_t outputWidth, size_t outputHeight, int32_t pixelFormat, CFDictionaryRef properties, void *handler);
+CGDisplayStreamRef       CGDisplayStreamCreateWithDispatchQueue(CGDirectDisplayID display, size_t outputWidth, size_t outputHeight, int32_t pixelFormat, CFDictionaryRef properties, void *queue, void *handler);
+CGError                  CGDisplayStreamStart(CGDisplayStreamRef displayStream);
+CGError                  CGDisplayStreamStop(CGDisplayStreamRef displayStream);
+CFRunLoopSourceRef       CGDisplayStreamGetRunLoopSource(CGDisplayStreamRef displayStream);
+const CGRect            *CGDisplayStreamUpdateGetRects(CGDisplayStreamUpdateRef updateRef, CGDisplayStreamUpdateRectType rectType, size_t *rectCount);
+CGDisplayStreamUpdateRef CGDisplayStreamUpdateCreateMergedUpdate(CGDisplayStreamUpdateRef firstUpdate, CGDisplayStreamUpdateRef secondUpdate);
+void                     CGDisplayStreamUpdateGetMovedRectsDelta(CGDisplayStreamUpdateRef updateRef, CGFloat *dx, CGFloat *dy);
+size_t                   CGDisplayStreamUpdateGetDropCount(CGDisplayStreamUpdateRef updateRef);
+
+/* Extended EventTap & CGS Window/PSN Properties */
+CFMachPortRef            CGEventTapCreateForPSN(void *processSerialNumber, uint32_t place, uint32_t options, uint64_t eventsOfInterest, void *callback, void *userInfo);
+CGError                  CGSGetConnectionIDForPSN(CGSConnectionID cid, const void *psn, CGSConnectionID *outTargetCid);
+CGError                  CGSGetWindowCount(CGSConnectionID cid, CGSConnectionID targetCid, int32_t *outCount);
+CGError                  CGSGetWindowList(CGSConnectionID cid, CGSConnectionID targetCid, int32_t maxCount, CGWindowID *outList, int32_t *outCount);
+CGError                  CGSCopyWindowProperty(CGSConnectionID cid, CGWindowID wid, CFStringRef key, CFTypeRef *outValue);
+CGError                  CGSSetWindowShadowAndRimParameters(CGSConnectionID cid, CGWindowID wid, float stdDev, float density, int32_t offsetX, int32_t offsetY, uint32_t flags);
 
 #ifdef __cplusplus
 }

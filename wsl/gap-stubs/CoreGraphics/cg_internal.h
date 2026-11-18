@@ -113,7 +113,13 @@ typedef enum CGObjectKind {
     CG_OBJ_IOSURFACE,
     CG_OBJ_CIFILTER,
     CG_OBJ_DISPLAY_MODE,
-    CG_OBJ_UUID
+    CG_OBJ_UUID,
+    CG_OBJ_PDF_OP_TABLE,
+    CG_OBJ_PDF_CONTENT_STREAM,
+    CG_OBJ_PDF_SCANNER,
+    CG_OBJ_DISPLAY_STREAM,
+    CG_OBJ_DISPLAY_STREAM_UPDATE,
+    CG_OBJ_RUNLOOP_SOURCE
 } CGObjectKind;
 
 typedef void (*CGObjectDestructor)(void *obj);
