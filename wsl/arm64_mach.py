@@ -219,7 +219,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,228,234,235,240,241,266,286,327,336,338,339,340,344,345,346,366,381,396,398,399,406,414,461,463,464,465,466,470,472,475,483,500,494,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,41,195,3,5,6,10,20,24,25,33,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,228,234,235,240,241,266,286,327,336,338,339,340,344,345,346,366,381,396,398,399,406,414,461,462,463,464,465,466,470,472,475,483,500,494,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -1306,6 +1306,22 @@ class MachVM:
             if target is None:return 0,30 # EROFS. A real Mac's home is writable; set MACRUN_WRITABLE_ROOT for that.
             try:os.mkdir(target,(args[1] if number==136 else args[2])&0o7777);return 0,0
             except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
+        if number==462: # clonefileat(src_dirfd,src,dst_dirfd,dst,flags), xnu vfs_syscalls.c clonefileat_internal, sys/clonefile.h. Measured asker: real libcopyfile COPYFILE_CLONE under Xcode3ProjectTemplateFactory after Save panel Create, r91.
+            flags=args[4]&0xffffffff;event.update(flags=hex(flags))
+            if flags&~0xf:return 0,22 # EINVAL: CLONE_NOFOLLOW|CLONE_NOOWNERCOPY|CLONE_ACL|CLONE_NOFOLLOW_ANY.
+            source,error=self.at_path(args[0]&0xffffffff,self.c_string(args[1]))
+            if error:return 0,error
+            destination,error=self.at_path(args[2]&0xffffffff,self.c_string(args[3]))
+            if error:return 0,error
+            event.update(path=source,destination=destination)
+            if flags&8 and (self.symlink_in_path(source,False) or self.symlink_in_path(destination,False)):return 0,62 # ELOOP: CLONE_NOFOLLOW_ANY.
+            if self.host_path(source) is None and not (flags&1 and self.link_at(source) is not None):return 0,2 # ENOENT
+            if self.host_path(destination) is not None or self.link_at(destination) is not None:return 0,17 # EEXIST
+            parent=self.host_path(os.path.dirname(destination.rstrip('/')) or '/')
+            if parent is None:return 0,2 # ENOENT
+            if not os.path.isdir(parent):return 0,20 # ENOTDIR
+            if self.writable_host(destination) is None:return 0,30 # EROFS
+            return 0,45 # ENOTSUP: macrun-view is not APFS and has no copy-on-write VNOP_CLONEFILE; libcopyfile COPYFILE_CLONE falls back to byte copy.
         if number in (6,399): # close, close_nocancel
             entry=self.files.pop(args[0]&0xffffffff,None)
             if entry is None:return 0,9

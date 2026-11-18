@@ -1015,4 +1015,34 @@ fail: mov x0,#90
 done: ldp x29,x30,[sp],#32
 ret''')
         self.assertEqual(result['exitCode'],42);self.assertEqual(result['mappedMachVMBytes'],0)
+    def test_clonefileat_validates_xnu_rules_on_non_apfs_view(self):
+        path=Path('/root/macrun-tools/runtime-assets/dyld-cache/dyld_shared_cache_arm64e')
+        if not path.exists():self.skipTest('Apple cache not provisioned')
+        import os
+        from dyld_cache import Cache
+        with Cache(path) as cache:
+            defines=''.join(f'#define N{name} {cache.lookup("/usr/lib/libSystem.B.dylib",name):#x}ULL\n' for name in ('_clonefileat','___error'))
+        source=r'''
+#define CLONEFILEAT ((int(*)(int,const char*,int,const char*,unsigned))N_clonefileat)
+#define ERRNO (*((int*(*)(void))N___error)())
+int main(void){
+    if(CLONEFILEAT(-2,"/template.swift",-2,"/var/root/out.swift",0x10)!=-1||ERRNO!=22)return 90; /* EINVAL */
+    if(CLONEFILEAT(-2,"/missing.swift",-2,"/var/root/out.swift",5)!=-1||ERRNO!=2)return 91;      /* ENOENT src */
+    if(CLONEFILEAT(-2,"/template.swift",-2,"/template.swift",5)!=-1||ERRNO!=17)return 92;        /* EEXIST dst */
+    if(CLONEFILEAT(-2,"/template.swift",-2,"/var/root/nope/out.swift",5)!=-1||ERRNO!=2)return 93;/* ENOENT parent */
+    if(CLONEFILEAT(-2,"/template.swift",-2,"/readonly.swift",5)!=-1||ERRNO!=30)return 94;        /* EROFS */
+    if(CLONEFILEAT(-2,"/template.swift",-2,"/var/root/out.swift",5)!=-1||ERRNO!=45)return 95;    /* ENOTSUP */
+    return 42;
+}'''
+        with tempfile.TemporaryDirectory() as view,tempfile.TemporaryDirectory() as home,tempfile.TemporaryDirectory() as folder:
+            (Path(view)/'template.swift').write_bytes(b'import SwiftUI\n')
+            root=Path(folder);(root/'main.c').write_text(defines+source)
+            subprocess.run(['clang-15','-target','arm64-apple-macos11','-nostdlib','-fuse-ld=lld','-O1','-fno-stack-protector','-Wl,-e,_main',str(root/'main.c'),'-o',str(root/'main')],check=True,capture_output=True,text=True)
+            previous=os.environ.get('MACRUN_WRITABLE_ROOT');os.environ['MACRUN_WRITABLE_ROOT']=home
+            try:result=runtime.run_image(root/'main',library_root=view,host_bridge=True,shared_cache=str(path),unsigned_pac=True,native_runtime=True,instructions=50000000,timeout_us=60000000,memory_mb=128,guest_heap_mb=8)
+            finally:
+                if previous is None:os.environ.pop('MACRUN_WRITABLE_ROOT',None)
+                else:os.environ['MACRUN_WRITABLE_ROOT']=previous
+            self.assertEqual(result['exitCode'],42)
+            self.assertEqual(len([t for t in result['machTraps'] if t.get('number')==462]),6)
 if __name__=='__main__':unittest.main(verbosity=2)
