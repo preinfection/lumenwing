@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/header.svg" alt="preinfection Lumenwing" width="560">
+  <img src="assets/header.svg" alt="Lumenwing" width="300">
 </p>
 
 <p align="center">Real macOS ARM64 apps on Windows. The test app is Apple's own Xcode 27.2, drawn by Apple's own QuartzCore, in a native Windows window.</p>
