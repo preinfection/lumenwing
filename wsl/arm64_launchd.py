@@ -145,6 +145,14 @@ class Launchd:
             for directory,entry,identifier in embedded_services(bundle,services):
                 self.pid_domain_services.setdefault(identifier,dict(bundle=f'{directory}/{entry}',image=path,routine=routine))
         self.kernel.record(dict(kind='bootstrap',action='pid-domain services',routine=routine,count=len(self.pid_domain_services)))
+    def bundle_version(self,bundle):
+        """CFBundleVersion from an XPC service bundle's real Info.plist, or None if it cannot be read here."""
+        import plistlib
+        host=self.kernel.host_path(bundle) if hasattr(self.kernel,'host_path') else None
+        if host is None:return None
+        try:
+            with open(os.path.join(host,'Contents','Info.plist'),'rb') as stream:return plistlib.load(stream).get('CFBundleVersion')
+        except OSError:return None
     def launch_service(self,name,service):
         """Launching an embedded XPC service as a real child, only with child tasks on. The launcher is imported here, at the first lookup, not at startup, so a run already climbing can
         use a launcher finished after it started. No launcher, or no child tasks: None, and the client sees the same unavailable service as before."""
@@ -154,6 +162,17 @@ class Launchd:
         return launch(self,name,service)
     def handle(self,message):
         self.requester_audit=message.get('sender_audit')
+        if os.environ.get('LUMENWING_LAUNCHD_LOG'):
+            # Opt-in: every launchd request, raw, one JSON line each, before anything answers it. Read only.
+            try:
+                import json as _json
+                ool=[d for d in message['descriptors'] if d.get('kind')=='ool']
+                raw=bytes(ool[0]['data']) if ool and not message['body'] else bytes(message['body'])
+                try:decoded=decode_dictionary(raw,[d for d in message['descriptors'] if d.get('kind')!='ool'])
+                except Exception as problem:decoded=f'undecoded: {problem!r}'
+                with open(os.environ['LUMENWING_LAUNCHD_LOG'],'a') as log:
+                    log.write(_json.dumps(dict(at=round(__import__('time').time(),3),pid=os.getpid(),id=hex(message['id']),request=decoded,bytes=len(raw)),default=lambda v:v.hex() if isinstance(v,(bytes,bytearray)) else repr(v))+'\n')
+            except Exception:pass
         if message['id'] not in (0x400000cc,0x400000cf,0x40000324,0x4000012d,0x40000322,0x40000320,0x40000323,0x400002c8,0x400000ce,0x4000032c,0x4000032b,0x400002cc) and not (message['id'] in (0x40000325,0x400002ce) and self.kernel.__dict__.get('task_world') is not None):
             import arm64_scout
             # Routine 203 (keys handle, type 7, port, domain-port; no name) first seen 2026-11-19 in r99, the first Xcode run with
@@ -253,7 +272,14 @@ class Launchd:
         if message['id']==0x400002c8:
             # Routine 712, real libxpc launch_version_for_user_service_4coresim, from real CoreDevice, r70: the version of a service in the user domain. No such service runs here, so the same answer as an absent name in a lookup below. Any other request shape stops by name.
             if set(request)!={'handle','name','type'} or request.get('type')!=2 or request.get('handle')!=0:raise ValueError(f'Launchd routine 712 form {request} is not implemented')
-            return dict(id=0x20000000,body=encode_dictionary({'error':124}))
+            # Read from real libxpc 0x184b84394..: the reply's "attrs" dictionary, its "version" string, strdup'd for the caller. Real CoreSimulator's
+            # _loadValidCoreSimulatorService compares it with its service bundle's version after xpc_add_bundle, polling until they match (2026-11-29).
+            # A service this launchd knows from a registered bundle answers with that bundle's real CFBundleVersion; anything else is absent, as before.
+            service=getattr(self,'pid_domain_services',{}).get(request['name'])
+            version=self.bundle_version(service['bundle']) if service else None
+            if version is None:return dict(id=0x20000000,body=encode_dictionary({'error':124}))
+            self.kernel.record(dict(kind='bootstrap',action='service version',name=request['name'],version=version))
+            return self.success({'error':0,'attrs':{'version':version}})
         if message['id']==0x400002ce:
             # Routine 718, real libxpc _fetch_xpcservice_info 0x184b7e0b8: {type 6, self true}, asked by a service's real xpc_main about its own job. It reads "identifier" and "xpcservice-dict" from the reply;
             # the second is the XPCService dictionary of the service's real Info.plist, as a job holds it. Only a service launched here has a job: anyone else stops by name, since what real launchd answers them is not read.
