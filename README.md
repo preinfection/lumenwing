@@ -16,10 +16,10 @@
 > **4. Tested hardware:** I have only tested Lumenwing on one machine: an Intel Core i7-1165G7 (4 cores, 8 threads) with Intel Iris Xe integrated graphics, 16 GB of RAM, and Windows 11 Pro with WSL2 Ubuntu 24.04. Timings, thread counts, memory limits and GPU paths are tuned for that laptop. If your hardware is different, point your own coding agent at this repo and have it adapt the settings and code to your specs.
 
 <p align="center">
-  <img src="assets/lumenwing-setup.gif" alt="Xcode 27.2 first launch screens running in Lumenwing" width="400">
+  <img src="assets/lumenwing-setup.gif" alt="Xcode 27.2 first launch screens running in Lumenwing" width="260">
 </p>
 
-<p align="center"><sub>Xcode 27.2's first launch screens, drawn by Apple's own code inside Lumenwing on the test laptop: Import Settings, Components, External Agent Access, then the welcome window. These are the real rendered frames. Pauses longer than 1.2 seconds (waiting between clicks) are shortened, nothing else is sped up.</sub></p>
+<p align="center"><sub>Real frames of Xcode 27.2 setting up in Lumenwing. Only pauses between clicks are shortened.</sub></p>
 
 ## What it is
 
@@ -30,18 +30,24 @@ The repository also holds Lumenwing's earlier app converter, which handles Mac a
 ## How it works
 
 ```
- Windows                                  WSL2 (Ubuntu 24.04)
- ┌──────────────────────────────┐          ┌──────────────────────────────────────────────┐
- │ Metal server: Metal calls    │◀─Metal───│ renderer process: Apple QuartzCore           │
- │   run on the Vulkan driver   │  calls   │   replays each Core Animation commit         │
- │                              │          │                ▲                             │
- │ native window (DXGI present) │          │                │ commits                     │
- │                              │          │ app process: Xcode 27.2 (ARM64)              │
- │ mouse / keys ────────────────┼──input──▶│   CPU: Unicorn ABI library                   │
- └──────────────────────────────┘          │        (Unicorn or Dynarmic backend)         │
-                                           │   kernel: Mach / BSD / XNU traps in Python   │
-                                           │   window server, launchd, XPC stand-ins      │
-                                           └──────────────────────────────────────────────┘
+ Windows
+ ┌────────────────────────────────────────────┐
+ │ native window (DXGI present)               │
+ │ Metal server: Metal calls run on Vulkan    │
+ │ mouse and keys are sent back to WSL        │
+ └──────────▲──────────────────────┬──────────┘
+      Metal │ calls          input │
+ WSL2 (Ubuntu 24.04)               ▼
+ ┌────────────────────────────────────────────┐
+ │ renderer: Apple QuartzCore replays each    │
+ │   Core Animation commit                    │
+ │                  ▲ commits                 │
+ │ app: Xcode 27.2 (ARM64)                    │
+ │   CPU: Unicorn ABI library                 │
+ │     (Unicorn or Dynarmic backend)          │
+ │   kernel: Mach, BSD, XNU traps in Python   │
+ │   window server, launchd, XPC stand-ins    │
+ └────────────────────────────────────────────┘
 ```
 
 **Emulator kernel.** `wsl/arm64-experiment.py` loads Mach-O images and the dyld shared cache, and the `wsl/arm64_*.py` modules answer the system calls Apple's libraries make: Mach messages and ports, threads, kqueue, virtual memory, pointer authentication, launchd and XPC peers, IOKit and IOSurface, and enough of the window server (SkyLight) for AppKit to open windows and receive events. Hot paths can be compiled with Cython (`wsl/cython_build`).
@@ -87,30 +93,48 @@ All paths below are the defaults the scripts use. Change them to suit your machi
 **1. Emulator dependencies (WSL)**
 
 ```bash
-python3 -m pip install --target /root/macrun-tools/arm64-deps -r wsl/arm64-experiment-requirements.txt
+python3 -m pip install \
+  --target /root/macrun-tools/arm64-deps \
+  -r wsl/arm64-experiment-requirements.txt
 ```
 
 **2. CPU backend (WSL, optional but much faster)**
 
 ```bash
-bash wsl/dynarmic_unicorn/build-dynarmic.sh   # Lumenwing's Dynarmic fork
-bash wsl/dynarmic_unicorn/build.sh            # libunicorn.so.2 on Dynarmic -> /root/macrun-tools/dynarmic-unicorn
-python3 wsl/dynarmic_unicorn/diff_test.py     # compare against Unicorn
-bash wsl/cython_build/build.sh                # optional Cython kernel, used with LUMENWING_CYTHON_DIR
+# Lumenwing's Dynarmic fork
+bash wsl/dynarmic_unicorn/build-dynarmic.sh
+
+# libunicorn.so.2 on Dynarmic
+# (installs to /root/macrun-tools/dynarmic-unicorn)
+bash wsl/dynarmic_unicorn/build.sh
+
+# compare against Unicorn
+python3 wsl/dynarmic_unicorn/diff_test.py
+
+# optional Cython kernel (LUMENWING_CYTHON_DIR)
+bash wsl/cython_build/build.sh
 ```
 
 **3. Your Xcode (WSL)**
 
 ```bash
-python3 wsl/xip-unpack.py /mnt/c/path/to/Xcode_27.2.xip /root/macrun-apps/Xcode27_2
-python3 wsl/xcode-audit.py /root/macrun-apps/Xcode27_2/Xcode.app --output xcode-audit.json
+python3 wsl/xip-unpack.py \
+  /mnt/c/path/to/Xcode_27.2.xip \
+  /root/macrun-apps/Xcode27_2
+
+python3 wsl/xcode-audit.py \
+  /root/macrun-apps/Xcode27_2/Xcode.app \
+  --output xcode-audit.json
 ```
 
 **4. Windows presenter**
 
 ```powershell
-.\scripts\build-native-viewer.ps1 -Compiler g++ -Output build\macrun_native_viewer.dll
-.\scripts\build-native-metal-dispatch.ps1 -Compiler g++ -Output build\macrun_native_metal_dispatch.dll
+.\scripts\build-native-viewer.ps1 -Compiler g++ `
+  -Output build\macrun_native_viewer.dll
+
+.\scripts\build-native-metal-dispatch.ps1 -Compiler g++ `
+  -Output build\macrun_native_metal_dispatch.dll
 ```
 
 **5. Live run**
@@ -118,8 +142,10 @@ python3 wsl/xcode-audit.py /root/macrun-apps/Xcode27_2/Xcode.app --output xcode-
 The launchers I used for the measured runs are in `tools/live`. They start the Windows Metal server and window, then Xcode and the renderer in WSL:
 
 ```powershell
-.\tools\live\start-labelled-native-live.ps1 -Name my-run-1 -DirectWindow -GpuPresentation `
-    -AsyncPresent -SourceDynarmic -RenderDynarmic -NativeTLV
+.\tools\live\start-labelled-native-live.ps1 `
+  -Name my-run-1 -DirectWindow -GpuPresentation `
+  -AsyncPresent -SourceDynarmic -RenderDynarmic `
+  -NativeTLV
 ```
 
 `tools/live/analyze-labelled-live.py` and `tools/dyn/live-summary.sh` turn a run into frame and latency numbers. The scripts still contain the absolute paths of my machine, so read them before running and adjust the folders at the top.
@@ -128,7 +154,9 @@ The launchers I used for the measured runs are in `tools/live`. They start the W
 
 ```bash
 python3 tests/arm64-experiment-test.py
-bash tools/dyn/suite.sh unicorn /root/macrun-tools/unicorn-fast   # whole suite against one CPU library
+# whole suite against one CPU library
+bash tools/dyn/suite.sh unicorn \
+  /root/macrun-tools/unicorn-fast
 ```
 
 **The app converter (Windows)**
