@@ -2092,7 +2092,36 @@ class MachVM:
                 # can be mapped twice. Image and cache pages, and a range crossing allocations, stop by name.
                 hit=self.allocations.containing(first)
                 owner=hit[0] if hit is not None and first+span<=hit[0]+hit[1] else None
-                if owner is None or owner not in self.hosts:raise ValueError(f'mach_vm_remap sharing {first:#x}+{span:#x}, which is not one host-backed allocation, is not implemented; no reply was synthesized')
+                pieces=None
+                if owner is None and hit is not None and hit[0] in self.hosts:
+                    # 2026-11-29, real Xcode opening its template chooser: one 4 MB range over two adjacent allocations (1 MB + 3 MB), each backed by a
+                    # different host block. When every page of the range lies in some host-backed allocation, the target is split at the same boundaries
+                    # and each part maps the same host pages as its source part, so both addresses still show the same memory.
+                    pieces=[];cursor=first
+                    while cursor<first+span:
+                        piece=self.allocations.containing(cursor)
+                        if piece is None or piece[0] not in self.hosts:pieces=None;break
+                        end=min(piece[0]+piece[1],first+span);pieces.append((cursor,end-cursor,piece[0]));cursor=end
+                if pieces:
+                    current=next((protection for low,high,protection in self._overlapping_regions(first,first+1) if low<=first<=high),0)
+                    if any(protection!=current for low,high,protection in self._overlapping_regions(first,first+span)):
+                        raise ValueError(f'mach_vm_remap sharing {first:#x}+{span:#x} over pieces with different protections is not implemented; no reply was synthesized')
+                    maximum=min(self.max_protections.get(base,7) for _,_,base in pieces)
+                    result,mapped=self.map_anonymous(target,span,flags&0xffffffff,mask,current,maximum)
+                    if result:return False,ndr+struct.pack('<i',result)
+                    for start,length,base in pieces[1:]:self.clip_allocation(mapped+start-first)
+                    for start,length,base in pieces:
+                        host,offset=self.hosts[base];offset+=start-base;at=mapped+start-first
+                        self.machine.mem_unmap(at,length);self.machine.mem_map_ptr(at,length,current,host.address+offset)
+                        self.hosts[at]=(host,offset);host.retain(offset,length)
+                    self.record(dict(kind='vm',action='remap shared pieces',source=hex(first),size=hex(span),target=hex(mapped),pieces=len(pieces)))
+                    return False,ndr+struct.pack('<iQii',0,mapped,current,maximum)
+                if owner is None or owner not in self.hosts:
+                    near=[(hex(a),hex(s),a in self.hosts) for a,s in (self.allocations.containing(p) or (None,None) for p in range(first,first+span,self.PAGE*64)) if a is not None]
+                    raise ValueError(f'mach_vm_remap sharing {first:#x}+{span:#x}, which is not one host-backed allocation, is not implemented; no reply was synthesized. '
+                                     f'containing={hit and (hex(hit[0]),hex(hit[1]))} host-backed={hit is not None and hit[0] in self.hosts} spans={sorted(set(near))[:8]} '
+                                     f'regions={[(hex(l),hex(h),p) for l,h,p in self._overlapping_regions(first,first+span)][:8]} '
+                                     f'hosts={[(hex(a),id(self.hosts[a][0]),hex(getattr(self.hosts[a][0],"address",0)),hex(self.hosts[a][1])) for a,s in sorted(set((x[0],x[1]) for x in (self.allocations.containing(p) for p in range(first,first+span,self.PAGE*64)) if x)) if a in self.hosts]}')
                 current=next((protection for low,high,protection in self._overlapping_regions(first,first+1) if low<=first<=high),0);maximum=self.max_protections.get(owner,7)
                 result,mapped=self.map_anonymous(target,span,flags&0xffffffff,mask,current,maximum)
                 if result:return False,ndr+struct.pack('<i',result)

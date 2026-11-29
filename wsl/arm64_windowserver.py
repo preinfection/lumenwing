@@ -869,7 +869,9 @@ class WindowServer:
             mask,count=struct.unpack_from('<II',body,8);data=bytes(descriptors[0]['data'])
             if count>4096 or len(data)!=4*count:raise ValueError('CopySpacesForWindows window list differs from its count')
             idents=struct.unpack(f'<{count}I',data)
-            if mask not in (0x30007,0x40007):raise ValueError(f'WindowServer request 30325 needs implementation for mask {mask:#x}')
+            # 0x9: measured 2026-11-29 (real Xcode after New Project on its welcome window). Bit 0 selects the current space; bit 3 is
+            # not read. INFERENCE: with one desktop that is current and visible, the membership is the same as for the masks above.
+            if mask not in (0x30007,0x40007,0x9):raise ValueError(f'WindowServer request 30325 needs implementation for mask {mask:#x}')
             for ident in idents:
                 if ident not in self.windows:raise ValueError(f'CopySpacesForWindows for unknown window {ident}')
             spaces=[self.desktop_space] if self.desktop_members.intersection(idents) else []
@@ -977,7 +979,8 @@ class WindowServer:
             kind,window,refcon,options,count,native_space,ident=struct.unpack_from('<IIQIIB3xQ',body,8)
             shape=bytes(descriptors[0]['data'])
             if len(shape)!=count or count>1024*1024:raise ValueError('Tracking-region byte count differs from its descriptor')
-            if window not in self.windows:raise ValueError(f'Tracking region for unknown window {window}')
+            # Window 0: a region not tied to any window (measured 2026-11-29, real Xcode's welcome window -> New Project). Kept like the others under window 0; nothing routes input through it.
+            if window and window not in self.windows:raise ValueError(f'Tracking region for unknown window {window}')
             # Real _XAddStructuralRegionOfType 0x182b4c864 takes the kind and these fields from the caller. This server only keeps them and routes no input through them, so any values are
             # kept as sent; real Xcode's views differ from the test client's (1,0,0,0). Native-space is the byte the client sends as a bool; more than that is not understood, so it stops.
             if native_space>1:raise ValueError(f'WindowServer request 30393 native-space byte {native_space} is not understood')
@@ -1194,6 +1197,23 @@ class WindowServer:
             task=self.kernel.ports.get(names[0])
             if task is None or task['kind']!='task_name':raise ValueError('Layer-context setup did not supply a restricted task-name right')
             context['client_rights']=names;context['pid']=task['pid']
+            return None
+        if message['id']==40201:
+            # Measured 2026-11-29 (real Xcode, project options sheet, typing): one-way to a layer context's own port, NDR then five u32
+            # (0x1e, 0, 0x5c, 1, 1) and one MAKE_SEND_ONCE right. 0x5c is 92, the receive size real CA::Context::commit_transaction uses for its
+            # sync-request replies (see arm64_ca_render.sync_part). INFERENCE: a sync request outside a commit; the client blocks on that right
+            # until the server answers, and reads nothing from the answer. Answered at once, empty, as accepted commit syncs are.
+            body=message['body'];descriptors=message['descriptors']
+            context=next((c for c in getattr(self,'layer_contexts',{}).values() if c['port']==message['local']),None)
+            if context is None:raise ValueError('QuartzCore request 40201 addressed an unknown layer-context endpoint')
+            if len(body)!=28 or len(descriptors)!=1 or descriptors[0].get('kind')!='port' or descriptors[0].get('disposition')!=18:
+                raise ValueError(f'Malformed QuartzCore request 40201: body={bytes(body).hex()} descriptors={descriptors}')
+            name=descriptors[0]['name'];port=self.kernel.ports.get(name)
+            self.kernel.record(dict(kind='ca-render',action='sync request 40201',context=context['id'],port=hex(name),words=list(struct.unpack_from('<5I',body,8))))
+            if port is not None and port.get('receive'):
+                from arm64_ipc import Message
+                port['transit_refs']=max(0,port.get('transit_refs',0)-1)
+                self.kernel._enqueue(name,Message(0,name,0,0,0,b'',destination_type=18,sender_audit=bytes(32)))
             return None
         if message['id']==40203:
             # _CASDeleteClient (QuartzCore 0x18dd35ea4..f14), from CA::Context::destroy when a window's context goes away; measured

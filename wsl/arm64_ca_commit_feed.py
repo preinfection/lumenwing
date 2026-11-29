@@ -79,7 +79,7 @@ class CommitFeed:
             if not 1<=len(parts)<=128:raise ValueError(f'Invalid manifest descriptor count{index}')
             data=[];packet_bytes=0
             for part in parts:
-                name=part['file'];kind={'port':0,'ool':1,'inline':2,'surface':3,'sync':4}.get(part['kind'])
+                name=part['file'];kind={'port':0,'ool':1,'inline':2,'surface':3,'sync':4,'null':5}.get(part['kind'])
                 if kind is None or not isinstance(name,str) or Path(name).name!=name or '/' in name or '\\' in name:raise ValueError('Capture manifest path/kind is invalid')
                 path=self.source/name
                 if not path.is_file():return None

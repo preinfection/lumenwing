@@ -128,7 +128,7 @@ int main(void){
   if(source_context&&source_context!=h[4])return 99;source_context=h[4];
   u64 addr[128],size[128];u32 kind[128];int inline_in_message=0;int content_update=0;
   for(u32 i=0;i<h[7];i++){
-   u32 item[2];if(read_(fd,item,8)!=8||item[0]>4||!item[1]||item[1]>64*1024*1024)return 100;
+   u32 item[2];if(read_(fd,item,8)!=8||item[0]>5||!item[1]||item[1]>64*1024*1024)return 100;
    if(item[0]==0||item[0]==3)content_update=1; /* new backing-store or surface pixels: invisible to CA damage */
    if(item[0]==0||item[0]==3){retained_source_bytes+=(item[1]+16383u)&~16383u;if(retained_source_bytes>512ul*1024*1024){say("LIVE_RETAINED_MEMORY_LIMIT\n");return 110;}}
    kind[i]=item[0];size[i]=item[1];addr[i]=0;
@@ -180,6 +180,7 @@ int main(void){
      else if(kind[i]==0){u64 n=size[i];u32 e=0;if(entry(*task,&n,addr[i],0x400003,&e,0))return 105;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
      else if(kind[i]==3){u32 e=0;int stop=surface_port((unsigned char*)addr[i],size[i],copy_,&e);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
      else if(kind[i]==4){u32 e=0;int stop=sync_port(*task,&e,lib);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=18u<<16;d+=12;}
+     else if(kind[i]==5){*(u32*)d=0;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;} /* MACH_PORT_NULL, as the source commit sent it */
      else return 106;
     }
    }
@@ -193,6 +194,7 @@ int main(void){
     else if(kind[i]==0){u64 n=size[i];u32 e=0;if(entry(*task,&n,addr[i],0x400003,&e,0))return 105;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
     else if(kind[i]==3){u32 e=0;int stop=surface_port((unsigned char*)addr[i],size[i],copy_,&e);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
     else if(kind[i]==4){u32 e=0;int stop=sync_port(*task,&e,lib);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=18u<<16;d+=12;}
+     else if(kind[i]==5){*(u32*)d=0;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;} /* MACH_PORT_NULL, as the source commit sent it */
     else return 106;
    }
   }

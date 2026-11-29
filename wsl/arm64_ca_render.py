@@ -132,6 +132,7 @@ class Manager:
         name=descriptor.get('name');obj=self.kernel.ports.get(name)
         if descriptor.get('kind')=='port' and obj and obj.get('kind')=='iosurface':return self.surface_part(name,obj)
         if descriptor.get('kind')=='port' and descriptor.get('disposition')==18 and obj and obj.get('receive'):return self.sync_part(name)
+        if descriptor.get('kind')=='port' and name==0 and descriptor.get('disposition')==17:return self.null_part()
         if descriptor.get('kind')!='port' or not obj or 'shared_address' not in obj:
             raise ValueError(f'QuartzCore commit descriptor is not a shared memory entry: {str(descriptor)[:120]}, object kind {obj["kind"] if obj else None}')
         offset=obj.get('data_offset',0);address=obj['shared_address']+offset;size=obj['size']-offset
@@ -173,6 +174,16 @@ class Manager:
         captured=self.save(f'sync-{name:x}',data,info['sha256']+name.to_bytes(8,'little').hex())
         if captured is not None:info['capture_file']=captured
         self.__dict__.setdefault('memory_bytes',{})[name]=b''
+        return info
+
+    def null_part(self):
+        """2026-11-29, real Xcode after New Project: a commit port descriptor that names MACH_PORT_NULL (copy-send of no port). Legal Mach; the receiver
+        gets no port in that slot. Saved as a one-byte marker so the companion sends a null port in the same position."""
+        data=b'\0'
+        info=dict(name='0x0',bytes=1,sha256=hashlib.sha256(data).hexdigest(),part='null',nonzero=0)
+        captured=self.save('null-port',data,info['sha256'])
+        if captured is not None:info['capture_file']=captured
+        self.__dict__.setdefault('memory_bytes',{})[0]=b''
         return info
 
     def answer_sync(self,memory):
