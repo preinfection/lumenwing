@@ -1,7 +1,7 @@
 # Latest Xcode compatibility work
 
 Target: Xcode 27.2, the latest official release identified on November 3, 2026.
-Source archive located: E:\Installers\macOS\Xcode_27.2.xip (2,045,843,072 bytes).
+Source archive located: C:\Installers\macOS\Xcode_27.2.xip (2,045,843,072 bytes).
 Extraction destination: /root/macrun-apps/Xcode27_2/Xcode.app in Ubuntu-24.04.
 
 ## Confirmed facts

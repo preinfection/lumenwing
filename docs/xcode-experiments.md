@@ -9,7 +9,7 @@ Install the isolated CPU dependency in WSL:
 
 Extract an Xcode XIP into a fresh directory (the destination must not exist):
 
-    python3 wsl/xip-unpack.py /mnt/e/Installers/macOS/Xcode_27.2.xip /root/macrun-apps/Xcode27_2
+    python3 wsl/xip-unpack.py /mnt/c/Installers/macOS/Xcode_27.2.xip /root/macrun-apps/Xcode27_2
 
 Inventory the actual bundle:
 
