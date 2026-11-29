@@ -15,17 +15,17 @@
 >
 > **4. Tested hardware:** I have only tested Lumenwing on one machine: an Intel Core i7-1165G7 (4 cores, 8 threads) with Intel Iris Xe integrated graphics, 16 GB of RAM, and Windows 11 Pro with WSL2 Ubuntu 24.04. Timings, thread counts, memory limits and GPU paths are tuned for that laptop. If your hardware is different, point your own coding agent at this repo and have it adapt the settings and code to your specs.
 
-<p align="center">
-  <img src="assets/lumenwing-setup.gif" alt="Xcode 27.2 first launch screens running in Lumenwing" width="260">
-</p>
-
-<p align="center"><sub>Real frames of Xcode 27.2 setting up in Lumenwing. Only pauses between clicks are shortened.</sub></p>
-
 ## What it is
+
+<img src="assets/lumenwing-setup.gif" align="right" width="200" alt="Real frames of Xcode 27.2 setting up in Lumenwing">
 
 Lumenwing runs unmodified macOS ARM64 binaries on an x86 Windows PC. There is no Mac, no virtual machine and no macOS kernel involved. Xcode's real executable and Apple's real frameworks run inside an ARM64 emulator in WSL, and a small Python kernel answers the Mach, BSD and XNU calls they make. When AppKit draws, the Core Animation commits are captured, rendered with Apple's own QuartzCore, translated from Metal to Vulkan, and shown in a normal Windows window. Mouse and keyboard input from that window goes back into the emulated app.
 
 The repository also holds Lumenwing's earlier app converter, which handles Mac apps built on cross-platform engines (Electron, Java, Python, LÖVE, Godot, NW.js) by swapping in the Windows build of the same engine. The Xcode work grew out of the question of what to do with native apps that have no engine to swap.
+
+The clip on the right is real frames of Xcode setting itself up in Lumenwing. Only the pauses between clicks are shortened.
+
+<br clear="right">
 
 ## How it works
 
