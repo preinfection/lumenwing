@@ -17,7 +17,7 @@
 
 ## What it is
 
-<img src="assets/lumenwing-setup.gif" align="right" width="200" hspace="24" vspace="4" alt="Real frames of Xcode 27.2 setting up in Lumenwing">
+<img src="assets/lumenwing-setup.gif" align="right" width="230" alt="Real frames of Xcode 27.2 setting up in Lumenwing">
 
 Lumenwing runs unmodified macOS ARM64 binaries on an x86 Windows PC. There is no Mac, no virtual machine and no macOS kernel involved. Xcode's real executable and Apple's real frameworks run inside an ARM64 emulator in WSL, and a small Python kernel answers the Mach, BSD and XNU calls they make. When AppKit draws, the Core Animation commits are captured, rendered with Apple's own QuartzCore, translated from Metal to Vulkan, and shown in a normal Windows window. Mouse and keyboard input from that window goes back into the emulated app.
 
