@@ -1,0 +1,49 @@
+Lumenwing Attribution License
+
+Copyright (c) 2026 preinfection (https://github.com/preinfection)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to use,
+copy, modify, merge, publish and distribute the Software, and to permit persons
+to whom the Software is furnished to do so, subject to the following
+conditions:
+
+1. Credit is required. Any copy, fork, port, modified version or work that
+   includes or is based on the Software, in whole or in part, must clearly and
+   visibly credit the original author. The credit must name the author's
+   GitHub username, "preinfection", and either the project name "Lumenwing" or a
+   link to https://github.com/preinfection/lumenwing, and it must state that the
+   original work was made by preinfection. An example of acceptable credit:
+
+       Based on Lumenwing by preinfection (https://github.com/preinfection/lumenwing)
+
+2. Where the credit goes. The credit must appear in the README or main
+   documentation of any published repository or package, and on the about,
+   credits or description page of any application, website, video or other
+   published work that uses the Software. Hiding the credit, removing it, or
+   presenting the Software or a derivative as your own original work is not
+   allowed.
+
+3. Keep this notice. The above copyright notice, these conditions and the
+   following disclaimer must be included in all copies or substantial portions
+   of the Software.
+
+4. Termination. Any use that does not meet these conditions is not licensed.
+   The permissions granted here end automatically for anyone who breaks them,
+   and the author may request removal of the infringing copy or work,
+   including through takedown notices to the hosting provider.
+
+5. Third-party parts. This license covers only the original work in this
+   repository. Patches to and code taken from other projects (for example
+   Darling, Unicorn, Dynarmic, metal2vulkan and xnulinux) remain under their own
+   licenses. No Apple software is included or licensed here; Xcode, macOS and
+   all other Apple files remain under Apple's own terms and must be supplied by
+   the user.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHOR OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
