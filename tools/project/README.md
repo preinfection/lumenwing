@@ -6,6 +6,7 @@ Scripts I use to drive real Xcode from first launch to a new project, from WSL, 
 |---|---|
 | `mkfirstlaunch.sh`, `pkgextract.py`, `xarinfo.py` | Unpack Xcode's four first launch packages (CoreTypes, MobileDevice, MobileDeviceDevelopment, XcodeSystemResources) into a root, as Apple's installer would, so Xcode skips "Install Required" |
 | `project-run.sh`, `project-source.py` | Start Xcode on the Dynarmic backend with every window captured |
+| `toproject.py` | From a running Xcode at its first screen to the save panel of a new App project, finding each window by size (about 9 minutes on the test laptop) |
 | `setupclicks.sh` | Click through the five first launch screens of a running Xcode |
 | `flow.sh` | Start Xcode and click through the setup screens to the welcome window (`NEWPROJECT=1` also opens the New Project menu) |
 | `click.py`, `ck.sh` | Send clicks, keys, typing and scrolls to a window through the input folder |
