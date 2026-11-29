@@ -1,0 +1,352 @@
+diff --git a/include/qemu.h b/include/qemu.h
+--- a/include/qemu.h
++++ b/include/qemu.h
+@@ -46,6 +46,7 @@
+     RAMBlock *host_blocks[256];
+     RAMBlock *last_block;
+     ram_addr_t macrun_next_offset; /* macrun: see find_ram_offset. */
++    GTree *macrun_size_index; /* Size buckets preserve RAM-list ordering. */
+     QLIST_HEAD(, RAMBlock) blocks;
+ } RAMList;
+ 
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -379,6 +379,8 @@
+ 
+     uint64_t macrun_hook_generation;
+     bool macrun_hook_cache_enabled;
++    bool macrun_incremental_map;
++    uint64_t macrun_map_deltas;
+     uint64_t macrun_hook_cache_hits, macrun_hook_cache_misses;
+     struct {
+         uint64_t address, generation;
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -1449,8 +1449,11 @@
+ UNICORN_EXPORT
+ uc_err uc_context_free(uc_context *context);
+ 
++UNICORN_EXPORT uint64_t uc_macrun_map_delta_count(uc_engine *uc);
++
+ #ifdef __cplusplus
+ }
+ #endif
+ 
+ #endif
++
+diff --git a/qemu/exec.c b/qemu/exec.c
+--- a/qemu/exec.c
++++ b/qemu/exec.c
+@@ -83,6 +83,7 @@
+     PhysPageEntry phys_map;
+     PhysPageMap map;
+     struct uc_struct *uc;
++    bool macrun_uncompacted;
+ };
+ 
+ #define SUBPAGE_IDX(addr) ((addr) & ~TARGET_PAGE_MASK)
+@@ -148,7 +149,15 @@
+     PhysPageEntry *p;
+     hwaddr step = (hwaddr)1 << (level * P_L2_BITS);
+ 
+-    if (lp->skip && lp->ptr == PHYS_MAP_NODE_NIL) {
++    if (!lp->skip) {
++        /* A partial overwrite of a wide leaf must preserve all sibling pages.
++         * The caller reserved node capacity before taking pointers into it. */
++        PhysPageEntry previous = *lp;
++        uint32_t node = phys_map_node_alloc(map, level == 0);
++        for (unsigned i = 0; i < P_L2_SIZE; i++) map->nodes[node][i] = previous;
++        lp->skip = 1;
++        lp->ptr = node;
++    } else if (lp->ptr == PHYS_MAP_NODE_NIL) {
+         lp->ptr = phys_map_node_alloc(map, level == 0);
+     }
+     p = map->nodes[lp->ptr];
+@@ -236,6 +245,9 @@
+ 
+ void address_space_dispatch_compact(AddressSpaceDispatch *d)
+ {
++    /* Mutable delta trees retain every radix level, so a later insertion or
++     * partial removal can update one path without reconstructing the tree. */
++    if (d->macrun_uncompacted) return;
+     if (d->phys_map.skip) {
+         phys_page_compact(d->uc, &d->phys_map, d->map.nodes);
+     }
+@@ -910,6 +922,37 @@
+     phys_page_set(d, start_addr >> TARGET_PAGE_BITS, num_pages, section_index);
+ }
+ 
++bool macrun_dispatch_delta_ready(FlatView *fv, bool adding)
++{
++    AddressSpaceDispatch *d = flatview_to_dispatch(fv);
++    struct uc_struct *uc = d ? d->uc : NULL;
++    /* Section numbers enter IOTLB entries and must not exceed the page mask.
++     * Exhaustion takes the existing full rebuild, which reclaims tombstones. */
++    return uc && d->macrun_uncompacted &&
++           (!adding || (d->map.sections_nb < TARGET_PAGE_SIZE &&
++                        d->map.sections_nb < UINT16_MAX));
++}
++
++void macrun_dispatch_delta(FlatView *fv, MemoryRegionSection *section, bool adding)
++{
++    AddressSpaceDispatch *d = flatview_to_dispatch(fv);
++    struct uc_struct *uc = d->uc;
++    d->mru_section = NULL; /* phys_section_add may relocate the section array. */
++    if (adding) {
++        register_multipage(uc, fv, section);
++    } else {
++        phys_page_set(d, section->offset_within_address_space >> TARGET_PAGE_BITS,
++                      int128_get64(section->size) >> TARGET_PAGE_BITS,
++                      PHYS_SECTION_UNASSIGNED);
++        /* Removed regions are freed after this transaction. No dispatch entry
++         * may retain that pointer, including unreachable historical sections. */
++        for (unsigned i = 1; i < d->map.sections_nb; i++) {
++            if (d->map.sections[i].mr == section->mr)
++                d->map.sections[i].mr = &d->uc->io_mem_unassigned;
++        }
++    }
++}
++
+ /*
+  * The range in *section* may look like this:
+  *
+@@ -1060,6 +1103,78 @@
+ size_t qemu_ram_pagesize(RAMBlock *rb)
+ {
+     return rb->page_size;
++}
++
++
++/* Preserve the existing largest-first, stable-on-equal-size RAM list without
++ * walking every live block on each allocation after a free. Bucket count is
++ * bounded by the number of live RAM blocks, and empty buckets are removed. */
++typedef struct MacrunRamSizeBucket {
++    ram_addr_t size;
++    RAMBlock *first, *last;
++    unsigned count;
++} MacrunRamSizeBucket;
++typedef struct MacrunRamSizeSearch {
++    ram_addr_t wanted;
++    MacrunRamSizeBucket *lower;
++} MacrunRamSizeSearch;
++static gint macrun_ram_size_compare(gconstpointer a, gconstpointer b, gpointer user)
++{
++    ram_addr_t left=*(const ram_addr_t *)a,right=*(const ram_addr_t *)b;
++    return (left>right)-(left<right);
++}
++static gint macrun_ram_size_predecessor(gconstpointer key, gconstpointer opaque)
++{
++    MacrunRamSizeSearch *search=(MacrunRamSizeSearch *)opaque;
++    const MacrunRamSizeBucket *bucket=key;
++    if (bucket->size<search->wanted) {
++        search->lower=(MacrunRamSizeBucket *)bucket;
++        return 1;
++    }
++    return -1;
++}
++static void macrun_ram_size_add(struct uc_struct *uc, RAMBlock *block)
++{
++    GTree *tree=uc->ram_list.macrun_size_index;
++    if (!tree) {
++        tree=uc->ram_list.macrun_size_index=g_tree_new_full(macrun_ram_size_compare,NULL,g_free,NULL);
++        assert(QLIST_EMPTY_RCU(&uc->ram_list.blocks));
++    }
++    MacrunRamSizeBucket *bucket=g_tree_lookup(tree,&block->max_length);
++    if (bucket) {
++        RAMBlock *previous=bucket->last;
++        QLIST_INSERT_AFTER_RCU(previous,block,next);
++        if (uc->ram_list.last_block==previous)uc->ram_list.last_block=block;
++        bucket->last=block;bucket->count++;
++        return;
++    }
++    MacrunRamSizeSearch search={.wanted=block->max_length,.lower=NULL};
++    g_tree_search(tree,macrun_ram_size_predecessor,&search);
++    if (search.lower)QLIST_INSERT_BEFORE_RCU(search.lower->first,block,next);
++    else if (uc->ram_list.last_block)QLIST_INSERT_AFTER_RCU(uc->ram_list.last_block,block,next);
++    else QLIST_INSERT_HEAD_RCU(&uc->ram_list.blocks,block,next);
++    if (!search.lower)uc->ram_list.last_block=block;
++    bucket=g_new0(MacrunRamSizeBucket,1);bucket->size=block->max_length;
++    bucket->first=bucket->last=block;bucket->count=1;
++    g_tree_insert(tree,&bucket->size,bucket);
++}
++static void macrun_ram_size_remove(struct uc_struct *uc, RAMBlock *block)
++{
++    GTree *tree=uc->ram_list.macrun_size_index;
++    assert(tree);
++    MacrunRamSizeBucket *bucket=g_tree_lookup(tree,&block->max_length);
++    assert(bucket && bucket->count);
++    RAMBlock *previous=NULL;
++    if (QLIST_FIRST(&uc->ram_list.blocks)!=block)
++        previous=(RAMBlock *)((char *)block->next.le_prev - offsetof(RAMBlock,next.le_next));
++    if (uc->ram_list.last_block==block)uc->ram_list.last_block=previous;
++    if (--bucket->count) {
++        if (bucket->first==block)bucket->first=QLIST_NEXT(block,next);
++        if (bucket->last==block)bucket->last=previous;
++    } else g_tree_remove(tree,&block->max_length);
++    if (QLIST_FIRST(&uc->ram_list.blocks)==block && !QLIST_NEXT(block,next)) {
++        g_tree_destroy(tree);uc->ram_list.macrun_size_index=NULL;
++    }
+ }
+ 
+ static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
+@@ -1087,6 +1202,10 @@
+      * QLIST (which has an RCU-friendly variant) does not have insertion at
+      * tail, so save the last element in last_block.
+      */
++    if (uc->macrun_incremental_map) {
++        macrun_ram_size_add(uc,new_block);
++        goto ram_block_linked;
++    }
+     if (uc->ram_list.freed || new_block->max_length > uc->target_page_size) {
+         RAMBLOCK_FOREACH(block) {
+             last_block = block;
+@@ -1108,6 +1227,7 @@
+         QLIST_INSERT_HEAD_RCU(&uc->ram_list.blocks, new_block, next);
+         uc->ram_list.last_block = new_block;
+     }
++ram_block_linked:
+     uc->ram_list.mru_block = NULL;
+     memset(uc->ram_list.host_blocks, 0, sizeof(uc->ram_list.host_blocks));
+ 
+@@ -1183,11 +1303,12 @@
+     //    ram_block_notify_remove(block->host, block->max_length);
+     //}
+ 
++    if (uc->macrun_incremental_map)macrun_ram_size_remove(uc,block);
+     QLIST_REMOVE_RCU(block, next);
+     uc->ram_list.mru_block = NULL;
+     memset(uc->ram_list.host_blocks, 0, sizeof(uc->ram_list.host_blocks));
+     uc->ram_list.freed = true;
+-    uc->ram_list.last_block = NULL;
++    if (!uc->macrun_incremental_map)uc->ram_list.last_block = NULL;
+     /* Write list before version */
+     //smp_wmb();
+     // call_rcu(block, reclaim_ramblock, rcu);
+@@ -1476,6 +1597,7 @@
+ 
+     d->phys_map  = (PhysPageEntry) { .ptr = PHYS_MAP_NODE_NIL, .skip = 1 };
+     d->uc = uc;
++    d->macrun_uncompacted = uc->macrun_incremental_map;
+ 
+     return d;
+ }
+diff --git a/qemu/include/exec/memory-internal.h b/qemu/include/exec/memory-internal.h
+--- a/qemu/include/exec/memory-internal.h
++++ b/qemu/include/exec/memory-internal.h
+@@ -44,6 +44,8 @@
+ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSection *section);
+ AddressSpaceDispatch *address_space_dispatch_new(struct uc_struct *uc, FlatView *fv);
+ void address_space_dispatch_compact(AddressSpaceDispatch *d);
++bool macrun_dispatch_delta_ready(FlatView *fv, bool adding);
++void macrun_dispatch_delta(FlatView *fv, MemoryRegionSection *section, bool adding);
+ void address_space_dispatch_free(AddressSpaceDispatch *d);
+ void address_space_dispatch_clear(AddressSpaceDispatch *d);
+ 
+diff --git a/qemu/softmmu/memory.c b/qemu/softmmu/memory.c
+--- a/qemu/softmmu/memory.c
++++ b/qemu/softmmu/memory.c
+@@ -1076,6 +1076,61 @@
+ {
+ }
+ 
++/* Only a uniquely owned flat, page-aligned RAM leaf can take this path.
++ * Aliases, overlap, MMIO, snapshots, nested emulation and hierarchy changes keep
++ * the original topology builder. All listener notifications and TLB flushes stay.
++ */
++static bool macrun_flatview_delta(MemoryRegion *parent, MemoryRegion *leaf, bool adding)
++{
++    struct uc_struct *uc = parent->uc;
++    if (!uc->macrun_incremental_map || uc->snapshot_level || uc->nested_level ||
++        parent != uc->system_memory || !parent->enabled || parent->readonly ||
++        !leaf->enabled || !leaf->ram || !QTAILQ_EMPTY(&leaf->subregions) ||
++        (adding ? leaf->container != parent : leaf->container != NULL) ||
++        int128_gethi(leaf->size) || !int128_get64(leaf->size) ||
++        (leaf->addr & (TARGET_PAGE_SIZE - 1)) ||
++        (int128_get64(leaf->size) & (TARGET_PAGE_SIZE - 1))) return false;
++    AddressSpace *as = memory_region_to_address_space(parent);
++    FlatView *fv = as ? address_space_to_flatview(as) : NULL;
++    if (!fv || fv->root != parent || fv->ref != 2 ||
++        !macrun_dispatch_delta_ready(fv, adding)) return false;
++    FlatRange range = { .mr = leaf, .offset_in_region = 0,
++        .addr = { .start = int128_make64(leaf->addr), .size = leaf->size },
++        .readonly = leaf->readonly };
++    unsigned lo = 0, hi = fv->nr;
++    while (lo < hi) {
++        unsigned mid = lo + (hi-lo)/2;
++        if (int128_lt(fv->ranges[mid].addr.start, range.addr.start)) lo=mid+1;
++        else hi=mid;
++    }
++    if (adding) {
++        if ((lo && addrrange_intersects(fv->ranges[lo-1].addr, range.addr)) ||
++            (lo<fv->nr && addrrange_intersects(fv->ranges[lo].addr, range.addr))) return false;
++    } else {
++        if (lo==fv->nr || fv->ranges[lo].mr!=leaf ||
++            !addrrange_equal(fv->ranges[lo].addr, range.addr) ||
++            fv->ranges[lo].offset_in_region) return false;
++    }
++    MEMORY_LISTENER_CALL_GLOBAL(uc, begin, Forward);
++    MemoryRegionSection section = section_from_flat_range(&range, fv);
++    if (!adding) MEMORY_LISTENER_UPDATE_REGION(&range, as, Reverse, region_del);
++    macrun_dispatch_delta(fv, &section, adding);
++    if (adding) flatview_insert(fv,lo,&range);
++    else {
++        memmove(fv->ranges+lo,fv->ranges+lo+1,(fv->nr-lo-1)*sizeof(FlatRange));
++        fv->nr--;
++    }
++    for (unsigned i=0;i<fv->nr;i++) {
++        FlatRange *fr=&fv->ranges[i];
++        if (adding && i==lo) MEMORY_LISTENER_UPDATE_REGION(fr,as,Forward,region_add);
++        else MEMORY_LISTENER_UPDATE_REGION(fr,as,Forward,region_nop);
++    }
++    uc->memory_region_update_pending=false;
++    uc->macrun_map_deltas++;
++    MEMORY_LISTENER_CALL_GLOBAL(uc, commit, Forward);
++    return true;
++}
++
+ static void memory_region_transaction_commit(MemoryRegion *mr)
+ {
+     AddressSpace *as = memory_region_to_address_space(mr);
+@@ -1359,7 +1414,8 @@
+ 
+ done:
+     mr->uc->memory_region_update_pending = true;
+-    memory_region_transaction_commit(subregion);
++    if (!macrun_flatview_delta(mr, subregion, true))
++        memory_region_transaction_commit(subregion);
+ }
+ 
+ static void memory_region_add_subregion_common(MemoryRegion *mr,
+@@ -1398,7 +1454,8 @@
+     subregion->container = NULL;
+     QTAILQ_REMOVE(&mr->subregions, subregion, subregions_link);
+     mr->uc->memory_region_update_pending = true;
+-    memory_region_transaction_commit(mr);
++    if (!macrun_flatview_delta(mr, subregion, false))
++        memory_region_transaction_commit(mr);
+ }
+ 
+ static int cmp_flatrange_addr(const void *addr_, const void *fr_)
+diff --git a/uc.c b/uc.c
+--- a/uc.c
++++ b/uc.c
+@@ -322,6 +322,8 @@
+         uc->alloc_hint = 16;
+         uc->errnum = UC_ERR_OK;
+         uc->arch = arch;
++        const char *map_delta = getenv("MACRUN_INCREMENTAL_MAP");
++        uc->macrun_incremental_map = arch == UC_ARCH_ARM64 && map_delta && !strcmp(map_delta, "1");
+     uc->macrun_indexed_dirty = getenv("MACRUN_TLB_DIRTY_INDEX") && strcmp(getenv("MACRUN_TLB_DIRTY_INDEX"), "1") == 0;
+     uc->macrun_hook_cache_enabled = getenv("MACRUN_HOOK_CACHE") &&
+         strcmp(getenv("MACRUN_HOOK_CACHE"), "1") == 0;
+@@ -3250,3 +3252,8 @@
+     values[0] = uc->macrun_indexed_dirty_calls;
+     values[1] = uc->macrun_scanned_dirty_calls;
+ }
++
++UNICORN_EXPORT uint64_t uc_macrun_map_delta_count(uc_engine *uc)
++{
++    return uc ? uc->macrun_map_deltas : 0;
++}

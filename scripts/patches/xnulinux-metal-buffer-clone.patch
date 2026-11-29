@@ -1,0 +1,14 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -419,6 +419,11 @@
+ }
+ 
+ #[no_mangle]
++pub extern "C" fn xm2v_buffer_clone(buffer: *const Buffer) -> *mut Buffer {
++    guard(std::ptr::null_mut(), || Ok(boxed(get(buffer)?.clone())))
++}
++
++#[no_mangle]
+ pub extern "C" fn xm2v_buffer_new(
+     dev: *mut Device,
+     length: u64,

@@ -1,0 +1,28 @@
+--- a/uc.c
++++ b/uc.c
+@@ -3123,3 +3123,25 @@
+     if (hits) *hits = uc->macrun_hook_cache_hits;
+     if (misses) *misses = uc->macrun_hook_cache_misses;
+ }
++
++/* Read-only span validation for the optional macrun RAM-copy helper. It walks
++ * current mappings without allocating a snapshot of all mappings per copy. */
++UNICORN_EXPORT int uc_macrun_data_range(uc_engine *uc, uint64_t address,
++                                      uint64_t size, uint32_t permissions,
++                                      int data_only);
++UNICORN_EXPORT int uc_macrun_data_range(uc_engine *uc, uint64_t address,
++                                      uint64_t size, uint32_t permissions,
++                                      int data_only)
++{
++    if (!uc || !uc->cpu || size > UINT64_MAX - address) return 0;
++    uint64_t end = address + size;
++    while (address < end) {
++        MemoryRegion *mr = uc->memory_mapping(uc, address);
++        if (!mr || !mr->ram || (mr->perms & permissions) != permissions ||
++            (data_only && (mr->perms & UC_PROT_EXEC))) return 0;
++        uint64_t span = memory_region_len(uc, mr, address, end - address);
++        if (!span) return 0;
++        address += span;
++    }
++    return 1;
++}

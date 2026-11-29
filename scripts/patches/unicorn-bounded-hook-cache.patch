@@ -1,0 +1,114 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -362,6 +362,18 @@
+     struct list hook[UC_HOOK_MAX];
+     struct list hooks_to_del;
+     int hooks_count[UC_HOOK_MAX];
++    /* Opt-in bounded dispatch cache. Registration changes invalidate every entry.
++     * Store list nodes so a callback that mutates hooks can resume the original
++     * traversal at that node's successor, including hooks appended by callbacks. */
++    uint64_t macrun_hook_generation;
++    bool macrun_hook_cache_enabled;
++    uint64_t macrun_hook_cache_hits, macrun_hook_cache_misses;
++    struct {
++        uint64_t address, generation;
++        int index, count;
++        struct list_item *items[8];
++    } macrun_hook_cache[64];
++
+ 
+     // hook to count number of instructions for uc_emu_start()
+     uc_hook count_hook;
+--- a/uc.c
++++ b/uc.c
+@@ -322,6 +322,9 @@
+         uc->alloc_hint = 16;
+         uc->errnum = UC_ERR_OK;
+         uc->arch = arch;
++    uc->macrun_hook_cache_enabled = getenv("MACRUN_HOOK_CACHE") &&
++        strcmp(getenv("MACRUN_HOOK_CACHE"), "1") == 0;
++
+         uc->mode = mode;
+         uc->reg_read = default_reg_read;
+         uc->reg_write = default_reg_write;
+@@ -1908,6 +1911,7 @@
+ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
+                    void *user_data, uint64_t begin, uint64_t end, ...)
+ {
++    uc->macrun_hook_generation++;
+     int ret = UC_ERR_OK;
+     int i = 0;
+ 
+@@ -2035,6 +2039,7 @@
+ UNICORN_EXPORT
+ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
+ {
++    uc->macrun_hook_generation++;
+     int i;
+     struct hook *hook = (struct hook *)hh;
+ 
+@@ -2127,8 +2132,51 @@
+         revert_uc_emu_stop(uc);
+     }
+ 
+-    for (cur = uc->hook[index].head;
+-         cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
++
++    if (uc->macrun_hook_cache_enabled && size > 0 && !not_allow_stop) {
++        unsigned slot = (((uint64_t)address >> 2) ^
++                         ((uint64_t)address >> 11) ^ (unsigned)index) & 63;
++        __typeof__(uc->macrun_hook_cache[0]) *entry = &uc->macrun_hook_cache[slot];
++        if (entry->generation != uc->macrun_hook_generation ||
++            entry->address != (uint64_t)address || entry->index != (int)index) {
++            entry->count = 0;
++            entry->generation = uc->macrun_hook_generation;
++            entry->address = (uint64_t)address;
++            entry->index = index;
++            for (cur = uc->hook[index].head; cur; cur = cur->next) {
++                hook = cur->data;
++                if (hook->to_delete || !HOOK_BOUND_CHECK(hook, (uint64_t)address)) continue;
++                if (entry->count == 8) { entry->count = -1; break; }
++                entry->items[entry->count++] = cur;
++            }
++            uc->macrun_hook_cache_misses++;
++        } else {
++            uc->macrun_hook_cache_hits++;
++        }
++        if (entry->count >= 0) {
++            /* A nested emulation can replace the cache slot. Keep this bounded
++             * invocation's nodes and generation on its own stack. */
++            struct list_item *items[8];
++            int count = entry->count;
++            uint64_t generation = uc->macrun_hook_generation;
++            memcpy(items, entry->items, count * sizeof(items[0]));
++            for (int i = 0; i < count; i++) {
++                cur = items[i];
++                hook = cur->data;
++                JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
++                    uc, address, size, hook->user_data));
++                if (uc->stop_request) return;
++                if (generation != uc->macrun_hook_generation) {
++                    cur = cur->next;
++                    goto macrun_uncached_tail;
++                }
++            }
++            return;
++        }
++    }
++    cur = uc->hook[index].head;
++macrun_uncached_tail:
++    for (; cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
+         if (hook->to_delete) {
+             continue;
+         }
+@@ -3068,3 +3116,10 @@
+             (double)(end - tracer->starts[loc]) / (double)(1000));
+ }
+ #endif
++
++UNICORN_EXPORT void uc_macrun_hook_cache_counts(uc_engine *uc, uint64_t *hits, uint64_t *misses);
++UNICORN_EXPORT void uc_macrun_hook_cache_counts(uc_engine *uc, uint64_t *hits, uint64_t *misses)
++{
++    if (hits) *hits = uc->macrun_hook_cache_hits;
++    if (misses) *misses = uc->macrun_hook_cache_misses;
++}

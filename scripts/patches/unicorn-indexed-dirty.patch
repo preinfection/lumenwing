@@ -1,0 +1,63 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -368,6 +368,8 @@
+     bool macrun_tcg_pacga_enabled;
+     unsigned char macrun_tcg_pacga_key[16];
+     uint64_t macrun_tcg_pacga_calls;
++    bool macrun_indexed_dirty;
++    uint64_t macrun_indexed_dirty_calls, macrun_scanned_dirty_calls;
+     struct { uint64_t address, value, auxiliary; uint32_t instruction, kind; } macrun_dyld[32];
+     uint32_t macrun_dyld_count;
+     uint64_t macrun_dyld_calls[32];
+--- a/uc.c
++++ b/uc.c
+@@ -322,6 +322,7 @@
+         uc->alloc_hint = 16;
+         uc->errnum = UC_ERR_OK;
+         uc->arch = arch;
++    uc->macrun_indexed_dirty = getenv("MACRUN_TLB_DIRTY_INDEX") && strcmp(getenv("MACRUN_TLB_DIRTY_INDEX"), "1") == 0;
+     uc->macrun_hook_cache_enabled = getenv("MACRUN_HOOK_CACHE") &&
+         strcmp(getenv("MACRUN_HOOK_CACHE"), "1") == 0;
+ 
+@@ -3242,3 +3243,10 @@
+ {
+     return index < 32 ? uc->macrun_dyld_calls[index] : 0;
+ }
++
++UNICORN_EXPORT void uc_macrun_dirty_counts(uc_engine *uc, uint64_t *values);
++UNICORN_EXPORT void uc_macrun_dirty_counts(uc_engine *uc, uint64_t *values)
++{
++    values[0] = uc->macrun_indexed_dirty_calls;
++    values[1] = uc->macrun_scanned_dirty_calls;
++}
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -730,9 +730,25 @@
+         unsigned int i;
+         unsigned int n = tlb_n_entries(&env_tlb(env)->f[mmu_idx]);
+ 
+-        for (i = 0; i < n; i++) {
+-            tlb_reset_dirty_range_by_vaddr_locked(uc, &env_tlb(env)->f[mmu_idx].table[i],
+-                                                  start1, length);
++        /* Main TLB entries are directly indexed by virtual page. Probe only
++         * possible slots for a small aligned range; keep exact old tag tests.
++         * Victim entries below are associative and must still all be checked. */
++        if (uc->macrun_indexed_dirty && !(start1 & ~TARGET_PAGE_MASK) &&
++            length && length <= (target_ulong)n * TARGET_PAGE_SIZE &&
++            start1 <= (target_ulong)-1 - (length - 1)) {
++            target_ulong pages = ((length - 1) >> TARGET_PAGE_BITS) + 1;
++            for (target_ulong page = 0; page < pages; page++) {
++                i = tlb_index(env, mmu_idx, start1 + (page << TARGET_PAGE_BITS));
++                tlb_reset_dirty_range_by_vaddr_locked(uc,
++                    &env_tlb(env)->f[mmu_idx].table[i], start1, length);
++            }
++            uc->macrun_indexed_dirty_calls++;
++        } else {
++            for (i = 0; i < n; i++) {
++                tlb_reset_dirty_range_by_vaddr_locked(uc, &env_tlb(env)->f[mmu_idx].table[i],
++                                                      start1, length);
++            }
++            uc->macrun_scanned_dirty_calls++;
+         }
+ 
+         for (i = 0; i < CPU_VTLB_SIZE; i++) {

@@ -1,0 +1,22 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2684,3 +2684,19 @@
+ pub extern "C" fn xm2v_buffer_clone(buffer: *const Buffer) -> *mut Buffer {
+     guard(std::ptr::null_mut(), || Ok(boxed(get(buffer)?.clone())))
+ }
++
++#[no_mangle]
++pub extern "C" fn xm2v_command_buffer_times(cb: *const CommandBuffer, out: *mut f64) -> bool {
++    guard(false, || {
++        if out.is_null() { return Err("null command timing destination".to_owned()); }
++        let cb = get(cb)?;
++        if cb.status() != CommandBufferStatus::Completed {
++            return Err("command buffer has not completed".to_owned());
++        }
++        let gpu_start = cb.gpu_start_time().map_err(|e| format!("GPU start: {e:?}"))?;
++        let gpu_end = cb.gpu_end_time().map_err(|e| format!("GPU end: {e:?}"))?;
++        let times = [gpu_start, gpu_end, cb.kernel_start_time(), cb.kernel_end_time()];
++        unsafe { std::ptr::copy_nonoverlapping(times.as_ptr(), out, times.len()); }
++        Ok(true)
++    })
++}

@@ -1,0 +1,41 @@
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -291,6 +291,7 @@
+     assert(s->tb_jmp_reset_offset[which] == off);
+ }
+ 
++#include "exec/helper-proto.h"
+ #include "tcg-target.inc.c"
+ 
+ /* compare a pointer @ptr and a tb_tc @s */
+--- a/qemu/tcg/i386/tcg-target.inc.c
++++ b/qemu/tcg/i386/tcg-target.inc.c
+@@ -1628,6 +1628,28 @@
+ 
+ static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *dest)
+ {
++#if TCG_TARGET_REG_BITS == 64
++    if (s->uc->arch == UC_ARCH_ARM64 &&
++        dest == (tcg_insn_unit *)HELPER(check_exit_request) &&
++        getenv("MACRUN_INLINE_EXIT_TEST") &&
++        strcmp(getenv("MACRUN_INLINE_EXIT_TEST"), "1") == 0) {
++        /* Keep normal TCG call liveness and the precise exceptional helper.
++         * Only avoid entering C when the same exit-request word is clear.
++         * RAX and flags are caller-clobbered by this no-result helper. */
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_RAX,
++                     (uintptr_t)&cpu_neg(s->uc->cpu)->icount_decr.u32);
++        tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_RAX, TCG_REG_RAX, 0);
++        tcg_out_modrm(s, OPC_TESTL, TCG_REG_RAX, TCG_REG_RAX);
++        tcg_out8(s, 0x79); /* jns over the ordinary call */
++        tcg_out8(s, 0);
++        tcg_insn_unit *skip = s->code_ptr - 1;
++        tcg_out_branch(s, 1, dest);
++        tcg_debug_assert(s->code_ptr - (skip + 1) < 128);
++        *skip = s->code_ptr - (skip + 1);
++        return;
++    }
++#endif
++
+     tcg_out_branch(s, 1, dest);
+ }
+ 

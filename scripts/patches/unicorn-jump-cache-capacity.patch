@@ -1,0 +1,17 @@
+--- a/qemu/include/hw/core/cpu.h
++++ b/qemu/include/hw/core/cpu.h
+@@ -170,7 +170,13 @@
+     QTAILQ_ENTRY(CPUWatchpoint) entry;
+ };
+ 
+-#define TB_JMP_CACHE_BITS 12
++#ifndef MACRUN_TB_JMP_CACHE_BITS
++#define MACRUN_TB_JMP_CACHE_BITS 12
++#endif
++#if MACRUN_TB_JMP_CACHE_BITS < 12 || MACRUN_TB_JMP_CACHE_BITS > 20
++#error "Jump cache capacity must use 12 to 20 address bits"
++#endif
++#define TB_JMP_CACHE_BITS MACRUN_TB_JMP_CACHE_BITS
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
+ /* work queue */

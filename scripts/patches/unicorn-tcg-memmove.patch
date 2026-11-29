@@ -1,0 +1,128 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -368,6 +368,9 @@
+     bool macrun_tcg_pacga_enabled;
+     unsigned char macrun_tcg_pacga_key[16];
+     uint64_t macrun_tcg_pacga_calls;
++    uint64_t macrun_memmove_entry, macrun_memmove_minimum;
++    uint64_t macrun_memmove_calls, macrun_memmove_bytes, macrun_memmove_fallbacks;
++
+     uint64_t macrun_hook_generation;
+     bool macrun_hook_cache_enabled;
+     uint64_t macrun_hook_cache_hits, macrun_hook_cache_misses;
+@@ -594,3 +597,5 @@
+ 
+ #endif
+ /* vim: set ts=4 noet:  */
++
++int uc_macrun_memmove_try(struct uc_struct *uc, uint64_t dst, uint64_t src, uint64_t length);
+--- a/uc.c
++++ b/uc.c
+@@ -3164,3 +3164,58 @@
+ {
+     return uc->macrun_tcg_pacga_calls;
+ }
++
++/* Explicit, ABI-verified copy intrinsic. Only contiguous ordinary RAM and
++ * non-executable destinations qualify. No snapshot/COW or memory hooks. */
++int uc_macrun_memmove_try(uc_engine *uc, uint64_t dst, uint64_t src, uint64_t length)
++{
++    if (!uc->macrun_memmove_entry || length > 32 * 1024 * 1024 ||
++        length < uc->macrun_memmove_minimum || uc->snapshot_level ||
++        length > UINT64_MAX - src || length > UINT64_MAX - dst) goto fallback;
++    if (length) {
++        MemoryRegion *source = uc->memory_mapping(uc, src);
++        MemoryRegion *target = uc->memory_mapping(uc, dst);
++        if (!source || !target || !source->ram || !target->ram ||
++            !(source->perms & UC_PROT_READ) || !(target->perms & UC_PROT_WRITE) ||
++            (target->perms & UC_PROT_EXEC) ||
++            memory_region_len(uc, source, src, length) != length ||
++            memory_region_len(uc, target, dst, length) != length) goto fallback;
++        void *from = source->ram_block ? source->ram_block->host : NULL;
++        void *to = target->ram_block ? target->ram_block->host : NULL;
++        if (!from || !to) goto fallback;
++        memmove((uint8_t *)to + dst - target->addr,
++                (uint8_t *)from + src - source->addr, length);
++    }
++    uc->macrun_memmove_calls++;
++    uc->macrun_memmove_bytes += length;
++    return 1;
++fallback:
++    uc->macrun_memmove_fallbacks++;
++    return 0;
++}
++
++UNICORN_EXPORT uc_err uc_macrun_set_memmove(uc_engine *uc, uint64_t entry, uint64_t minimum);
++UNICORN_EXPORT uc_err uc_macrun_set_memmove(uc_engine *uc, uint64_t entry, uint64_t minimum)
++{
++    UC_INIT(uc);
++    if (uc->arch != UC_ARCH_ARM64 || minimum > 32 * 1024 * 1024 ||
++        (entry && (uc->hooks_count[UC_HOOK_MEM_READ_IDX] ||
++                   uc->hooks_count[UC_HOOK_MEM_WRITE_IDX] ||
++                   uc->hooks_count[UC_HOOK_MEM_READ_AFTER_IDX]))) {
++        restore_jit_state(uc);
++        return UC_ERR_ARG;
++    }
++    uc->macrun_memmove_entry = entry;
++    uc->macrun_memmove_minimum = minimum;
++    uc->tb_flush(uc);
++    restore_jit_state(uc);
++    return UC_ERR_OK;
++}
++
++UNICORN_EXPORT void uc_macrun_memmove_counts(uc_engine *uc, uint64_t *values);
++UNICORN_EXPORT void uc_macrun_memmove_counts(uc_engine *uc, uint64_t *values)
++{
++    values[0] = uc->macrun_memmove_calls;
++    values[1] = uc->macrun_memmove_bytes;
++    values[2] = uc->macrun_memmove_fallbacks;
++}
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -14526,6 +14526,25 @@
+         check_exit_request(tcg_ctx);
+     }
+ 
++
++    /* The installation verifies the platform ABI; translation verifies its
++     * first instructions again, so rewritten code follows the original path. */
++    if (s->uc->macrun_memmove_entry && s->pc_curr == s->uc->macrun_memmove_entry &&
++        (s->pc_curr & ~s->uc->init_target_page->mask) <= (uint64_t)(-s->uc->init_target_page->mask) - 12 &&
++        insn == 0xcb010003 &&
++        arm_ldl_code(env, s->pc_curr + 4, s->sctlr_b) == 0xeb02007f &&
++        arm_ldl_code(env, s->pc_curr + 8, s->sctlr_b) == 0x54000e43) {
++        TCGContext *tcg_ctx = s->uc->tcg_ctx;
++        TCGv_i32 handled = tcg_temp_new_i32(tcg_ctx);
++        TCGLabel *fallback = gen_new_label(tcg_ctx);
++        gen_helper_macrun_memmove(tcg_ctx, handled, tcg_ctx->cpu_env);
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, handled, 0, fallback);
++        tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_pc_arm64, cpu_reg(s, 30));
++        tcg_gen_exit_tb(tcg_ctx, NULL, 0);
++        gen_set_label(tcg_ctx, fallback);
++        tcg_temp_free_i32(tcg_ctx, handled);
++    }
++
+     s->fp_access_checked = false;
+ 
+     if (dc_isar_feature(aa64_bti, s)) {
+--- a/qemu/target/arm/helper-a64.h
++++ b/qemu/target/arm/helper-a64.h
+@@ -97,6 +97,7 @@
+ DEF_HELPER_FLAGS_3(pacda, TCG_CALL_NO_WG, i64, env, i64, i64)
+ DEF_HELPER_FLAGS_3(pacdb, TCG_CALL_NO_WG, i64, env, i64, i64)
+ DEF_HELPER_FLAGS_3(pacga, TCG_CALL_NO_WG, i64, env, i64, i64)
++DEF_HELPER_1(macrun_memmove, i32, env)
+ DEF_HELPER_FLAGS_3(autia, TCG_CALL_NO_WG, i64, env, i64, i64)
+ DEF_HELPER_FLAGS_3(autib, TCG_CALL_NO_WG, i64, env, i64, i64)
+ DEF_HELPER_FLAGS_3(autda, TCG_CALL_NO_WG, i64, env, i64, i64)
+--- a/qemu/target/arm/pauth_helper.c
++++ b/qemu/target/arm/pauth_helper.c
+@@ -499,3 +499,8 @@
+ {
+     return pauth_strip(env, a, true);
+ }
++
++uint32_t HELPER(macrun_memmove)(CPUARMState *env)
++{
++    return uc_macrun_memmove_try(env->uc, env->xregs[0], env->xregs[1], env->xregs[2]);
++}

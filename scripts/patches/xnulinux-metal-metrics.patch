@@ -1,0 +1,18 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2667,3 +2667,15 @@
+ pub extern "C" fn xm2v_fence_release(f: *mut Fence) {
+     release(f);
+ }
++
++#[no_mangle]
++pub extern "C" fn xm2v_device_work_counts_text(dev: *const Device) -> *mut std::ffi::c_char {
++    guard(std::ptr::null_mut(), || {
++        let text = format!("{:#?}", get(dev)?.work_counts());
++        std::ffi::CString::new(text).map(|s| s.into_raw()).map_err(|e| format!("work counts: {e}"))
++    })
++}
++#[no_mangle]
++pub unsafe extern "C" fn xm2v_work_counts_release(text: *mut std::ffi::c_char) {
++    if !text.is_null() { drop(unsafe { std::ffi::CString::from_raw(text) }); }
++}

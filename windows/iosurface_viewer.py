@@ -3,7 +3,7 @@
 python windows/iosurface_viewer.py --directory C:\\path\\to\\frames
 Synthetic fixtures require --allow-synthetic and get an explicit TEST title.
 """
-import argparse,ctypes,os,pathlib,sys,time
+import argparse,contextlib,ctypes,hashlib,json,os,pathlib,socket,subprocess,sys,threading,time
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'wsl'))
 from arm64_surface_frames import Reader
 
@@ -89,7 +89,145 @@ def write_key(directory,sequence,event,vk,scan,chars,window,source_token=None,so
     temporary.write_text(json.dumps(record))
     os.replace(temporary,folder/(name+'.json'))
 
-def run(directory,allow_synthetic=False,check_frame=False,send_clicks=False,no_activate=False,send_keys=False,input_directory=None,follows_run=False):
+class FrameDirectoryWatch:
+    """Wake the viewer when the publisher renames a frame or current.json."""
+    def __init__(self,kernel,directory):
+        from ctypes import wintypes as w
+        self.directory=str(directory)
+        self.open_watch=kernel.FindFirstChangeNotificationW
+        self.open_watch.argtypes=[w.LPCWSTR,w.BOOL,w.DWORD]
+        self.open_watch.restype=w.HANDLE
+        self.next_watch=kernel.FindNextChangeNotification
+        self.close_watch=kernel.FindCloseChangeNotification
+        for method in (self.next_watch,self.close_watch):
+            method.argtypes=[w.HANDLE]
+            method.restype=w.BOOL
+        self.handles=None
+        self.handle_type=w.HANDLE
+        self.retry_at=0.0
+
+    def arm(self,now):
+        if self.handles is None and now>=self.retry_at:
+            self.retry_at=now+1.0
+            handle=self.open_watch(self.directory,False,1) # FILE_NOTIFY_CHANGE_FILE_NAME
+            if handle not in (None,ctypes.c_void_p(-1).value):
+                self.handles=(self.handle_type*1)(handle)
+
+    def rearm(self):
+        if self.handles is not None and not self.next_watch(self.handles[0]):
+            self.close()
+
+    def close(self):
+        if self.handles is not None:
+            self.close_watch(self.handles[0])
+            self.handles=None
+
+class StreamFrameReader:
+    """Read frames off the UI thread and signal a Win32 event for the latest one."""
+    def __init__(self,kernel,descriptor,allow_synthetic,via_wsl=False):
+        from ctypes import wintypes as w
+        create=kernel.CreateEventW
+        create.argtypes=[ctypes.c_void_p,w.BOOL,w.BOOL,w.LPCWSTR];create.restype=w.HANDLE
+        self.signal=kernel.SetEvent
+        self.close_event=kernel.CloseHandle
+        for method in (self.signal,self.close_event):
+            method.argtypes=[w.HANDLE];method.restype=w.BOOL
+        handle=create(None,False,False,None)
+        if not handle:raise ctypes.WinError(ctypes.get_last_error())
+        self.handles=(w.HANDLE*1)(handle)
+        self.descriptor=descriptor
+        self.allow_synthetic=allow_synthetic
+        self.via_wsl=via_wsl
+        self.relay=None
+        self.lock=threading.Lock()
+        self.stopped=threading.Event()
+        self.peer=None
+        self.latest=None
+        self.worker=threading.Thread(target=self.receive,name='macrun-frame-reader',daemon=True)
+        self.worker.start()
+
+    def receive(self):
+        from arm64_surface_stream import receive_frame,stream_connection
+        from functools import partial
+        receive_frame=partial(receive_frame,mutable_pixels=True)
+        last_error=None
+        while not self.stopped.is_set():
+            try:
+                host,port,token=stream_connection(self.descriptor)
+                if self.via_wsl:
+                    self.receive_relay(host,port,token,receive_frame)
+                    continue
+                with socket.create_connection((host,port),timeout=.5) as peer:
+                    with self.lock:
+                        if self.stopped.is_set():return
+                        self.peer=peer
+                    try:
+                        peer.sendall(token)
+                        peer.settimeout(None)
+                        while not self.stopped.is_set():
+                            frame=receive_frame(peer,self.allow_synthetic)
+                            with self.lock:self.latest=frame
+                            self.signal(self.handles[0])
+                            last_error=None
+                    finally:
+                        with self.lock:self.peer=None
+            except (OSError,EOFError):
+                pass
+            except ValueError as error:
+                if str(error)!=last_error:
+                    print(str(error),file=sys.stderr,flush=True)
+                    last_error=str(error)
+            self.stopped.wait(.25)
+
+    def receive_relay(self,host,port,token,receive_frame):
+        path=pathlib.Path(__file__).resolve().parents[1]/'wsl/arm64_surface_stream_relay.py'
+        drive,tail=os.path.splitdrive(str(path))
+        if not drive:raise ValueError('WSL relay requires a Windows drive path')
+        linux_path='/mnt/'+drive[0].lower()+tail.replace('\\','/')
+        class PipePeer:
+            def __init__(self,pipe):self.pipe=pipe
+            def recv_into(self,buffer):return self.pipe.readinto(buffer)
+        with subprocess.Popen(['wsl.exe','--exec','python3','-u',linux_path,str(port),host],
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                              creationflags=subprocess.CREATE_NO_WINDOW,bufsize=0) as relay:
+            with self.lock:
+                self.relay=relay
+                if self.stopped.is_set():relay.terminate();return
+            try:
+                relay.stdin.write(token);relay.stdin.close()
+                peer=PipePeer(relay.stdout)
+                while not self.stopped.is_set():
+                    frame=receive_frame(peer,self.allow_synthetic)
+                    with self.lock:self.latest=frame
+                    self.signal(self.handles[0])
+            finally:
+                if relay.poll() is None:relay.terminate()
+                with self.lock:self.relay=None
+
+    def poll(self):
+        with self.lock:
+            frame,self.latest=self.latest,None
+            return frame
+
+    def arm(self,now):
+        pass
+
+    def rearm(self):
+        pass  # The event automatically resets after a successful wait.
+
+    def close(self):
+        if self.handles is None:return
+        self.stopped.set()
+        with self.lock:
+            if self.peer is not None:
+                with contextlib.suppress(OSError):self.peer.shutdown(socket.SHUT_RDWR)
+            if self.relay is not None:
+                with contextlib.suppress(OSError):self.relay.terminate()
+        self.worker.join()
+        self.close_event(self.handles[0])
+        self.handles=None
+
+def run(directory,allow_synthetic=False,check_frame=False,send_clicks=False,no_activate=False,send_keys=False,input_directory=None,follows_run=False,poll_hz=30,stream_descriptor=None,presentation_log=None,stream_via_wsl=False):
     if os.name!='nt':raise SystemExit('The viewer runs on Windows; the frame reader is portable')
     def input_target(metadata):
         """(folder, may this input be sent). With --input-follows-run, a frame whose run cannot be confirmed sends nothing, and says so."""
@@ -99,6 +237,16 @@ def run(directory,allow_synthetic=False,check_frame=False,send_clicks=False,no_a
         return folder,folder is not None
     from ctypes import wintypes as w
     user=ctypes.WinDLL('user32',use_last_error=True);gdi=ctypes.WinDLL('gdi32',use_last_error=True);kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    presentation=None
+    if presentation_log:
+        path=pathlib.Path(presentation_log)
+        path.parent.mkdir(parents=True,exist_ok=True)
+        presentation=path.open('a',encoding='utf8')
+        compositor_flush=ctypes.WinDLL('dwmapi').DwmFlush
+        compositor_flush.argtypes=[];compositor_flush.restype=ctypes.c_long
+    wait_messages=user.MsgWaitForMultipleObjectsEx
+    wait_messages.argtypes=[w.DWORD,ctypes.POINTER(w.HANDLE),w.DWORD,w.DWORD,w.DWORD]
+    wait_messages.restype=w.DWORD
     LRESULT=ctypes.c_ssize_t;WPARAM=ctypes.c_size_t;LPARAM=ctypes.c_ssize_t
     WNDPROC=ctypes.WINFUNCTYPE(LRESULT,w.HWND,w.UINT,WPARAM,LPARAM)
     class WNDCLASS(ctypes.Structure):
@@ -122,36 +270,87 @@ def run(directory,allow_synthetic=False,check_frame=False,send_clicks=False,no_a
     user.DispatchMessageW.argtypes=[ctypes.POINTER(w.MSG)];user.DispatchMessageW.restype=LRESULT
     gdi.GetStockObject.argtypes=[ctypes.c_int];gdi.GetStockObject.restype=w.HANDLE
     gdi.StretchDIBits.argtypes=[w.HDC,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_void_p,ctypes.POINTER(BITMAPINFOHEADER),w.UINT,w.DWORD]
+    gdi.CreateCompatibleDC.argtypes=[w.HDC];gdi.CreateCompatibleDC.restype=w.HDC
+    gdi.CreateCompatibleBitmap.argtypes=[w.HDC,ctypes.c_int,ctypes.c_int];gdi.CreateCompatibleBitmap.restype=w.HBITMAP
+    gdi.SelectObject.argtypes=[w.HDC,w.HANDLE];gdi.SelectObject.restype=w.HANDLE
+    gdi.DeleteObject.argtypes=[w.HANDLE];gdi.DeleteDC.argtypes=[w.HDC]
+    gdi.BitBlt.argtypes=[w.HDC,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,w.HDC,ctypes.c_int,ctypes.c_int,w.DWORD]
+    gdi.BitBlt.restype=w.BOOL
     kernel.GetModuleHandleW.argtypes=[w.LPCWSTR];kernel.GetModuleHandleW.restype=w.HMODULE
     state=dict(running=True,frame=None,buffer=None);black=gdi.GetStockObject(4)
+    backing={}
+    def release_backing():
+        if backing:
+            gdi.SelectObject(backing['dc'],backing['previous'])
+            gdi.DeleteObject(backing['bitmap']);gdi.DeleteDC(backing['dc'])
+            backing.clear()
     def draw(hdc,frame,buffer,cw,ch):
-        rect=w.RECT(0,0,cw,ch);user.FillRect(hdc,ctypes.byref(rect),black)
+        if cw<=0 or ch<=0:return
+        if backing.get('size')!=(cw,ch):
+            release_backing()
+            dc=gdi.CreateCompatibleDC(hdc)
+            bitmap=gdi.CreateCompatibleBitmap(hdc,cw,ch) if dc else None
+            if not dc or not bitmap:
+                if dc:gdi.DeleteDC(dc)
+                raise ctypes.WinError(ctypes.get_last_error())
+            previous=gdi.SelectObject(dc,bitmap)
+            if not previous or previous==ctypes.c_void_p(-1).value:
+                gdi.DeleteObject(bitmap);gdi.DeleteDC(dc)
+                raise ctypes.WinError(ctypes.get_last_error())
+            backing.update(dc=dc,bitmap=bitmap,previous=previous,size=(cw,ch))
+        target=backing['dc']
+        rect=w.RECT(0,0,cw,ch);user.FillRect(target,ctypes.byref(rect),black)
         m=frame.metadata;width,height=m['width'],m['height']
         scale=min(cw/width,ch/height);dw,dh=max(1,int(width*scale)),max(1,int(height*scale))
         info=BITMAPINFOHEADER(40,m['stride']//4,-height,1,32,0,len(frame.pixels),0,0,0,0)
-        result=gdi.StretchDIBits(hdc,(cw-dw)//2,(ch-dh)//2,dw,dh,0,0,width,height,buffer,ctypes.byref(info),0,0x00cc0020)
+        result=gdi.StretchDIBits(target,(cw-dw)//2,(ch-dh)//2,dw,dh,0,0,width,height,buffer,ctypes.byref(info),0,0x00cc0020)
         if not result or result==-1:raise RuntimeError('Windows StretchDIBits failed')
+        # The visible window receives one completed bitmap. Never clear its
+        # front buffer while the next frame is being stretched or decoded.
+        if not gdi.BitBlt(hdc,0,0,cw,ch,target,0,0,0x00cc0020):raise ctypes.WinError(ctypes.get_last_error())
     def check(frame,buffer):
         gdi.CreateCompatibleDC.argtypes=[w.HDC];gdi.CreateCompatibleDC.restype=w.HDC
         gdi.CreateDIBSection.argtypes=[w.HDC,ctypes.POINTER(BITMAPINFOHEADER),w.UINT,ctypes.POINTER(ctypes.c_void_p),w.HANDLE,w.DWORD];gdi.CreateDIBSection.restype=w.HBITMAP
         gdi.SelectObject.argtypes=[w.HDC,w.HANDLE];gdi.SelectObject.restype=w.HANDLE
         gdi.DeleteObject.argtypes=[w.HANDLE];gdi.DeleteDC.argtypes=[w.HDC]
-        width,height=frame.metadata['width'],frame.metadata['height'];dc=gdi.CreateCompatibleDC(None);bits=ctypes.c_void_p()
-        info=BITMAPINFOHEADER(40,width,-height,1,32,0,width*height*4,0,0,0,0)
-        bitmap=gdi.CreateDIBSection(dc,ctypes.byref(info),0,ctypes.byref(bits),None,0)
-        if not dc or not bitmap:raise ctypes.WinError(ctypes.get_last_error())
-        previous=gdi.SelectObject(dc,bitmap)
-        try:
-            draw(dc,frame,buffer,width,height);gdi.GdiFlush()
-            actual=ctypes.string_at(bits,width*height*4);stride=frame.metadata['stride']
-            for y in range(height):
-                for x in range(width):
-                    if actual[(y*width+x)*4:(y*width+x)*4+3]!=frame.pixels[y*stride+x*4:y*stride+x*4+3]:
-                        raise RuntimeError('Windows pixel blit differs from the exported BGRA bytes')
-        finally:gdi.SelectObject(dc,previous);gdi.DeleteObject(bitmap);gdi.DeleteDC(dc)
-        print(f"Verified {width}x{height} BGRA pixels through Windows GDI; no window opened.",flush=True)
+        width,height=frame.metadata['width'],frame.metadata['height'];stride=frame.metadata['stride']
+        kernel.GetCurrentProcess.restype=w.HANDLE
+        user.GetGuiResources.argtypes=[w.HANDLE,w.DWORD];user.GetGuiResources.restype=w.DWORD
+        process=kernel.GetCurrentProcess();before=user.GetGuiResources(process,0)
+        # Real source pixels at 1x and 2x, with horizontal and vertical letterboxes.
+        # Repeated sizes exercise reuse; changing sizes exercise resource release.
+        for cw,ch in [(width,height),(width,height),(width+32,height),
+                      (width,height+32),(width*2,height*2),(width,height)]:
+            dc=gdi.CreateCompatibleDC(None);bits=ctypes.c_void_p()
+            info=BITMAPINFOHEADER(40,cw,-ch,1,32,0,cw*ch*4,0,0,0,0)
+            bitmap=gdi.CreateDIBSection(dc,ctypes.byref(info),0,ctypes.byref(bits),None,0)
+            if not dc or not bitmap:
+                if bitmap:gdi.DeleteObject(bitmap)
+                if dc:gdi.DeleteDC(dc)
+                raise ctypes.WinError(ctypes.get_last_error())
+            previous=gdi.SelectObject(dc,bitmap)
+            try:
+                draw(dc,frame,buffer,cw,ch);gdi.GdiFlush()
+                actual=ctypes.string_at(bits,cw*ch*4)
+                scale=min(cw//width,ch//height);dw,dh=width*scale,height*scale
+                left,top=(cw-dw)//2,(ch-dh)//2
+                for y in range(ch):
+                    for x in range(cw):
+                        offset=(y*cw+x)*4
+                        if left<=x<left+dw and top<=y<top+dh:
+                            original=((y-top)//scale)*stride+((x-left)//scale)*4
+                            expected=frame.pixels[original:original+3]
+                        else:expected=b'\0\0\0'
+                        if actual[offset:offset+3]!=expected:
+                            raise RuntimeError(f'Windows pixel blit differs at {cw}x{ch}, pixel {x},{y}')
+            finally:gdi.SelectObject(dc,previous);gdi.DeleteObject(bitmap);gdi.DeleteDC(dc)
+        release_backing()
+        after=user.GetGuiResources(process,0)
+        if after!=before:raise RuntimeError(f'Windows GDI resources leaked: {before} -> {after}')
+        print(f"Verified {width}x{height} BGRA pixels through Windows GDI, six resize/reuse draws, letterboxing and no GDI resource growth; no window opened.",flush=True)
     @WNDPROC
     def wndproc(hwnd,message,wp,lp):
+        if message==20:return 1 # WM_ERASEBKGND: the completed backing covers it.
         if message==2:state['running']=False;user.PostQuitMessage(0);return 0
         if message==5:user.InvalidateRect(hwnd,None,False);return 0
         if send_keys and message in (0x100,0x101,0x104,0x105) and state['frame'] is not None: # WM_KEY/SYSKEY DOWN/UP (opt-in)
@@ -197,37 +396,96 @@ def run(directory,allow_synthetic=False,check_frame=False,send_clicks=False,no_a
             return 0
         if message==15:
             paint=PAINTSTRUCT();hdc=user.BeginPaint(hwnd,ctypes.byref(paint));rect=w.RECT();user.GetClientRect(hwnd,ctypes.byref(rect))
-            user.FillRect(hdc,ctypes.byref(rect),black)
             frame=state['frame']
             if frame is not None:
                 draw(hdc,frame,state['buffer'],rect.right,rect.bottom)
+                if presentation is not None:
+                    metadata=dict(frame.metadata,sha256=hashlib.sha256(frame.pixels).hexdigest())
+                    identity=(metadata.get('source_epoch'),metadata.get('sha256'))
+                    if identity!=state.get('last_composed_identity'):
+                        state['pending_presentation']=(identity,dict(metadata),time.perf_counter_ns())
+            else:
+                user.FillRect(hdc,ctypes.byref(rect),black)
             user.EndPaint(hwnd,ctypes.byref(paint));return 0
         return user.DefWindowProcW(hwnd,message,wp,lp)
     instance=kernel.GetModuleHandleW(None);class_name='macrunIOSurfaceViewer'
-    cls=WNDCLASS(0,wndproc,0,0,instance,None,None,black,None,class_name)
+    cls=WNDCLASS(0,wndproc,0,0,instance,None,None,None,None,class_name)
     if not user.RegisterClassW(ctypes.byref(cls)):raise ctypes.WinError(ctypes.get_last_error())
-    reader=Reader(directory,allow_synthetic);hwnd=None;last_error=None
+    hwnd=None;last_error=None;last_title=None
+    if stream_descriptor:
+        reader=watch=StreamFrameReader(kernel,stream_descriptor,allow_synthetic,stream_via_wsl)
+    else:
+        reader=Reader(directory,allow_synthetic)
+        watch=FrameDirectoryWatch(kernel,reader.root)
+    next_poll=0.0
     print('Waiting for a valid frame; no viewer window will open before one arrives.',flush=True)
-    while state['running']:
-        try:frame=reader.poll()
-        except (OSError,ValueError) as error:
-            if str(error)!=last_error:print(str(error),file=sys.stderr,flush=True);last_error=str(error)
+    try:
+        while state['running']:
             frame=None
-        if frame is not None:
-            state['frame']=frame;state['buffer']=ctypes.create_string_buffer(frame.pixels)
-            if check_frame:check(frame,state['buffer']);return
-            m=frame.metadata;label='SYNTHETIC TEST ONLY' if m['source']=='synthetic' else pathlib.PurePosixPath(m.get('guest_executable','guest')).name
-            title=f"{'CLICKS ON - ' if send_clicks else ''}macrun: {label} | surface {m['surface_id']} | window {m['window_id']}"
-            if hwnd is None:
-                hwnd=user.CreateWindowExW(0,class_name,title,0x00cf0000,0x80000000,0x80000000,min(m['width'],1280)+16,min(m['height'],800)+39,None,None,instance,None)
-                if not hwnd:raise ctypes.WinError(ctypes.get_last_error())
-                user.ShowWindow(hwnd,4 if no_activate else 5) # SW_SHOWNOACTIVATE for a viewer beside other work.
-            user.SetWindowTextW(hwnd,title);user.InvalidateRect(hwnd,None,False)
-        msg=w.MSG()
-        while user.PeekMessageW(ctypes.byref(msg),None,0,0,1):
-            if msg.message==18:state['running']=False;break
-            user.TranslateMessage(ctypes.byref(msg));user.DispatchMessageW(ctypes.byref(msg))
-        time.sleep(1/30)
+            now=time.monotonic()
+            watch.arm(now)
+            if now>=next_poll:
+                next_poll=now+1/poll_hz
+                try:
+                    frame=reader.poll()
+                    last_error=None
+                except (OSError,ValueError) as error:
+                    if str(error)!=last_error:
+                        print(str(error),file=sys.stderr,flush=True);last_error=str(error)
+            if frame is not None:
+                state['frame']=frame
+                state['buffer']=((ctypes.c_ubyte*len(frame.pixels)).from_buffer(frame.pixels)
+                                 if isinstance(frame.pixels,bytearray) else ctypes.create_string_buffer(frame.pixels))
+                if check_frame:check(frame,state['buffer']);return
+                m=frame.metadata;label='SYNTHETIC TEST ONLY' if m['source']=='synthetic' else pathlib.PurePosixPath(m.get('guest_executable','guest')).name
+                title=f"{'CLICKS ON - ' if send_clicks else ''}macrun: {label} | surface {m['surface_id']} | window {m['window_id']}"
+                if hwnd is None:
+                    hwnd=user.CreateWindowExW(0,class_name,title,0x00cf0000,0x80000000,0x80000000,min(m['width'],1280)+16,min(m['height'],800)+39,None,None,instance,None)
+                    if not hwnd:raise ctypes.WinError(ctypes.get_last_error())
+                    user.ShowWindow(hwnd,4 if no_activate else 5) # SW_SHOWNOACTIVATE for a viewer beside other work.
+                    last_title=title
+                if title!=last_title:
+                    user.SetWindowTextW(hwnd,title);last_title=title
+                user.InvalidateRect(hwnd,None,False)
+            msg=w.MSG()
+            while user.PeekMessageW(ctypes.byref(msg),None,0,0,1):
+                if msg.message==18:state['running']=False;break
+                user.TranslateMessage(ctypes.byref(msg));user.DispatchMessageW(ctypes.byref(msg))
+            pending=state.pop('pending_presentation',None)
+            if pending is not None:
+                identity,metadata,drawn=pending
+                gdi.GdiFlush()
+                status=compositor_flush()
+                completed=time.perf_counter_ns()
+                if status:raise RuntimeError(f'Windows DwmFlush failed: {status:#x}')
+                # A real GDI draw followed by DWM's composition barrier. This
+                # records distinct pixels; it does not claim physical scanout.
+                receipt=dict(kind='windows-gdi-dwm-flush',pid=os.getpid(),
+                    sequence=metadata.get('sequence'),sha256=metadata.get('sha256'),
+                    source_epoch=metadata.get('source_epoch'),source_commit=metadata.get('source_commit'),
+                    source_epoch_verified=metadata.get('source_epoch_verified'),
+                    drawn_qpc_ns=drawn,composition_barrier_return_qpc_ns=completed,
+                    physical_scanout_verified=False)
+                presentation.write(json.dumps(receipt)+'\n');presentation.flush()
+                state['last_composed_identity']=identity
+            if state['running']:
+                # Wake on either a Windows message or a frame publish.
+                # Keep periodic polls for shared paths without notifications.
+                remaining=max(0,next_poll-time.monotonic())
+                timeout_ms=int(remaining*1000+.999)
+                ready=wait_messages(int(watch.handles is not None),watch.handles,timeout_ms,0x04ff,0x0004)
+                if ready==0xffffffff:
+                    error=ctypes.get_last_error()
+                    if stream_descriptor or watch.handles is None:raise ctypes.WinError(error)
+                    watch.close()
+                    next_poll=0.0
+                elif ready==0 and watch.handles is not None:
+                    watch.rearm()
+                    next_poll=0.0
+    finally:
+        watch.close()
+        release_backing()
+        if presentation is not None:presentation.close()
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--directory',required=True);parser.add_argument('--allow-synthetic',action='store_true');parser.add_argument('--send-clicks',action='store_true',help='write mouse button changes to <directory>/input for the runtime; off by default');parser.add_argument('--check-frame',action='store_true',help='verify GDI pixel blit without opening a window, then exit')
@@ -235,4 +493,8 @@ if __name__=='__main__':
     parser.add_argument('--send-keys',action='store_true',help='write key changes to <directory>/input for the runtime; off by default')
     parser.add_argument('--input-directory',help='exact source runtime MACRUN_INPUT_DIR folder; default <directory>/input; does not enable input')
     parser.add_argument('--input-follows-run',action='store_true',help='send input to the run the frame came from, by the follower; nothing is sent when that cannot be confirmed. Does not enable input')
-    args=parser.parse_args();run(args.directory,args.allow_synthetic,args.check_frame,args.send_clicks,args.no_activate,args.send_keys,args.input_directory,args.input_follows_run)
+    parser.add_argument('--poll-hz',type=int,choices=(30,60,120),default=30,help='fallback directory polling rate when a frame notification is missed')
+    parser.add_argument('--stream-descriptor',help='read live frames from a companion stream.json instead of frame files')
+    parser.add_argument('--presentation-log',help='record distinct GDI draws after DwmFlush; does not measure physical scanout')
+    parser.add_argument('--stream-via-wsl',action='store_true',help='receive the authenticated stream through wsl.exe binary pipes')
+    args=parser.parse_args();run(args.directory,args.allow_synthetic,args.check_frame,args.send_clicks,args.no_activate,args.send_keys,args.input_directory,args.input_follows_run,args.poll_hz,args.stream_descriptor,args.presentation_log,args.stream_via_wsl)

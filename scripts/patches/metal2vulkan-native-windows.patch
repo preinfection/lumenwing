@@ -1,0 +1,454 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 4b235c7..29aa80b 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -2340,6 +2340,7 @@ impl Pages {
+     /// last holder lets go of them, then. Pages bound in a guest RAM's chunk (`host_ram.rs`) free
+     /// no memory of their own, whatever the chunk's import: at once.
+     fn after_free(&self, after: Box<dyn Send>) {
++        #[cfg(unix)]
+         let placement = &self.memory.placement;
+         #[cfg(unix)]
+         if let Some(imports) = placement
+@@ -4524,7 +4525,7 @@ impl Buffer {
+     /// (`exported_memory.rs`), which work of another API's may write.
+     pub(super) fn gpu_bytes_ordered(&self) -> bool {
+         let own = self.storage_mode() == StorageMode::Private || self.mirror().is_some();
+-        own && !self.s().handed_out.load(Ordering::Acquire) && self.exported().is_none()
++        own && !self.s().handed_out.load(Ordering::Acquire) && !self.is_exported()
+     }
+ 
+     /// [`Buffer::at`] for `reason`, which a no-copy buffer's import counts its read apart for
+@@ -5982,3 +5983,17 @@ fn held_hook() {
+         hook();
+     }
+ }
++
++impl Buffer {
++    /// Whether this buffer's allocation was exported by the runtime.
++    pub(crate) fn is_exported(&self) -> bool {
++        #[cfg(unix)]
++        {
++            self.exported().is_some()
++        }
++        #[cfg(not(unix))]
++        {
++            false
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+index 65d3cfc..a1f5804 100644
+--- a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+@@ -1133,6 +1133,11 @@ impl Device {
+                 (buffer, memory, again)
+             }
+         };
++        #[cfg(not(unix))]
++        debug_assert!(
++            again.is_none(),
++            "non-Unix imports retain no descriptor residency"
++        );
+         let (address, reserved) = match self.place_window(placement, &window, length) {
+             Ok(held) => held,
+             Err(error) => {
+@@ -2083,7 +2088,7 @@ impl Device {
+         _window: &ImportWindow,
+         source: Source,
+         _class: MemoryClass,
+-        _keep: bool,
++        _keep: (bool, bool),
+     ) -> Result<(HostBuffer, Placement, Option<std::convert::Infallible>), Error> {
+         match source {}
+     }
+diff --git a/crates/metal2vulkan-runtime/src/dma_buf_portable.rs b/crates/metal2vulkan-runtime/src/dma_buf_portable.rs
+new file mode 100644
+index 0000000..1a0776b
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/dma_buf_portable.rs
+@@ -0,0 +1,229 @@
++//! Request metadata shared with host-RAM planning on non-Unix systems.
++//! There is no dma-buf import/export backend here. Public descriptor-taking
++//! APIs remain Unix-only, and the host-RAM planner takes its ordinary copy path.
++use ash::vk;
++use std::fs::File as OwnedFd;
++use std::ptr::NonNull;
++use std::sync::Arc;
++const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
++pub type DmaBufSource =
++    Arc<dyn Fn(DmaBufRequest) -> std::io::Result<Vec<DmaBufChunk>> + Send + Sync + 'static>;
++
++/// What a [`DmaBufSource`] is asked for: `length` bytes of host pages from `start`, both multiples
++/// of the host page, to be returned as chunks split only at multiples of `granule` from `start`,
++/// each at an offset in its file that is a multiple of `alignment`, pieces of shared files only
++/// where `shared_files` says so.
++///
++/// A buffer's or heap's request is the caller's range rounded out to the host page, whatever the
++/// device's import alignment for host pointers (a dma-buf has none). A texture's starts at the page
++/// its texels start in and runs through the pages its image's memory covers, inside an import's
++/// pages; its `granule` is its `length`, and the image is bound to its one chunk's import alone.
++///
++/// One chunk holds the `length` bytes, or them rounded up to `granule`. Several hold exactly that
++/// rounding (Vulkan binds a sparse buffer's memory in whole granules,
++/// `VUID-VkSparseMemoryBind-resourceOffset-09491`): the last chunk's pages past `length` are
++/// padding, which the buffer's bytes never reach and the GPU reaches only through an access past
++/// the buffer's pages. Pad with a scratch page of the caller's own, repeated, not pages of other
++/// memory. Chunks that total otherwise are refused (`Invalid`, `Problem::DmaBuf`).
++#[non_exhaustive]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DmaBufRequest {
++    /// The first byte of the first page.
++    pub start: NonNull<u8>,
++    /// The bytes of the pages.
++    pub length: u64,
++    /// The multiple of which every boundary between two chunks lies from `start`: the alignment
++    /// of a sparse buffer made for dma-bufs, where the device binds one in several chunks
++    /// (a multiple of the host page); `length` where it does not, so that exactly one chunk is
++    /// taken.
++    pub granule: u64,
++    /// The multiple of which every chunk's offset in its file is: the host page, or the memory
++    /// alignment of the buffer bound there where that is larger (Vulkan binds memory only at a
++    /// multiple of it, `VUID-vkBindBufferMemory-memoryOffset-01036`), or the `granule` where the
++    /// request may be answered in several chunks (each binds a sparse buffer's memory at its
++    /// offset, `VUID-VkSparseMemoryBind-memory-01096`). A power of two. A chunk at another offset
++    /// is refused (`Invalid`, `Problem::DmaBuf`).
++    pub alignment: u64,
++    /// Whether the chunks may be pieces of files the source shares, or lie at an offset in their
++    /// file: a no-copy buffer's, heap's or rebind's pages. Where `false` each chunk must be a
++    /// dma-buf of its own at offset 0, the runtime the only holder of its `Arc` once the source
++    /// returns (a texture's image's dedicated import, a guest RAM's chunk or a use's probe of
++    /// one, `HostRam::with_dma_buf`); another answer is refused as the source's failure is there.
++    pub shared_files: bool,
++}
++
++// SAFETY: a request is an address and two lengths, plain data: nothing is reached through the
++// address by having the request.
++unsafe impl Send for DmaBufRequest {}
++// SAFETY: as above.
++unsafe impl Sync for DmaBufRequest {}
++
++/// A runtime extension (Metal has none): makes one dma-buf of a list of runs of a guest RAM's
++/// host pages, for a copy by runs over them
++/// ([`HostRam::with_dma_buf_of_runs`](crate::HostRam::with_dma_buf_of_runs)); on Linux, udmabuf's
++/// `UDMABUF_CREATE_LIST`.
++///
++/// Each request of the list is whole host pages ([`DmaBufRequest`]: `start` and `length`
++/// multiples of the host page, its `granule` its `length`); the requests are by start and share
++/// no page, each inside one chunk of the RAM (they may lie in several chunks, and in several of
++/// its ranges), and at most as many as the RAM was given. It returns
++/// one [`DmaBufChunk`]: a dma-buf of its own (each request's `shared_files` is `false`) whose
++/// bytes are the requests' pages one after another, in order, its `length` their total. The
++/// descriptor is the runtime's from then on: Vulkan's once imported, closed otherwise. An `Err`,
++/// or a chunk of another length, a piece of a shared file or at an offset, or no dma-buf, leaves
++/// the copy to what it takes without the source.
++pub type DmaBufRunsSource =
++    Arc<dyn Fn(&[DmaBufRequest]) -> std::io::Result<DmaBufChunk> + Send + Sync + 'static>;
++
++/// One chunk of a [`DmaBufSource`]'s answer (a runtime extension: Metal has none): the bytes
++/// `offset..offset + length` of the dma-buf `file`, which are the requested pages from where the
++/// chunks before it end.
++///
++/// A dma-buf of its own is `file: Arc::new(fd), offset: 0`, imported alone, as its own memory. A
++/// piece of a file the source shares is the same `Arc` (a clone of it) in each chunk over that
++/// file: the runtime knows a file by its `Arc`'s identity alone (never by the descriptor's number
++/// or the file's inode), imports a duplicate of its descriptor once on each device, as one
++/// `VkDeviceMemory` of the whole dma-buf, dedicated to nothing, and binds every buffer over its
++/// pieces at their offsets in that import ([`DmaBufSource`]).
++#[derive(Clone, Debug)]
++pub struct DmaBufChunk {
++    /// The dma-buf the chunk lies in.
++    pub file: Arc<OwnedFd>,
++    /// Where the chunk starts in the dma-buf: a multiple of the request's `alignment`, and 0 for
++    /// a dma-buf of its own.
++    pub offset: u64,
++    /// The bytes of the chunk, a multiple of the host page, within the dma-buf from `offset`.
++    pub length: u64,
++}
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(super) enum ModifierMemory {
++    DmaBuf,
++    Host,
++    Own,
++    Exported(vk::ExternalMemoryHandleTypeFlags),
++}
++
++impl std::fmt::Debug for ModifierMemory {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            ModifierMemory::DmaBuf => f.write_str("DmaBuf"),
++            ModifierMemory::Host => f.write_str("Host"),
++            ModifierMemory::Own => f.write_str("Own"),
++            ModifierMemory::Exported(handle) => write!(f, "Exported({:#x})", handle.as_raw()),
++        }
++    }
++}
++
++impl ModifierMemory {
++    /// The external memory handle type the image is made for; none for the runtime's own memory
++    /// of no export.
++    pub(super) fn handle_type(self) -> Option<vk::ExternalMemoryHandleTypeFlags> {
++        match self {
++            ModifierMemory::DmaBuf => Some(DMA_BUF),
++            ModifierMemory::Host => Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
++            ModifierMemory::Own => None,
++            ModifierMemory::Exported(handle) => Some(handle),
++        }
++    }
++
++    /// The memory, in words.
++    pub(super) fn words(self) -> &'static str {
++        match self {
++            ModifierMemory::DmaBuf => "dma-bufs",
++            ModifierMemory::Host => "host allocations",
++            ModifierMemory::Own => "the runtime's own memory",
++            ModifierMemory::Exported(DMA_BUF) => "the runtime's memory exported as dma-bufs",
++            ModifierMemory::Exported(_) => {
++                "the runtime's memory exported as opaque file descriptors"
++            }
++        }
++    }
++
++    /// The external memory features the image's handle type must have
++    /// (`VkExternalImageFormatProperties`): exportable for memory the runtime exports, importable
++    /// for an import.
++    pub(super) fn needs(self) -> vk::ExternalMemoryFeatureFlags {
++        match self {
++            ModifierMemory::Exported(_) => vk::ExternalMemoryFeatureFlags::EXPORTABLE,
++            ModifierMemory::DmaBuf | ModifierMemory::Host | ModifierMemory::Own => {
++                vk::ExternalMemoryFeatureFlags::IMPORTABLE
++            }
++        }
++    }
++
++    /// Whether the image is bound at an offset of memory it shares, which a handle type that
++    /// takes only a dedicated allocation (`VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT`) does
++    /// not: host allocations (a buffer's import) and the runtime's exported blocks; a dma-buf of
++    /// the image's own pages is its dedicated import.
++    pub(super) fn shared_memory(self) -> bool {
++        match self {
++            ModifierMemory::Host | ModifierMemory::Exported(_) => true,
++            ModifierMemory::DmaBuf | ModifierMemory::Own => false,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum DmaBufRefusal {
++    Image,
++    Pitch,
++    Pages,
++    Source,
++    Import,
++}
++
++impl crate::Device {
++    pub(super) fn makes_modifier_images(&self) -> bool {
++        false
++    }
++    pub(super) fn modifier_features(
++        &self,
++        _format: metal2vulkan::vk::Format,
++    ) -> metal2vulkan::vk::FormatFeatureFlags2 {
++        metal2vulkan::vk::FormatFeatureFlags2::empty()
++    }
++    pub(super) fn foreign_acquirer(&self) -> u32 {
++        vk::QUEUE_FAMILY_IGNORED
++    }
++    pub(super) fn dma_buf_unmade(
++        &self,
++        _plan: &crate::image_plan::ImagePlan,
++        _facts: &crate::image_plan::ImageFacts<'_>,
++    ) -> Result<Result<(u64, Vec<vk::Format>), (DmaBufRefusal, String)>, crate::Error> {
++        Ok(Err((
++            DmaBufRefusal::Image,
++            "dma-buf images are unavailable on this platform".to_owned(),
++        )))
++    }
++    /// No source is called: dma-buf imports have no backend on this platform.
++    pub(super) unsafe fn ram_span_as_dma_buf(
++        &self,
++        _importer: &crate::host_memory::Importer,
++        _span: std::ops::Range<u64>,
++        _source: &DmaBufSource,
++        _sole: bool,
++    ) -> Result<(vk::Buffer, crate::memory::Placement), crate::Error> {
++        Err(crate::host_memory::not_importable())
++    }
++    /// No source is called and no import is made.
++    pub(super) unsafe fn ram_takes_dma_bufs(
++        &self,
++        _importer: &crate::host_memory::Importer,
++        _page: std::ops::Range<u64>,
++        _source: &DmaBufSource,
++    ) -> bool {
++        false
++    }
++    /// No source is called: dma-buf imports have no backend on this platform.
++    pub(super) unsafe fn ram_runs_as_dma_buf(
++        &self,
++        _importer: &crate::host_memory::Importer,
++        _runs: &[std::ops::Range<u64>],
++        _source: &DmaBufRunsSource,
++    ) -> Result<(vk::Buffer, crate::memory::Placement), crate::Error> {
++        Err(crate::host_memory::not_importable())
++    }
++    pub(crate) fn imports_shared_host_pointers_now(&self) -> Result<bool, crate::Error> {
++        Err(crate::host_memory::not_importable())
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/host_ram.rs b/crates/metal2vulkan-runtime/src/host_ram.rs
+index cccf92a..28b04c1 100644
+--- a/crates/metal2vulkan-runtime/src/host_ram.rs
++++ b/crates/metal2vulkan-runtime/src/host_ram.rs
+@@ -306,6 +306,7 @@ impl HostRam {
+     /// (the device's, or one making an object over it), with no lock of the runtime's held, and
+     /// is kept with each import it made until that import is freed. A source that fails, or
+     /// answers otherwise, leaves the chunk to its pointer. No Metal counterpart.
++    #[cfg(unix)]
+     pub fn with_dma_buf(mut self, source: DmaBufSource) -> HostRam {
+         self.dma_buf = Some(source);
+         self
+@@ -354,6 +355,7 @@ impl HostRam {
+     /// the RAM's pointer) it is never called. No Metal counterpart.
+     ///
+     /// [`BlitCommandEncoder::copy_from_host_ram`]: crate::BlitCommandEncoder::copy_from_host_ram
++    #[cfg(unix)]
+     pub fn with_dma_buf_of_runs(mut self, source: DmaBufRunsSource, most_runs: usize) -> HostRam {
+         self.dma_buf_runs = Some((source, most_runs.max(1)));
+         self
+diff --git a/crates/metal2vulkan-runtime/src/host_residency_portable.rs b/crates/metal2vulkan-runtime/src/host_residency_portable.rs
+new file mode 100644
+index 0000000..4170adf
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/host_residency_portable.rs
+@@ -0,0 +1,5 @@
++//! The bounded idle windows shared by host-RAM planning.
++use std::time::Duration;
++pub(super) const TICK: Duration = Duration::from_millis(500);
++pub(super) const IDLE: Duration = Duration::from_secs(2);
++pub(super) const IDLE_MOST: Duration = Duration::from_secs(64);
+diff --git a/crates/metal2vulkan-runtime/src/in_place_check.rs b/crates/metal2vulkan-runtime/src/in_place_check.rs
+index ec7e810..18b327a 100644
+--- a/crates/metal2vulkan-runtime/src/in_place_check.rs
++++ b/crates/metal2vulkan-runtime/src/in_place_check.rs
+@@ -182,19 +182,24 @@ use crate::check_draw::CheckDraw;
+ use crate::device::holds::Holder;
+ use crate::device::lock;
+ use crate::exit_guard;
++#[cfg(unix)]
+ use crate::host_memory::HostMemory;
+ use crate::in_place::{
+     encode, mark_checking, record_name, verdict_index, Access, Padding, PagesClass, RowEnds,
+     Verdict,
+ };
+ use crate::linear_plan::BufferLayout;
+-use crate::memory::{BoundMemory, Holds, NoImage};
++#[cfg(unix)]
++use crate::memory::NoImage;
++use crate::memory::{BoundMemory, Holds};
+ use crate::values::ResourceOptions;
+ use crate::{
+-    AddressPlacement, Buffer, BufferContents, BufferDescriptor, ClearColor, CommandQueue, Device,
+-    InPlaceRefusal, LoadAction, RenderPassDescriptor, StoreAction, Texture, TextureDescriptor,
+-    TexturePlacement, TextureShadowReason,
++    AddressPlacement, Buffer, ClearColor, CommandQueue, Device, InPlaceRefusal, LoadAction,
++    RenderPassDescriptor, StoreAction, Texture, TextureDescriptor, TexturePlacement,
++    TextureShadowReason,
+ };
++#[cfg(unix)]
++use crate::{BufferContents, BufferDescriptor};
+ use metal2vulkan::bind::ShadowTexelView;
+ use metal2vulkan::device::HostPageTexturePolicy;
+ use metal2vulkan::metal::{PixelFormat, TextureUsage};
+@@ -1473,6 +1478,7 @@ impl ClassPages {
+ /// allocation, to which no image is bound. A dma-buf's dedicated allocation is taken: its
+ /// textures' images are bound to a dedicated import of its own dma-buf, as the product's are
+ /// wherever no image binds in the memory (`texture.rs`'s `exported_dma_buf_alias`).
++#[cfg(unix)]
+ fn exported_pages(
+     device: &Device,
+     export: MemoryExport,
+@@ -2192,3 +2198,15 @@ fn host_page() -> u64 {
+     }
+     4096
+ }
++
++/// File-descriptor memory exports have no backend on non-Unix systems.
++#[cfg(not(unix))]
++fn exported_pages(
++    _device: &Device,
++    _export: MemoryExport,
++    _length: u64,
++) -> Result<ClassPages, Unmade> {
++    Err(Unmade::lasting(
++        "file-descriptor memory export is unavailable on this platform",
++    ))
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 645c0cd..cc2fe39 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -83,9 +83,12 @@ mod derived;
+ mod descriptor_arena;
+ mod detach;
+ mod device;
+-#[cfg(unix)]
+ mod dirty_pages;
+ mod dispatch_execute;
++#[cfg(unix)]
++mod dma_buf;
++#[cfg(not(unix))]
++#[path = "dma_buf_portable.rs"]
+ mod dma_buf;
+ mod draw_source;
+ mod driver_defects;
+@@ -144,6 +147,9 @@ mod host_memory;
+ mod host_ram;
+ #[cfg(unix)]
+ mod host_residency;
++#[cfg(not(unix))]
++#[path = "host_residency_portable.rs"]
++mod host_residency;
+ #[cfg(unix)]
+ mod host_shared_pointers;
+ mod idle_sweep;
+diff --git a/crates/metal2vulkan-runtime/src/managed_sync.rs b/crates/metal2vulkan-runtime/src/managed_sync.rs
+index 4c9634e..ed4282d 100644
+--- a/crates/metal2vulkan-runtime/src/managed_sync.rs
++++ b/crates/metal2vulkan-runtime/src/managed_sync.rs
+@@ -160,7 +160,7 @@ impl SyncCopy {
+     /// tracked buffer whose memory is not exported. Its `VkBuffer`'s handing out is read as each
+     /// copy is decided.
+     pub(super) fn writes_known(&self) -> bool {
+-        self.buffer.identity().tracked && self.buffer.exported().is_none()
++        self.buffer.identity().tracked && !self.buffer.is_exported()
+     }
+ 
+     /// Its buffer's key.
+diff --git a/crates/metal2vulkan-runtime/src/rebind.rs b/crates/metal2vulkan-runtime/src/rebind.rs
+index 731850f..b6549d3 100644
+--- a/crates/metal2vulkan-runtime/src/rebind.rs
++++ b/crates/metal2vulkan-runtime/src/rebind.rs
+@@ -793,6 +793,9 @@ pub(super) enum ImportHold {
+ impl ImportHold {
+     /// Held weakly from now on.
+     fn wait(&mut self) {
++        #[cfg(not(unix))]
++        match *self {}
++        #[cfg(unix)]
+         match self {
+             #[cfg(unix)]
+             ImportHold::Held(held) => *self = ImportHold::Waiting(Arc::downgrade(held)),
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 899b85a..e9a6917 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -188,7 +188,6 @@ mod lazy_shadow;
+ pub(super) mod linear_alignment;
+ mod red_held_alpha;
+ pub(super) mod requirements;
+-#[cfg(unix)]
+ mod rotation;
+ mod route;
+ mod shared;

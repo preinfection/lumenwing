@@ -1,0 +1,10 @@
+--- a/qemu/exec.c
++++ b/qemu/exec.c
+@@ -1287,6 +1287,7 @@ RAMBlock *qemu_ram_block_from_host(struct uc_struct *uc, void *ptr,
+     return NULL;
+ 
+ found:
++    uc->ram_list.mru_block = block;
+     *offset = (host - block->host);
+     if (round_offset) {
+         *offset &= TARGET_PAGE_MASK;

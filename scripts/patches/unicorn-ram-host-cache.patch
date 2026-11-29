@@ -1,0 +1,49 @@
+--- a/include/qemu.h
++++ b/include/qemu.h
+@@ -43,6 +43,7 @@
+ typedef struct RAMList {
+     bool freed;
+     RAMBlock *mru_block;
++    RAMBlock *host_blocks[256];
+     RAMBlock *last_block;
+     ram_addr_t macrun_next_offset; /* macrun: see find_ram_offset. */
+     QLIST_HEAD(, RAMBlock) blocks;
+--- a/qemu/exec.c
++++ b/qemu/exec.c
+@@ -1109,6 +1109,7 @@
+         uc->ram_list.last_block = new_block;
+     }
+     uc->ram_list.mru_block = NULL;
++    memset(uc->ram_list.host_blocks, 0, sizeof(uc->ram_list.host_blocks));
+ 
+     /* Write list before version */
+     //smp_wmb();
+@@ -1184,6 +1185,7 @@
+ 
+     QLIST_REMOVE_RCU(block, next);
+     uc->ram_list.mru_block = NULL;
++    memset(uc->ram_list.host_blocks, 0, sizeof(uc->ram_list.host_blocks));
+     uc->ram_list.freed = true;
+     uc->ram_list.last_block = NULL;
+     /* Write list before version */
+@@ -1271,6 +1273,12 @@
+         goto found;
+     }
+ 
++    unsigned host_slot = (((uintptr_t)host >> 12) ^ ((uintptr_t)host >> 20) ^ ((uintptr_t)host >> 28)) & 255;
++    block = uc->ram_list.host_blocks[host_slot];
++    if (block && block->host && host - block->host < block->max_length) {
++        goto found;
++    }
++
+     RAMBLOCK_FOREACH(block) {
+         /* This case append when the block is not mapped. */
+         if (block->host == NULL) {
+@@ -1284,6 +1292,7 @@
+     return NULL;
+ 
+ found:
++    uc->ram_list.host_blocks[(((uintptr_t)host >> 12) ^ ((uintptr_t)host >> 20) ^ ((uintptr_t)host >> 28)) & 255] = block;
+     uc->ram_list.mru_block = block;
+     *offset = (host - block->host);
+     if (round_offset) {

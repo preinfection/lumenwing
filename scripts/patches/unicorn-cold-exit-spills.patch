@@ -1,0 +1,145 @@
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -2330,6 +2330,24 @@
+ /* Liveness analysis : update the opc_arg_life array to tell if a
+    given input arguments is dead. Instructions updating dead
+    temporaries are removed. */
++
++/* The fast branch never calls C; the exceptional branch cannot return.
++ * Indirect globals and delay slots keep the ordinary implementation. */
++static bool macrun_cold_exit_call(TCGContext *s, TCGOp *op)
++{
++#if defined(MACRUN_COLD_EXIT_BUILD) && defined(__x86_64__) && TCG_TARGET_REG_BITS == 64
++    const char *enabled = getenv("MACRUN_COLD_EXIT_TEST");
++    int outputs = TCGOP_CALLO(op), inputs = TCGOP_CALLI(op);
++    return s->uc->arch == UC_ARCH_ARM64 && s->nb_indirects == 0 &&
++           s->delay_slot_flag == NULL && outputs == 0 && inputs == 2 &&
++           (void *)(intptr_t)op->args[outputs + inputs] == (void *)HELPER(check_exit_request) &&
++           enabled && strcmp(enabled, "1") == 0;
++#else
++    (void)s; (void)op;
++    return false;
++#endif
++}
++
+ static void liveness_pass_1(TCGContext *s)
+ {
+     int nb_globals = s->nb_globals;
+@@ -2360,6 +2378,7 @@
+             {
+                 int call_flags;
+                 int nb_call_regs;
++                bool cold_exit = macrun_cold_exit_call(s, op);
+ 
+                 nb_oargs = TCGOP_CALLO(op);
+                 nb_iargs = TCGOP_CALLI(op);
+@@ -2393,7 +2412,17 @@
+                     op->output_pref[i] = 0;
+                 }
+ 
+-                if (!(call_flags & (TCG_CALL_NO_WRITE_GLOBALS |
++                if (cold_exit) {
++                    /* The cold branch still observes every architectural value,
++                     * without requiring a store on the continuing branch. */
++                    for (i = 0; i < nb_globals; i++) {
++                        int state = s->temps[i].state;
++                        s->temps[i].state &= ~TS_DEAD;
++                        if (state & TS_DEAD) {
++                            la_reset_pref(s, &s->temps[i]);
++                        }
++                    }
++                } else if (!(call_flags & (TCG_CALL_NO_WRITE_GLOBALS |
+                                     TCG_CALL_NO_READ_GLOBALS))) {
+                     la_global_kill(s, nb_globals);
+                 } else if (!(call_flags & TCG_CALL_NO_READ_GLOBALS)) {
+@@ -2408,8 +2437,8 @@
+                     }
+                 }
+ 
+-                /* For all live registers, remove call-clobbered prefs.  */
+-                la_cross_call(s, nb_temps);
++                /* The continuing cold-exit path clobbers no registers. */
++                if (!cold_exit) { la_cross_call(s, nb_temps); }
+ 
+                 nb_call_regs = ARRAY_SIZE(tcg_target_call_iarg_regs);
+ 
+@@ -3571,6 +3600,47 @@
+     tcg_insn_unit *func_addr;
+     int allocate_args;
+     TCGRegSet allocated_regs;
++
++
++#if defined(MACRUN_COLD_EXIT_BUILD) && defined(__x86_64__) && TCG_TARGET_REG_BITS == 64
++    if (macrun_cold_exit_call(s, op)) {
++        TCGTemp saved_temps[TCG_MAX_TEMPS];
++        TCGTemp *saved_regs[TCG_TARGET_NB_REGS];
++        intptr_t saved_frame = s->current_frame_offset;
++        TCGOp cold = *op;
++        memcpy(saved_temps, s->temps, s->nb_temps * sizeof(TCGTemp));
++        memcpy(saved_regs, s->reg_to_temp, sizeof(saved_regs));
++
++        /* RAX can contain a live guest value. Preserve it on both branches;
++         * pop does not alter the test's host flags. No guest register spills
++         * or argument-register assignments occur on the continuing branch. */
++        tcg_out_push(s, TCG_REG_RAX);
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_RAX,
++                     (uintptr_t)&cpu_neg(s->uc->cpu)->icount_decr.u32);
++        tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_RAX, TCG_REG_RAX, 0);
++        tcg_out_modrm(s, OPC_TESTL, TCG_REG_RAX, TCG_REG_RAX);
++        tcg_out_pop(s, TCG_REG_RAX);
++        tcg_out8(s, 0x0f); tcg_out8(s, 0x89); /* jns continuing branch */
++        tcg_insn_unit *skip = s->code_ptr;
++        tcg_out32(s, 0);
++
++        /* Use the ordinary allocator to flush the precise architectural
++         * values on this path only. Its forced exit cannot fall through. */
++        cold.args[nb_oargs + nb_iargs] = (TCGArg)(intptr_t)HELPER(check_exit_request_cold);
++        tcg_reg_alloc_call(s, &cold);
++        tcg_out8(s, 0x0f); tcg_out8(s, 0x0b); /* unreachable: ud2 */
++        int32_t displacement = s->code_ptr - (skip + 4);
++        memcpy(skip, &displacement, sizeof(displacement));
++
++        memcpy(s->temps, saved_temps, s->nb_temps * sizeof(TCGTemp));
++        memcpy(s->reg_to_temp, saved_regs, sizeof(saved_regs));
++        s->current_frame_offset = saved_frame;
++        for (i = 0; i < nb_iargs; i++) {
++            if (IS_DEAD_ARG(i)) { temp_dead(s, arg_temp(op->args[i])); }
++        }
++        return;
++    }
++#endif
+ 
+     func_addr = (tcg_insn_unit *)(intptr_t)op->args[nb_oargs + nb_iargs];
+     flags = op->args[nb_oargs + nb_iargs + 1];
+--- a/qemu/accel/tcg/tcg-runtime.h
++++ b/qemu/accel/tcg/tcg-runtime.h
+@@ -260,4 +260,6 @@
+ 
+ DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ 
++DEF_HELPER_FLAGS_2(check_exit_request_cold, TCG_CALL_NO_WRITE_GLOBALS, void, ptr, i32)
++
+ DEF_HELPER_FLAGS_2(check_exit_request, TCG_CALL_NO_WRITE_GLOBALS, void, ptr, i32)
+\ No newline at end of file
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -165,6 +165,19 @@
+     cpu_loop_exit_atomic(env_cpu(env), GETPC());
+ }
+ 
++void HELPER(check_exit_request_cold)(void *p, uint32_t in_delay_slot) {
++    uc_engine *uc = p;
++    (void)in_delay_slot;
++    if (uc->nested_level == 1) { tb_exec_unlock(uc); }
++    uc->cpu->tcg_exit_req = 0;
++    if (uc->skip_sync_pc_on_exit) {
++        uc->skip_sync_pc_on_exit = false;
++        cpu_loop_exit(uc->cpu);
++    } else {
++        cpu_loop_exit_restore(uc->cpu, GETPC());
++    }
++}
++
+ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+     uc_engine *uc = p;
+ 

@@ -1,0 +1,143 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -381,6 +381,8 @@
+     bool macrun_hook_cache_enabled;
+     bool macrun_incremental_map;
+     bool macrun_jump_page_hash;
++    bool macrun_forward_trace;
++    uint64_t macrun_forward_trace_sites;
+     uc_cb_hookcode_t macrun_quantum_callback;
+     void *macrun_quantum_opaque;
+     uint32_t macrun_quantum_countdown;
+--- a/uc.c
++++ b/uc.c
+@@ -322,6 +322,8 @@
+         uc->alloc_hint = 16;
+         uc->errnum = UC_ERR_OK;
+         uc->arch = arch;
++        const char *forward_trace = getenv("MACRUN_TCG_FORWARD_TRACE");
++        uc->macrun_forward_trace = arch == UC_ARCH_ARM64 && forward_trace && !strcmp(forward_trace, "1");
+         const char *jump_page_hash = getenv("MACRUN_TB_PAGE_HASH");
+         uc->macrun_jump_page_hash = arch == UC_ARCH_ARM64 && jump_page_hash && !strcmp(jump_page_hash, "1");
+         const char *host_cache = getenv("MACRUN_RAM_HOST_CACHE");
+@@ -3297,3 +3299,10 @@
+                                                     uc->macrun_quantum_opaque));
+     }
+ }
++
++/* Translation sites, not frames, instructions executed, or FPS. */
++UNICORN_EXPORT uint64_t uc_macrun_forward_trace_sites(uc_engine *uc);
++UNICORN_EXPORT uint64_t uc_macrun_forward_trace_sites(uc_engine *uc)
++{
++    return uc ? uc->macrun_forward_trace_sites : 0;
++}
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -1302,6 +1302,34 @@
+  * | sf | 0 1 1 0 1 0 | op |         imm19       |   Rt   |
+  * +----+-------------+----+---------------------+--------+
+  */
++/* Optional fall-through trace formation. All original instructions retain
++ * their normal TCG lowering, memory checks and instruction-start metadata.
++ * A taken side exit uses the normal target lookup; no runtime behavior or
++ * conditional outcome is guessed. Block/edge/count observers keep original
++ * basic-block boundaries. Backward branches and debug stepping stay original.
++ */
++static bool macrun_forward_trace_candidate(DisasContext *s, uint64_t target)
++{
++    uc_engine *uc = s->uc;
++    if (!uc->macrun_forward_trace || target <= s->base.pc_next ||
++        s->base.num_insns >= 64 || s->base.singlestep_enabled || s->ss_active ||
++        (tb_cflags(s->base.tb) & CF_LAST_IO) || uc->count_hook ||
++        HOOK_EXISTS(uc, UC_HOOK_BLOCK) || HOOK_EXISTS(uc, UC_HOOK_EDGE_GENERATED)) {
++        return false;
++    }
++    uc->macrun_forward_trace_sites++;
++    return true;
++}
++
++static void macrun_forward_trace_side_exit(DisasContext *s, uint64_t target)
++{
++    /* Indirect lookup leaves the two fixed chaining slots available for the
++     * eventual trace terminator, regardless of how many side exits it has. */
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++    gen_a64_set_pc_im(tcg_ctx, target);
++    tcg_gen_lookup_and_goto_ptr(tcg_ctx);
++}
++
+ static void disas_comp_b_imm(DisasContext *s, uint32_t insn)
+ {
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+@@ -1319,12 +1347,18 @@
+     label_match = gen_new_label(tcg_ctx);
+ 
+     reset_btype(s);
+-    tcg_gen_brcondi_i64(tcg_ctx, op ? TCG_COND_NE : TCG_COND_EQ,
+-                        tcg_cmp, 0, label_match);
+-
+-    gen_goto_tb(s, 0, s->base.pc_next);
+-    gen_set_label(tcg_ctx, label_match);
+-    gen_goto_tb(s, 1, addr);
++    if (macrun_forward_trace_candidate(s, addr)) {
++        tcg_gen_brcondi_i64(tcg_ctx, op ? TCG_COND_EQ : TCG_COND_NE,
++                            tcg_cmp, 0, label_match);
++        macrun_forward_trace_side_exit(s, addr);
++        gen_set_label(tcg_ctx, label_match);
++    } else {
++        tcg_gen_brcondi_i64(tcg_ctx, op ? TCG_COND_NE : TCG_COND_EQ,
++                            tcg_cmp, 0, label_match);
++        gen_goto_tb(s, 0, s->base.pc_next);
++        gen_set_label(tcg_ctx, label_match);
++        gen_goto_tb(s, 1, addr);
++    }
+ }
+ 
+ /* Test and branch (immediate)
+@@ -1351,12 +1385,20 @@
+     label_match = gen_new_label(tcg_ctx);
+ 
+     reset_btype(s);
+-    tcg_gen_brcondi_i64(tcg_ctx, op ? TCG_COND_NE : TCG_COND_EQ,
+-                        tcg_cmp, 0, label_match);
+-    tcg_temp_free_i64(tcg_ctx, tcg_cmp);
+-    gen_goto_tb(s, 0, s->base.pc_next);
+-    gen_set_label(tcg_ctx, label_match);
+-    gen_goto_tb(s, 1, addr);
++    if (macrun_forward_trace_candidate(s, addr)) {
++        tcg_gen_brcondi_i64(tcg_ctx, op ? TCG_COND_EQ : TCG_COND_NE,
++                            tcg_cmp, 0, label_match);
++        tcg_temp_free_i64(tcg_ctx, tcg_cmp);
++        macrun_forward_trace_side_exit(s, addr);
++        gen_set_label(tcg_ctx, label_match);
++    } else {
++        tcg_gen_brcondi_i64(tcg_ctx, op ? TCG_COND_NE : TCG_COND_EQ,
++                            tcg_cmp, 0, label_match);
++        tcg_temp_free_i64(tcg_ctx, tcg_cmp);
++        gen_goto_tb(s, 0, s->base.pc_next);
++        gen_set_label(tcg_ctx, label_match);
++        gen_goto_tb(s, 1, addr);
++    }
+ }
+ 
+ /* Conditional branch (immediate)
+@@ -1382,10 +1424,16 @@
+     if (cond < 0x0e) {
+         /* genuinely conditional branches */
+         TCGLabel *label_match = gen_new_label(tcg_ctx);
+-        arm_gen_test_cc(tcg_ctx, cond, label_match);
+-        gen_goto_tb(s, 0, s->base.pc_next);
+-        gen_set_label(tcg_ctx, label_match);
+-        gen_goto_tb(s, 1, addr);
++        if (macrun_forward_trace_candidate(s, addr)) {
++            arm_gen_test_cc(tcg_ctx, cond ^ 1, label_match);
++            macrun_forward_trace_side_exit(s, addr);
++            gen_set_label(tcg_ctx, label_match);
++        } else {
++            arm_gen_test_cc(tcg_ctx, cond, label_match);
++            gen_goto_tb(s, 0, s->base.pc_next);
++            gen_set_label(tcg_ctx, label_match);
++            gen_goto_tb(s, 1, addr);
++        }
+     } else {
+         /* 0xe and 0xf are both "always" conditions */
+         gen_goto_tb(s, 0, addr);

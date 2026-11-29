@@ -1,0 +1,102 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -368,6 +368,10 @@
+     bool macrun_tcg_pacga_enabled;
+     unsigned char macrun_tcg_pacga_key[16];
+     uint64_t macrun_tcg_pacga_calls;
++    struct { uint64_t address, value, auxiliary; uint32_t instruction, kind; } macrun_dyld[32];
++    uint32_t macrun_dyld_count;
++    uint64_t macrun_dyld_calls[32];
++
+     uint64_t macrun_memmove_entry, macrun_memmove_minimum;
+     uint64_t macrun_memmove_calls, macrun_memmove_bytes, macrun_memmove_fallbacks;
+ 
+--- a/uc.c
++++ b/uc.c
+@@ -3219,3 +3219,26 @@
+     values[1] = uc->macrun_memmove_bytes;
+     values[2] = uc->macrun_memmove_fallbacks;
+ }
++
++/* Immutable loader metadata only. No guest pointers or callbacks are retained. */
++typedef struct { uint64_t address, value, auxiliary; uint32_t instruction, kind; } macrun_dyld_record;
++UNICORN_EXPORT uc_err uc_macrun_set_dyld(uc_engine *uc, const macrun_dyld_record *records, uint32_t count);
++UNICORN_EXPORT uc_err uc_macrun_set_dyld(uc_engine *uc, const macrun_dyld_record *records, uint32_t count)
++{
++    if (uc->arch != UC_ARCH_ARM64 || count > 32 || (count && !records)) return UC_ERR_ARG;
++    for (uint32_t i = 0; i < count; i++) {
++        if (!records[i].address || (records[i].address & 3) || records[i].kind > 4) return UC_ERR_ARG;
++        for (uint32_t j = 0; j < i; j++) if (records[i].address == records[j].address) return UC_ERR_ARG;
++    }
++    UC_INIT(uc);
++    if (count) memcpy(uc->macrun_dyld, records, count * sizeof(*records));
++    uc->macrun_dyld_count = count;
++    uc->tb_flush(uc);
++    restore_jit_state(uc);
++    return UC_ERR_OK;
++}
++UNICORN_EXPORT uint64_t uc_macrun_dyld_count(uc_engine *uc, uint32_t index);
++UNICORN_EXPORT uint64_t uc_macrun_dyld_count(uc_engine *uc, uint32_t index)
++{
++    return index < 32 ? uc->macrun_dyld_calls[index] : 0;
++}
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -14545,6 +14545,21 @@
+         tcg_temp_free_i32(tcg_ctx, handled);
+     }
+ 
++
++    /* Explicit loader bridge entries, retaining ordinary translation for rewritten code. */
++    for (uint32_t i = 0; i < s->uc->macrun_dyld_count; i++) {
++        if (s->pc_curr == s->uc->macrun_dyld[i].address &&
++            insn == s->uc->macrun_dyld[i].instruction) {
++            TCGContext *tcg_ctx = s->uc->tcg_ctx;
++            TCGv_i32 index = tcg_const_i32(tcg_ctx, i);
++            gen_helper_macrun_dyld(tcg_ctx, cpu_reg(s, 0), tcg_ctx->cpu_env,
++                                  index, cpu_reg(s, 0), cpu_reg(s, 1));
++            tcg_temp_free_i32(tcg_ctx, index);
++            tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_pc_arm64, cpu_reg(s, 30));
++            s->base.is_jmp = DISAS_JUMP;
++            return;
++        }
++    }
+     s->fp_access_checked = false;
+ 
+     if (dc_isar_feature(aa64_bti, s)) {
+--- a/qemu/target/arm/helper-a64.h
++++ b/qemu/target/arm/helper-a64.h
+@@ -98,6 +98,7 @@
+ DEF_HELPER_FLAGS_3(pacdb, TCG_CALL_NO_WG, i64, env, i64, i64)
+ DEF_HELPER_FLAGS_3(pacga, TCG_CALL_NO_WG, i64, env, i64, i64)
+ DEF_HELPER_1(macrun_memmove, i32, env)
++DEF_HELPER_4(macrun_dyld, i64, env, i32, i64, i64)
+ DEF_HELPER_FLAGS_3(autia, TCG_CALL_NO_WG, i64, env, i64, i64)
+ DEF_HELPER_FLAGS_3(autib, TCG_CALL_NO_WG, i64, env, i64, i64)
+ DEF_HELPER_FLAGS_3(autda, TCG_CALL_NO_WG, i64, env, i64, i64)
+--- a/qemu/target/arm/pauth_helper.c
++++ b/qemu/target/arm/pauth_helper.c
+@@ -504,3 +504,23 @@
+ {
+     return uc_macrun_memmove_try(env->uc, env->xregs[0], env->xregs[1], env->xregs[2]);
+ }
++
++uint64_t HELPER(macrun_dyld)(CPUARMState *env, uint32_t index, uint64_t a, uint64_t b)
++{
++    struct uc_struct *uc = env->uc;
++    uc->macrun_dyld_calls[index]++;
++    uint64_t value = uc->macrun_dyld[index].value;
++    uint32_t kind = uc->macrun_dyld[index].kind;
++    if (kind == 1) return (uint32_t)a;
++    if (kind == 2) {
++        uint32_t p = a;
++        return p == 7 || p == 8 || p == 9 || p == 12;
++    }
++    if (kind == 3) {
++        uint32_t platform = a;
++        if (platform == UINT32_MAX) return uc->macrun_dyld[index].auxiliary >= (a >> 32);
++        return (uint32_t)value == platform && (value >> 32) >= (a >> 32);
++    }
++    if (kind == 4) return (uint32_t)a == (uint32_t)b && (a >> 32) >= (b >> 32);
++    return value;
++}

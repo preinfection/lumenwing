@@ -1,0 +1,157 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -381,6 +381,8 @@
+     bool macrun_hook_cache_enabled;
+     bool macrun_incremental_map;
+     bool macrun_jump_page_hash;
++    bool macrun_tb_victim;
++    uint64_t macrun_tb_victim_hits, macrun_tb_victim_misses;
+     bool macrun_forward_trace;
+     uint64_t macrun_forward_trace_sites;
+     uc_cb_hookcode_t macrun_quantum_callback;
+--- a/uc.c
++++ b/uc.c
+@@ -324,6 +324,10 @@
+         uc->arch = arch;
+         const char *forward_trace = getenv("MACRUN_TCG_FORWARD_TRACE");
+         uc->macrun_forward_trace = arch == UC_ARCH_ARM64 && forward_trace && !strcmp(forward_trace, "1");
++#ifdef MACRUN_TB_VICTIM_BUILD
++        const char *victim = getenv("MACRUN_TB_VICTIM_CACHE");
++        uc->macrun_tb_victim = arch == UC_ARCH_ARM64 && victim && !strcmp(victim, "1");
++#endif
+         const char *jump_page_hash = getenv("MACRUN_TB_PAGE_HASH");
+         uc->macrun_jump_page_hash = arch == UC_ARCH_ARM64 && jump_page_hash && !strcmp(jump_page_hash, "1");
+         const char *host_cache = getenv("MACRUN_RAM_HOST_CACHE");
+@@ -3306,3 +3310,10 @@
+ {
+     return uc ? uc->macrun_forward_trace_sites : 0;
+ }
++
++UNICORN_EXPORT void uc_macrun_tb_victim_counts(uc_engine *uc, uint64_t *values);
++UNICORN_EXPORT void uc_macrun_tb_victim_counts(uc_engine *uc, uint64_t *values)
++{
++    values[0] = uc->macrun_tb_victim_hits;
++    values[1] = uc->macrun_tb_victim_misses;
++}
+--- a/qemu/include/hw/core/cpu.h
++++ b/qemu/include/hw/core/cpu.h
+@@ -290,6 +290,9 @@
+ 
+     /* Accessed in parallel; all accesses must be atomic */
+     struct TranslationBlock *tb_jmp_cache[TB_JMP_CACHE_SIZE];
++#ifdef MACRUN_TB_VICTIM_BUILD
++    struct TranslationBlock *macrun_tb_victim_cache[TB_JMP_CACHE_SIZE];
++#endif
+ 
+     QTAILQ_ENTRY(CPUState) node;
+ 
+@@ -337,6 +340,9 @@
+ 
+     for (i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+         cpu->tb_jmp_cache[i] = NULL;
++#ifdef MACRUN_TB_VICTIM_BUILD
++        cpu->macrun_tb_victim_cache[i] = NULL;
++#endif
+     }
+ }
+ 
+--- a/qemu/include/exec/tb-lookup.h
++++ b/qemu/include/exec/tb-lookup.h
+@@ -40,10 +40,32 @@
+                (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf_mask)) {
+         return tb;
+     }
++#ifdef MACRUN_TB_VICTIM_BUILD
++    if (env->uc->macrun_tb_victim) {
++        TranslationBlock *victim = cpu->macrun_tb_victim_cache[hash];
++        /* Same complete guard as the normal direct-mapped cache. The second
++         * slot never bypasses CPU state, trace state, invalidation or flags. */
++        if (victim && victim->pc == *pc && victim->cs_base == *cs_base &&
++            victim->flags == *flags &&
++            victim->trace_vcpu_dstate == *cpu->trace_dstate &&
++            (tb_cflags(victim) & (CF_HASH_MASK | CF_INVALID)) == cf_mask) {
++            cpu->macrun_tb_victim_cache[hash] = tb;
++            cpu->tb_jmp_cache[hash] = victim;
++            env->uc->macrun_tb_victim_hits++;
++            return victim;
++        }
++        env->uc->macrun_tb_victim_misses++;
++    }
++#endif
+     tb = tb_htable_lookup(cpu, *pc, *cs_base, *flags, cf_mask);
+     if (tb == NULL) {
+         return NULL;
+     }
++#ifdef MACRUN_TB_VICTIM_BUILD
++    if (env->uc->macrun_tb_victim && cpu->tb_jmp_cache[hash] != tb) {
++        cpu->macrun_tb_victim_cache[hash] = cpu->tb_jmp_cache[hash];
++    }
++#endif
+     cpu->tb_jmp_cache[hash] = tb;
+     return tb;
+ }
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -262,6 +262,12 @@
+         tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
+         mmap_unlock();
+         /* We add the TB in the virtual pc hash table for the fast lookup */
++#ifdef MACRUN_TB_VICTIM_BUILD
++        if (uc->macrun_tb_victim) {
++            uint32_t slot = tb_jmp_cache_hash_func(cpu->uc, pc);
++            cpu->macrun_tb_victim_cache[slot] = cpu->tb_jmp_cache[slot];
++        }
++#endif
+         cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;
+ 
+         if (uc->last_tb) {
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1180,6 +1180,11 @@
+                    (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
+ 
+         tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
++#ifdef MACRUN_TB_VICTIM_BUILD
++        if (tb && uc->macrun_tb_victim && cpu->tb_jmp_cache[hash] != tb) {
++            cpu->macrun_tb_victim_cache[hash] = cpu->tb_jmp_cache[hash];
++        }
++#endif
+         cpu->tb_jmp_cache[hash] = tb;
+ 
+         if (tb == NULL) {
+@@ -1187,7 +1192,12 @@
+             tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+             mmap_unlock();
+             /* We add the TB in the virtual pc hash table for the fast lookup */
+-            cpu->tb_jmp_cache[hash] = tb;
++    #ifdef MACRUN_TB_VICTIM_BUILD
++        if (tb && uc->macrun_tb_victim && cpu->tb_jmp_cache[hash] != tb) {
++            cpu->macrun_tb_victim_cache[hash] = cpu->tb_jmp_cache[hash];
++        }
++#endif
++        cpu->tb_jmp_cache[hash] = tb;
+         }
+     }
+ 
+@@ -1527,6 +1537,11 @@
+     if (cpu->tb_jmp_cache[h] == tb) {
+         cpu->tb_jmp_cache[h] = NULL;
+     }
++#ifdef MACRUN_TB_VICTIM_BUILD
++    if (cpu->macrun_tb_victim_cache[h] == tb) {
++        cpu->macrun_tb_victim_cache[h] = NULL;
++    }
++#endif
+ 
+     /* suppress this TB from the two jump lists */
+     tb_remove_from_jmp_list(tb, 0);
+@@ -2150,6 +2165,9 @@
+ 
+     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+         cpu->tb_jmp_cache[i0 + i] = NULL;
++#ifdef MACRUN_TB_VICTIM_BUILD
++        cpu->macrun_tb_victim_cache[i0 + i] = NULL;
++#endif
+     }
+ }
+ 

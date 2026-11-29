@@ -1,0 +1,127 @@
+diff --git a/include/qemu.h b/include/qemu.h
+--- a/include/qemu.h
++++ b/include/qemu.h
+@@ -44,6 +44,10 @@
+     bool freed;
+     RAMBlock *mru_block;
+     RAMBlock *host_blocks[256];
++    /* Bounded four-way host-page cache; entries are revalidated by range. */
++    bool macrun_host_cache;
++    RAMBlock *macrun_host_ways[1024][4];
++    uint8_t macrun_host_next[1024];
+     RAMBlock *last_block;
+     ram_addr_t macrun_next_offset; /* macrun: see find_ram_offset. */
+     GTree *macrun_size_index; /* Size buckets preserve RAM-list ordering. */
+diff --git a/qemu/exec.c b/qemu/exec.c
+--- a/qemu/exec.c
++++ b/qemu/exec.c
+@@ -1133,6 +1133,29 @@
+     }
+     return -1;
+ }
++/* Adding an overlapping host alias or removing a block invalidates only
++ * affected entries. Unrelated temporary mappings cannot evict hot code pages. */
++static bool macrun_host_cache_stale(RAMBlock *entry, RAMBlock *block, bool adding)
++{
++    if (!entry) return false;
++    if (!adding) return entry == block;
++    if (!entry->host || !block->host) return false;
++    return (uintptr_t)entry->host - (uintptr_t)block->host < block->max_length ||
++           (uintptr_t)block->host - (uintptr_t)entry->host < entry->max_length;
++}
++static void macrun_host_cache_invalidate(struct uc_struct *uc, RAMBlock *block, bool adding)
++{
++    if (macrun_host_cache_stale(uc->ram_list.mru_block, block, adding))
++        uc->ram_list.mru_block = NULL;
++    for (unsigned i = 0; i < 256; i++)
++        if (macrun_host_cache_stale(uc->ram_list.host_blocks[i], block, adding))
++            uc->ram_list.host_blocks[i] = NULL;
++    for (unsigned slot = 0; slot < 1024; slot++)
++        for (unsigned way = 0; way < 4; way++)
++            if (macrun_host_cache_stale(uc->ram_list.macrun_host_ways[slot][way], block, adding))
++                uc->ram_list.macrun_host_ways[slot][way] = NULL;
++}
++
+ static void macrun_ram_size_add(struct uc_struct *uc, RAMBlock *block)
+ {
+     GTree *tree=uc->ram_list.macrun_size_index;
+@@ -1228,8 +1251,12 @@
+         uc->ram_list.last_block = new_block;
+     }
+ ram_block_linked:
+-    uc->ram_list.mru_block = NULL;
+-    memset(uc->ram_list.host_blocks, 0, sizeof(uc->ram_list.host_blocks));
++    if (uc->ram_list.macrun_host_cache) {
++        macrun_host_cache_invalidate(uc,new_block,true);
++    } else {
++        uc->ram_list.mru_block = NULL;
++        memset(uc->ram_list.host_blocks, 0, sizeof(uc->ram_list.host_blocks));
++    }
+ 
+     /* Write list before version */
+     //smp_wmb();
+@@ -1305,8 +1332,12 @@
+ 
+     if (uc->macrun_incremental_map)macrun_ram_size_remove(uc,block);
+     QLIST_REMOVE_RCU(block, next);
+-    uc->ram_list.mru_block = NULL;
+-    memset(uc->ram_list.host_blocks, 0, sizeof(uc->ram_list.host_blocks));
++    if (uc->ram_list.macrun_host_cache) {
++        macrun_host_cache_invalidate(uc,block,false);
++    } else {
++        uc->ram_list.mru_block = NULL;
++        memset(uc->ram_list.host_blocks, 0, sizeof(uc->ram_list.host_blocks));
++    }
+     uc->ram_list.freed = true;
+     if (!uc->macrun_incremental_map)uc->ram_list.last_block = NULL;
+     /* Write list before version */
+@@ -1391,13 +1422,22 @@
+ 
+     block = uc->ram_list.mru_block;
+     if (block && block->host && host - block->host < block->max_length) {
+-        goto found;
++        goto found_cached;
+     }
+ 
+     unsigned host_slot = (((uintptr_t)host >> 12) ^ ((uintptr_t)host >> 20) ^ ((uintptr_t)host >> 28)) & 255;
+     block = uc->ram_list.host_blocks[host_slot];
+     if (block && block->host && host - block->host < block->max_length) {
+-        goto found;
++        goto found_cached;
++    }
++
++    if (uc->ram_list.macrun_host_cache) {
++        unsigned slot = (((uintptr_t)host >> 12) ^ ((uintptr_t)host >> 22) ^ ((uintptr_t)host >> 32)) & 1023;
++        for (unsigned way = 0; way < 4; way++) {
++            block = uc->ram_list.macrun_host_ways[slot][way];
++            if (block && block->host && (uintptr_t)host - (uintptr_t)block->host < block->max_length)
++                goto found_cached;
++        }
+     }
+ 
+     RAMBLOCK_FOREACH(block) {
+@@ -1413,6 +1453,12 @@
+     return NULL;
+ 
+ found:
++    if (uc->ram_list.macrun_host_cache) {
++        unsigned slot = (((uintptr_t)host >> 12) ^ ((uintptr_t)host >> 22) ^ ((uintptr_t)host >> 32)) & 1023;
++        unsigned way = uc->ram_list.macrun_host_next[slot]++ & 3;
++        uc->ram_list.macrun_host_ways[slot][way] = block;
++    }
++found_cached:
+     uc->ram_list.host_blocks[(((uintptr_t)host >> 12) ^ ((uintptr_t)host >> 20) ^ ((uintptr_t)host >> 28)) & 255] = block;
+     uc->ram_list.mru_block = block;
+     *offset = (host - block->host);
+diff --git a/uc.c b/uc.c
+--- a/uc.c
++++ b/uc.c
+@@ -322,6 +322,8 @@
+         uc->alloc_hint = 16;
+         uc->errnum = UC_ERR_OK;
+         uc->arch = arch;
++        const char *host_cache = getenv("MACRUN_RAM_HOST_CACHE");
++        uc->ram_list.macrun_host_cache = arch == UC_ARCH_ARM64 && host_cache && !strcmp(host_cache, "1");
+         const char *map_delta = getenv("MACRUN_INCREMENTAL_MAP");
+         uc->macrun_incremental_map = arch == UC_ARCH_ARM64 && map_delta && !strcmp(map_delta, "1");
+     uc->macrun_indexed_dirty = getenv("MACRUN_TLB_DIRTY_INDEX") && strcmp(getenv("MACRUN_TLB_DIRTY_INDEX"), "1") == 0;

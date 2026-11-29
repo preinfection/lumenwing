@@ -1,0 +1,7 @@
+--- a/qemu/accel/tcg/tcg-runtime.h
++++ b/qemu/accel/tcg/tcg-runtime.h
+@@ -260,4 +260,4 @@
+ 
+ DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ 
+-DEF_HELPER_2(check_exit_request, void, ptr, i32)+DEF_HELPER_FLAGS_2(check_exit_request, TCG_CALL_NO_WRITE_GLOBALS, void, ptr, i32)

@@ -1,0 +1,34 @@
+diff --git a/uc.c b/uc.c
+--- a/uc.c
++++ b/uc.c
+@@ -1726,6 +1726,7 @@
+     uint64_t pc;
+     uint64_t count, len;
+     bool remove_exec = false;
++    bool change_exec = false;
+ 
+     UC_INIT(uc);
+ 
+@@ -1786,6 +1787,7 @@
+                 ((perms & UC_PROT_EXEC) == 0)) {
+                 remove_exec = true;
+             }
++            change_exec |= ((mr->perms ^ perms) & UC_PROT_EXEC) != 0;
+             mr->perms = perms;
+             uc->readonly_mem(mr, (perms & UC_PROT_WRITE) == 0);
+ 
+@@ -1801,6 +1803,14 @@
+ 
+         count += len;
+         addr += len;
++    }
++
++    /* Cached code and instruction TLB entries must re-check changed execute
++     * rights even if the writable state (and therefore readonly_mem) stayed
++     * unchanged. This also covers a non-current, previously translated page. */
++    if (change_exec) {
++        uc->uc_invalidate_tb(uc, address, size);
++        uc->tcg_flush_tlb(uc);
+     }
+ 
+     // if EXEC permission is removed, then quit TB and continue at the same

@@ -1,0 +1,87 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -381,6 +381,9 @@
+     bool macrun_hook_cache_enabled;
+     bool macrun_incremental_map;
+     bool macrun_jump_page_hash;
++    uc_cb_hookcode_t macrun_quantum_callback;
++    void *macrun_quantum_opaque;
++    uint32_t macrun_quantum_countdown;
+     uint64_t macrun_map_deltas;
+     uint64_t macrun_hook_cache_hits, macrun_hook_cache_misses;
+     struct {
+--- a/uc.c
++++ b/uc.c
+@@ -3271,3 +3271,29 @@
+ {
+     return uc ? uc->macrun_map_deltas : 0;
+ }
++
++/* Configured only while emulation is stopped. No callback when disabled. */
++UNICORN_EXPORT uc_err uc_macrun_set_quantum(uc_engine *uc, void *callback, void *opaque);
++UNICORN_EXPORT uc_err uc_macrun_set_quantum(uc_engine *uc, void *callback, void *opaque)
++{
++    UC_INIT(uc);
++    if (uc->arch != UC_ARCH_ARM64) {
++        restore_jit_state(uc);
++        return UC_ERR_ARG;
++    }
++    uc->macrun_quantum_callback = (uc_cb_hookcode_t)callback;
++    uc->macrun_quantum_opaque = opaque;
++    uc->macrun_quantum_countdown = 64;
++    uc->tb_flush(uc);
++    restore_jit_state(uc);
++    return UC_ERR_OK;
++}
++void helper_macrun_quantum(void *handle, uint64_t address);
++void helper_macrun_quantum(void *handle, uint64_t address)
++{
++    struct uc_struct *uc = handle;
++    if (!uc->stop_request && uc->macrun_quantum_callback) {
++        JIT_CALLBACK_GUARD(uc->macrun_quantum_callback(uc, address, 0,
++                                                    uc->macrun_quantum_opaque));
++    }
++}
+--- a/qemu/target/arm/helper.h
++++ b/qemu/target/arm/helper.h
+@@ -1,3 +1,4 @@
++DEF_HELPER_2(macrun_quantum, void, ptr, i64)
+ DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
+ DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
+ 
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -14769,6 +14769,33 @@
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+     CPUARMState *env = cpu->env_ptr;
+ 
++    if (dcbase->num_insns == 1 && dc->uc->macrun_quantum_callback) {
++        TCGContext *tcg_ctx = dc->uc->tcg_ctx;
++        TCGLabel *done = gen_new_label(tcg_ctx);
++        TCGv_ptr owner = tcg_const_ptr(tcg_ctx, dc->uc);
++        TCGv_i32 remaining = tcg_temp_new_i32(tcg_ctx);
++        tcg_gen_ld_i32(tcg_ctx, remaining, owner,
++                      offsetof(struct uc_struct, macrun_quantum_countdown));
++        tcg_gen_subi_i32(tcg_ctx, remaining, remaining, 1);
++        tcg_gen_st_i32(tcg_ctx, remaining, owner,
++                      offsetof(struct uc_struct, macrun_quantum_countdown));
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, remaining, 0, done);
++        tcg_temp_free_ptr(tcg_ctx, owner);
++        owner = tcg_const_ptr(tcg_ctx, dc->uc);
++        tcg_gen_movi_i32(tcg_ctx, remaining, 64);
++        tcg_gen_st_i32(tcg_ctx, remaining, owner,
++                      offsetof(struct uc_struct, macrun_quantum_countdown));
++        /* Before any guest instruction, with ordinary helper register spills. */
++        gen_a64_set_pc_im(tcg_ctx, dcbase->pc_first);
++        TCGv_i64 address = tcg_const_i64(tcg_ctx, dcbase->pc_first);
++        gen_helper_macrun_quantum(tcg_ctx, owner, address);
++        check_exit_request(tcg_ctx);
++        tcg_temp_free_i64(tcg_ctx, address);
++        gen_set_label(tcg_ctx, done);
++        tcg_temp_free_i32(tcg_ctx, remaining);
++        tcg_temp_free_ptr(tcg_ctx, owner);
++    }
++
+     // Unicorn: end address tells us to stop emulation
+     if (uc_addr_is_exit(dc->uc, dcbase->pc_next)) {
+         // imitate WFI instruction to halt emulation

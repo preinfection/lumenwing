@@ -1,0 +1,12 @@
+diff --git a/glib_compat/gtree.h b/glib_compat/gtree.h
+--- a/glib_compat/gtree.h
++++ b/glib_compat/gtree.h
+@@ -50,6 +50,8 @@
+ 
+ gpointer g_tree_lookup (GTree *tree, gconstpointer key);
+ 
++gpointer g_tree_search (GTree *tree, GCompareFunc search_func, gconstpointer user_data);
++
+ void     g_tree_foreach (GTree *tree, GTraverseFunc	func, gpointer user_data);
+ 
+ gint     g_tree_nnodes (GTree *tree);
