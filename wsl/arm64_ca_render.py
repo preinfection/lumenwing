@@ -68,18 +68,19 @@ class Manager:
                 if attempt==24:raise
                 time.sleep(.01)
 
-    def capture_manifest(self,folder,context,message,body,block_files,memory,inline_file):
+    def capture_manifest(self,folder,context,message,body,block_files,memory,inline_file,received_ns,memory_updates=None,digests=None):
         """Exact saved descriptor references, including deduplicated bytes. A
         final atomic manifest is the commit-ready marker for a companion.
         Capturing does not acknowledge, render, or change a guest context."""
         parts=[]
         if message['id']==40002:
-            parts.append(dict(kind='inline',file=inline_file,bytes=len(body),sha256=hashlib.sha256(body).hexdigest()))
+            parts.append(dict(kind='inline',file=inline_file,bytes=len(body),sha256=digests[0] if digests else hashlib.sha256(body).hexdigest()))
         block=0;entries=iter(memory)
         for descriptor in message['descriptors']:
             if descriptor.get('kind')=='ool':
-                data=bytes(descriptor['data']);name=block_files[block];block+=1;kind='ool'
-                parts.append(dict(kind=kind,file=name,bytes=len(data),sha256=hashlib.sha256(data).hexdigest()))
+                data=bytes(descriptor['data']);name=block_files[block];kind='ool'
+                digest=digests[1][block] if digests else hashlib.sha256(data).hexdigest();block+=1
+                parts.append(dict(kind=kind,file=name,bytes=len(data),sha256=digest))
             else:
                 entry=next(entries)
                 parts.append(dict(kind=entry.get('part','port'),file=entry['capture_file'],bytes=entry['bytes'],sha256=entry['sha256']))
@@ -93,12 +94,38 @@ class Manager:
                          width=bounds[2] if bounds else None,height=bounds[3] if bounds else None,
                          proof='Actual WindowServer window.layer_context and SetWindowShape at commit receipt')
         from arm64_source_identity import source_token
-        manifest=dict(version=1,index=len(self.pending),message=message['id'],context=context['id'],parts=parts,window_mapping=mapping,source_epoch=os.getpid(),
+        manifest=dict(version=1,index=len(self.pending),message=message['id'],context=context['id'],parts=parts,window_mapping=mapping,source_epoch=os.getpid(),source_received_ns=received_ns,
                       source_token=source_token(self.kernel),source_executable=str(getattr(self.kernel,'main_path','') or ''))
+        if memory_updates:
+            manifest['memory_updates']=memory_updates
+        self.flush_stub_manifests(folder)
         self.atomic_capture(Path(folder)/f'{len(self.pending)}-commit.json',json.dumps(manifest,separators=(',',':')).encode())
-        path=Path(folder)/'capture-format.json';header=json.loads(path.read_text())
+        self.publish_valid_count(folder)
+
+    def flush_stub_manifests(self,folder):
+        held=self.__dict__.pop('held_stubs',None)
+        if held:
+            for index,data in held:self.atomic_capture(Path(folder)/f'{index}-commit.json',data)
+
+    def publish_valid_count(self,folder):
+        path=Path(folder)/'capture-format.json'
+        if os.environ.get('MACRUN_CA_LEAN_CAPTURE')=='1':  # this process owns the header: keep it instead of re-reading it
+            header=self.__dict__.get('lean_header')
+            if header is None or header.get('source_epoch')!=os.getpid():header=self.lean_header=json.loads(path.read_text())
+        else:header=json.loads(path.read_text())
         header.update(source_epoch=os.getpid(),valid_count=len(self.pending)+1)
         self.atomic_capture(path,json.dumps(header).encode())
+
+    def capture_stub_manifest(self,folder,context,message,received_ns):
+        """Lean capture: the commit of a context the live renderer does not draw. Its index stays in order; no bytes are kept."""
+        self.capture_epoch(Path(folder))
+        manifest=dict(version=1,index=len(self.pending),message=message['id'],context=context['id'],parts=[],capture_skipped=True,
+                      source_epoch=os.getpid(),source_received_ns=received_ns)
+        data=json.dumps(manifest,separators=(',',':')).encode()
+        if os.environ.get('MACRUN_CA_DEFER_STUBS')=='1':  # written with the next drawn commit, which publishes the count
+            self.__dict__.setdefault('held_stubs',[]).append((len(self.pending),data));return
+        self.atomic_capture(Path(folder)/f'{len(self.pending)}-commit.json',data)
+        self.publish_valid_count(folder)
 
     def shared_memory(self,descriptor):
         """One port descriptor of a commit: a shared memory entry or a real IOSurface. Anything else stops by name."""
@@ -113,7 +140,30 @@ class Manager:
         captured=self.save(f'{name:x}',data,info['sha256'])
         if captured is not None:info['capture_file']=captured
         self.__dict__.setdefault('memory_bytes',{})[name]=data # For the live view only; dropped after this commit.
+        if os.environ.get('MACRUN_TRACK_SHARED_CA')=='1' and size>=4096:
+            self.__dict__.setdefault('tracked_memory',{})[name]=(address,size,info['sha256'])
         return info
+
+    def changed_shared_memory(self):
+        """Observe backing stores reused by later QuartzCore commits without a new port descriptor.
+
+        The guest can mutate a mapped store after its first send. Keep exact snapshots
+        with the real receipt; only capture when explicitly requested for profiling.
+        """
+        if os.environ.get('MACRUN_TRACK_SHARED_CA')!='1':return []
+        tracked=self.__dict__.get('tracked_memory',{})
+        updates=[]
+        for name,(address,size,previous) in tuple(tracked.items()):
+            try:data=bytes(self.kernel.read(address,size))
+            except (ValueError,MemoryError):
+                tracked.pop(name,None)
+                continue
+            digest=hashlib.sha256(data).hexdigest()
+            if digest==previous:continue
+            captured=self.save(f'update-{name:x}',data,digest)
+            tracked[name]=(address,size,digest)
+            updates.append(dict(name=hex(name),address=hex(address),bytes=size,sha256=digest,file=captured))
+        return updates
 
     def sync_part(self,name):
         """r72: a commit's send-once right, from real CA::Render::encode_sync_request, op 38. Read, real CA::Context::commit_transaction 0x18def4810: after the commit it does a blocking receive with no timeout on that port, for each one, for up to 92 bytes, and does not read what it gets. So the real server's reply is what lets it go on.
@@ -157,10 +207,13 @@ class Manager:
         import json,arm64_ca_decode,arm64_ca_composite
         memory=self.__dict__.pop('memory_bytes',{})
         try:
-            attachments=[];first=True
+            attachments=[]
+            skip_stream_descriptor = message['id'] == 40003
             for d in message['descriptors']:
                 if d.get('kind')=='ool':
-                    if first:first=False;continue # The stream itself.
+                    if skip_stream_descriptor:
+                        skip_stream_descriptor = False
+                        continue
                     attachments.append(dict(kind='ool',data=bytes(d['data'])))
                 else:attachments.append(dict(kind='port',data=memory[d.get('name')]))
             state=self.__dict__.setdefault('view_state',{}).setdefault(context['id'],dict(objects={},root=None,frames=0))
@@ -185,15 +238,31 @@ class Manager:
             self.kernel.record(dict(kind='ca-render',action='view-stopped',context=context['id'],error=str(error)[:300]))
 
     def enqueue(self,contexts,message):
+        received_ns=time.monotonic_ns()
         if message['id'] not in (40002,40003) or message.get('remote'):
             raise ValueError('QuartzCore rendering inbox supports only one-way 40002 and 40003; no sync form or completion is implemented')
         blocks=[bytes(d['data']) for d in message['descriptors'] if d.get('kind')=='ool']
         # r53, real Xcode with Liquid Glass off: 40002 can also carry descriptors. Its stream is then still the inline body, and every out-of-line block is an attachment.
         if message['id']==40002 and not message['body']:raise ValueError('Empty QuartzCore inline commit')
         if message['id']==40003 and (message['body'] or not blocks):raise ValueError('Malformed QuartzCore out-of-line commit')
-        memory=[self.shared_memory(d) for d in message['descriptors'] if d.get('kind')!='ool']
         context=next((c for c in contexts.values() if c['port']==message['local']),None)
         if context is None:raise ValueError('QuartzCore rendering submission addressed an unknown layer context')
+        # Lean capture of a context the live renderer never draws: its shared memory and IOSurfaces are neither read,
+        # hashed nor saved (whole window stores, every commit). Only its sync requests matter: they are answered below.
+        lean_target=os.environ.get('MACRUN_CA_CAPTURE_CONTEXT') if os.environ.get('MACRUN_CA_LEAN_CAPTURE')=='1' else None
+        undrawn=bool(lean_target and self.capture_folder() is not None and context['id']!=int(lean_target))
+        if undrawn:
+            memory=[]
+            for d in message['descriptors']:
+                if d.get('kind')=='ool':continue
+                obj=self.kernel.ports.get(d.get('name'))
+                if d.get('kind')=='port' and d.get('disposition')==18 and obj and obj.get('receive') and obj.get('kind')!='iosurface':
+                    memory.append(self.sync_part(d['name']))
+                else:memory.append(dict(name=hex(d.get('name') or 0),part='not-captured'))
+            memory_updates=[]
+        else:
+            memory=[self.shared_memory(d) for d in message['descriptors'] if d.get('kind')!='ool']
+            memory_updates=self.changed_shared_memory() if self.capture_folder() else []
         body=bytes(message['body']) if message['id']==40002 else blocks[0]
         if not body:raise ValueError('Empty QuartzCore rendering submission')
         attachments=blocks if message['id']==40002 else blocks[1:];held=len(body)+sum(map(len,attachments))
@@ -203,13 +272,26 @@ class Manager:
         entry=dict(context=context['id'],sha256=hashlib.sha256(body).hexdigest(),status='pending decode/render',memory=memory,bytes=len(body))
         if captured:held=0
         else:entry.update(body=body,attachments=attachments)
-        block_files=[self.save(f'block{index}',data,hashlib.sha256(data).hexdigest()) for index,data in enumerate(blocks)]
-        inline_file=self.save('inline',body,entry['sha256']) if message['id']==40002 else None
+        # Lean capture (opt-in): commits of contexts the live renderer never draws get a minimal manifest only, and the
+        # capture skips its legacy order file and per-commit header re-read. The rendered context is captured in full.
+        lean=os.environ.get('MACRUN_CA_LEAN_CAPTURE')=='1'
+        target=os.environ.get('MACRUN_CA_CAPTURE_CONTEXT')
+        skipped=bool(lean and captured and target and context['id']!=int(target))
+        if skipped:block_files=[];inline_file=None
+        else:
+            block_digests=[hashlib.sha256(data).hexdigest() for data in blocks]  # computed once: the manifest reuses them
+            block_files=[self.save(f'block{index}',data,block_digests[index]) for index,data in enumerate(blocks)]
+            inline_file=self.save('inline',body,entry['sha256']) if message['id']==40002 else None
         folder=self.capture_folder()
         if folder: # Descriptor order, which the decoder's attachment list follows (decode_port / decode_data_async take them in order).
-            Path(folder).mkdir(parents=True,exist_ok=True)
-            (Path(folder)/f'{len(self.pending)}-order.txt').write_text(' '.join('ool' if d.get('kind')=='ool' else f"port:{d.get('name',0):x}" for d in message['descriptors']))
-            self.capture_manifest(folder,context,message,body,block_files,memory,inline_file)
+            if not lean:
+                Path(folder).mkdir(parents=True,exist_ok=True)
+                (Path(folder)/f'{len(self.pending)}-order.txt').write_text(' '.join('ool' if d.get('kind')=='ool' else f"port:{d.get('name',0):x}" for d in message['descriptors']))
+            elif not self.__dict__.get('lean_folder_ready'):
+                Path(folder).mkdir(parents=True,exist_ok=True);self.lean_folder_ready=True
+            if skipped:self.capture_stub_manifest(folder,context,message,received_ns)
+            else:self.capture_manifest(folder,context,message,body,block_files,memory,inline_file,received_ns,memory_updates,
+                                       digests=(entry['sha256'],block_digests))
         self.live_view(context,message,body)
         self.pending.append(entry);self.pending_bytes+=held
         self.answer_sync(memory)

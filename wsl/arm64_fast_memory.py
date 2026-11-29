@@ -57,10 +57,15 @@ class FastMemory:
                    ctypes.cast(ctypes.pointer(self.record),ctypes.c_void_p),ctypes.c_uint64(1),ctypes.c_uint64(0))
         if status:raise ValueError(f'Cannot install the TLB fill: Unicorn error {status}')
         self.inner_add=machine.hook_add;self.inner_del=machine.hook_del
+        self.sync_faults=getattr(binding.uclib,'uc_macrun_sync_faults',None) is not None and os.environ.get('MACRUN_SYNC_FAULTS','1')=='1'
         machine.hook_add=self.hook_add;machine.hook_del=self.hook_del;machine.fast_memory=self
     def hook_add(self,htype,callback,user_data=None,begin=1,end=0,*args,**kwargs):
         if htype&UNMAPPED:
             if htype&~UNMAPPED:raise ValueError('Fast memory mode takes unmapped-access hooks only on their own')
+            if self.sync_faults:
+                # The Dynarmic-backed libunicorn runs these inside the faulting access (no stop and resume), which lets it
+                # drop per-access halt checks; a fault nobody maps still ends emu_start with the unmapped-access error.
+                return self.inner_add(htype,callback,user_data,begin,end,*args,**kwargs)
             self.next_handle-=1;self.handlers.append((self.next_handle,htype,callback,user_data,begin,end));return self.next_handle
         if htype&SLOW:raise ValueError(f'Fast memory mode has no memory hooks inside the emulator (hook type {htype:#x}): each one sends every guest load or store through a slow path')
         return self.inner_add(htype,callback,user_data,begin,end,*args,**kwargs)

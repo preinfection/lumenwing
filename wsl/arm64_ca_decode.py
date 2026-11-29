@@ -14,15 +14,16 @@ Objects: Decoder::decode_object(Type) 0x18e008148: int8 type; 0 none; 254 = vm i
 """
 import struct
 
-TYPE_NAMES = {1: 'Array', 18: 'Filter', 23: 'Image', 30: 'Layer', 40: 'Pattern', 53: 'Shmem', 55: 'String',
+TYPE_NAMES = {1: 'Array', 18: 'Filter', 20:'Gradient20', 23: 'Image', 30: 'Layer', 40: 'Pattern', 53: 'Shmem', 55: 'String',
               58: 'Surface', 63: 'Vector', 64: 'WindowLayer'}
 
 
 class Stream:
-    def __init__(self, data, attachments=(), wide=True, sanity=False):
+    def __init__(self, data, attachments=(), wide=True, sanity=False, double_precision=True):
         self.data = data; self.at = 0; self.wide = wide; self.sanity = sanity
         self.attachments = list(attachments); self.next_attachment = 0
         self.defined = {}
+        self.double_precision=double_precision
 
     def take(self, n, what):
         if self.at + n > len(self.data): raise ValueError(f'{what}: needs {n} bytes at {self.at}, stream ends at {len(self.data)}')
@@ -85,6 +86,42 @@ class Stream:
         if count >= 1 << 20: raise ValueError(f'array count {count}')
         items = [dict(ref=self.vm()) for _ in range(count)] if ids else [self.obj(depth + 1) for _ in range(count)]
         return dict(type='Array', retained=retained, items=items)
+
+    def type_7(self, depth):
+        # 27.2 decoder table entry 7 -> 0x18e008678 -> 0x18e009110.
+        # The constructor calls Object::Object(Decoder*) and consumes no
+        # additional fields before setting the in-memory type byte to 7.
+        flags = self.i32()
+        self.check('Object')
+        return dict(type='Object7', flags=flags)
+
+    def gradient_data(self):
+        # 27.2 0x18dfa8640: vm count, u32 components, u32 flags,
+        # packed float32 stops; bit 1 positions, bit 2 segment coefficients.
+        count=self.vm();components=self.i32();flags=self.i32()
+        if count>1<<20 or components>64 or count*components>8*1024*1024:
+            raise ValueError('Gradient exceeds bounded stop storage')
+        values=self.take(count*components*4,'gradient stops').hex()
+        positions=self.take(count*4,'gradient positions').hex() if count and flags&2 else None
+        coefficients=self.take((count-1)*32,'gradient coefficients').hex() if count and flags&4 else None
+        if count:self.check('Gradient data')
+        return dict(count=count,components=components,flags=flags,values=values,
+                    positions=positions,coefficients=coefficients)
+
+    def type_20(self, depth):
+        # Decoder table20 -> 0x18e0084d0 -> 0x18e0d934c. The embedded
+        # gradient constructor is 0x18dfa89b8 and requires five components.
+        flags=self.i32();self.check('Object')
+        gradient=self.gradient_data()
+        if gradient['components']!=5:raise ValueError('Gradient20 requires five stop components')
+        points=struct.unpack('<4d' if self.double_precision else '<4f',
+                             self.take(32 if self.double_precision else 16,'gradient points'))
+        atom=self.atom();mode=self.i32()
+        # Object constructor shifts wire flags by eight into its in-memory word.
+        color_function=self.obj(depth+1) if flags&8 else None
+        colorspace=self.colorspace();self.check('Gradient20')
+        return dict(type='Gradient20',flags=flags,gradient=gradient,points=list(points),
+                    atom=atom,mode=mode,color_function=color_function,colorspace=colorspace)
 
     def type_55(self, depth):  # String::decode 0x18dfcaa88: int32 length, bytes
         n = self.i32(); raw = self.take(n, 'string'); self.check('String')
@@ -250,7 +287,9 @@ def decode(data, attachments=()):
     Inline 40002 dumps from codex-interaction-2 start with an extra zero u32. Returns dict(header, commands)."""
     lead = 4 if data[:4] == b'\0\0\0\0' else 0
     flags, context = struct.unpack_from('<II', data, lead); time = struct.unpack_from('<d', data, lead + 8)[0]
-    s = Stream(data[lead + 16:], attachments, wide=bool(flags & 1), sanity=bool(flags & 8))
+    # Decoder ctor 0x18e006900 stores this flags word at +0x40;
+    # decode_doubles 0x18e006fe4 uses bit0 for raw doubles versus float32.
+    s = Stream(data[lead + 16:], attachments, wide=bool(flags & 1), sanity=bool(flags & 8),double_precision=bool(flags&1))
     try:s.commands()
     except ValueError as error:
         error.partial = getattr(s, 'out', []); error.stream = s; raise

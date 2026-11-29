@@ -156,6 +156,12 @@ class Launchd:
         self.requester_audit=message.get('sender_audit')
         if message['id'] not in (0x400000cc,0x400000cf,0x40000324,0x4000012d,0x40000322,0x40000320,0x40000323,0x400002c8,0x400000ce,0x4000032c,0x4000032b,0x400002cc) and not (message['id'] in (0x40000325,0x400002ce) and self.kernel.__dict__.get('task_world') is not None):
             import arm64_scout
+            # Routine 203 (keys handle, type 7, port, domain-port; no name) first seen 2026-11-19 in r99, the first Xcode run with
+            # __CFPREFERENCES_AVOID_DAEMON=1 (Reduce Transparency read from real preferences). Purpose unknown. INFERENCE: answered with
+            # ENOTSUP, the error this launchd gives for operations it does not have (as scout mode does); never success, no invented data.
+            if message['id']==0x400000cb:
+                self.kernel.record(dict(kind='bootstrap',action='unsupported-routine',routine=hex(message['id'])))
+                return dict(id=0x20000000,body=encode_dictionary({'error':arm64_scout.ENOTSUP}))
             if arm64_scout.enabled():
                 arm64_scout.note(self.kernel,'launchd',f'routine {message["id"]:#x}',f'error {arm64_scout.ENOTSUP}')
                 return dict(id=0x20000000,body=encode_dictionary({'error':arm64_scout.ENOTSUP}))
@@ -281,6 +287,7 @@ class Launchd:
             # Every service asked for, by name and answer, whatever the rolling trace drops: an absent daemon does not stop a run, so this is where it shows.
             asked=self.__dict__.setdefault('service_lookups',{});answer='provided' if request['name'] in self.services else 'not launchable here' if request['name'] in getattr(self,'pid_domain_services',{}) else 'absent'
             entry=asked.setdefault(request['name'],dict(name=request['name'],answer=answer,count=0,routine=hex(message['id'])));entry['count']+=1
+            entry['answer']=answer
         if request.get('name') in self.services:
             name=self.services[request['name']]
             # A service whose receive right now lives in another task can only be copied, not made here.
@@ -289,6 +296,7 @@ class Launchd:
             service=self.pid_domain_services[request['name']]
             launched=self.launch_service(request['name'],service)
             if launched is not None:
+                entry.update(answer='provided',launched_here=True)
                 return self.success({'error':0,'port':MachSend(launched)},[dict(name=launched,disposition=20 if self.kernel.ports[launched].get('receive') else 19)])
             # Registered (its bundle is loaded) but this system runs one guest process and cannot launch a service process.
             # The client-visible outcome of a service that cannot be used is the same as for an unavailable one: error 124,
@@ -303,6 +311,7 @@ class Launchd:
             except ImportError:launch_daemon=None
             launched=launch_daemon(self,request['name']) if launch_daemon else None
             if launched is not None:
+                entry.update(answer='provided',launched_here=True)
                 return self.success({'error':0,'port':MachSend(launched)},[dict(name=launched,disposition=20 if self.kernel.ports[launched].get('receive') else 19)])
         # Error key is read by real libxpc at0x184b69828. No such service exists.
         # 804 is inferred to share this error contract: measured named-service

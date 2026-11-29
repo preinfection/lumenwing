@@ -10,7 +10,7 @@ class Runner:
         if not getattr(self,'in_emulation',False):raise error
         self.stop_request=error;self.machine.emu_stop()
     def __init__(self,machine,bridge):
-        self.machine=machine; self.bridge=bridge; self.pending=None; self.state=None; self.use_count=True; self.live=None; self.retry_safe=False
+        self.machine=machine; self.bridge=bridge; self.pending=None; self.state=None; self.use_count=True; self.live=None; self.retry_safe=False; self.native_quantum=None
     @staticmethod
     def resume_after_fault(): pass
     def intercept(self,address):
@@ -59,7 +59,9 @@ class Runner:
             deadline=self.emu_deadline
             if deadline is not None and time.monotonic()>=deadline:
                 with self.watchdog_lock:
-                    if self.in_emulation:self.machine.emu_stop()
+                    if self.in_emulation:
+                        self.watchdog_stopped=True
+                        self.machine.emu_stop()
     def run(self,entry,sentinel,state,instructions,timeout_us):
         self.state=state; current=entry; emulated_us=host_us=0
         try:
@@ -67,7 +69,9 @@ class Runner:
                 remaining=instructions-state['instructions']; time_left=timeout_us-emulated_us
                 if remaining<=0 or time_left<=0: return
                 if self.watchdog_pid!=os.getpid(): self.start_watchdog()
-                self.pending=None; started=time.monotonic_ns(); Runner.active=self; self.emu_deadline=time.monotonic()+time_left/1000000; self.in_emulation=True
+                self.pending=None; started=time.monotonic_ns(); Runner.active=self; self.emu_deadline=time.monotonic()+time_left/1000000; self.watchdog_stopped=False
+                if self.native_quantum is not None:self.native_quantum.arm()
+                self.in_emulation=True
                 try: self.machine.emu_start(current,sentinel,timeout=0,count=remaining if self.use_count else 0)
                 except Exception as fault:
                     # arm64_fast_memory: no fault hooks inside Unicorn, so an unmapped access ends emu_start here, at a known instruction with
@@ -81,6 +85,9 @@ class Runner:
                     emulated_us+=(time.monotonic_ns()-started)//1000
                 request=self.__dict__.pop('stop_request',None)
                 if request is not None: raise request
+                if self.watchdog_stopped:return # An asynchronous stop is always final, even if a checkpoint also fired.
+                if self.native_quantum is not None and self.native_quantum.expired() and self.pending is None:
+                    self.pending=self.native_quantum.service;self.retry_safe=False
                 if self.pending is None: return # The guest finished, or the watchdog ended it; see above for why it is never resumed.
                 if time.monotonic()>=self.progress_at: self.progress_tick()
                 # dylib fixups, class registration and callbacks can map many

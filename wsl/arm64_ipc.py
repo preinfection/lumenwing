@@ -7,6 +7,8 @@ Service handlers run as virtual kernel services, not guest user processes.
 import collections,os,struct,time
 from dataclasses import dataclass,field
 from unicorn import UcError,arm64_const as regs
+_XREG=tuple(getattr(regs,f'UC_ARM64_REG_X{i}') for i in range(29))+(regs.UC_ARM64_REG_X29,regs.UC_ARM64_REG_X30)  # register ids, looked up once
+from arm64_reg_batch import read_x  # X0..Xn in one uc_reg_read_batch call
 from arm64_threads import ThreadedMachVM
 
 SUCCESS=0;SEND_INVALID_DATA=0x10000002;SEND_INVALID_DEST=0x10000003
@@ -14,6 +16,28 @@ SEND_TIMED_OUT=0x10000004;SEND_TOO_SMALL=0x10000008;SEND_INVALID_RIGHT=0x1000000
 RCV_INVALID_NAME=0x10004002;RCV_TIMED_OUT=0x10004003;RCV_TOO_LARGE=0x10004004
 RCV_INVALID_DATA=0x10004008;RCV_PORT_DIED=0x10004009
 BLOCKED=object()
+
+class _ReceiveWaiters(collections.deque):
+    """Index only ports with receivers, retaining port and receiver FIFO order."""
+    def __init__(self,kernel,ordinal,values=()):
+        super().__init__(values);self.kernel=kernel;self.ordinal=ordinal;self._sync()
+    def _sync(self):
+        if self:self.kernel.ipc_waiter_states[self.ordinal]=self
+        else:self.kernel.ipc_waiter_states.pop(self.ordinal,None)
+    def append(self,value):super().append(value);self._sync()
+    def appendleft(self,value):super().appendleft(value);self._sync()
+    def popleft(self):
+        value=super().popleft();self._sync();return value
+    def pop(self):
+        value=super().pop();self._sync();return value
+    def remove(self,value):super().remove(value);self._sync()
+    def clear(self):super().clear();self._sync()
+    def extend(self,values):
+        try:super().extend(values)
+        finally:self._sync()
+    def extendleft(self,values):
+        try:super().extendleft(values)
+        finally:self._sync()
 
 @dataclass
 class Right:
@@ -59,6 +83,7 @@ class IPCKernel(ThreadedMachVM):
         return result
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs);self.ipc_ports={};self.ipc_sequence=0
+        self.ipc_waiter_states={};self.ipc_waiter_serial=0;self.ipc_waiter_index_ready=True
         self.task_start_ns=time.time_ns()
         # The launcher creates the guest's first audit session. This is guest
         # configuration, not the host's session. AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS (0x10, bsm/audit.h) is true: this session has a WindowServer. LaunchServices NormalizeLSSessionID (0x185c0ce4c)
@@ -77,14 +102,28 @@ class IPCKernel(ThreadedMachVM):
         table=super().sysctl_named()
         table['kern.willshutdown']=((1,0x11000),struct.pack('<i',0)) # No shutdown has been requested in this guest kernel.
         return table
+    def _ensure_waiter_index(self):
+        # Old stopped/checkpointed kernels acquire the index once on resumption.
+        if getattr(self,'ipc_waiter_index_ready',False):return
+        self.ipc_waiter_states={};self.ipc_waiter_serial=0
+        for state in self.ipc_ports.values():
+            state['waiters']=_ReceiveWaiters(self,self.ipc_waiter_serial,state['waiters'])
+            self.ipc_waiter_serial+=1
+        self.ipc_waiter_index_ready=True
     def _port(self,name):
         port=self.ports.get(name)
         if port is None:return None
         if name not in self.ipc_ports:
             if port.get('receive') and not port.get('send'):port['urefs']=0
             port.setdefault('make_send_count',1 if port.get('receive') and port.get('send') else 0)
-            self.ipc_ports[name]=dict(queue=collections.deque(),waiters=collections.deque(),seqno=0,qlimit=5)
+            self._ensure_waiter_index()
+            waiters=_ReceiveWaiters(self,self.ipc_waiter_serial);self.ipc_waiter_serial+=1
+            self.ipc_ports[name]=dict(queue=collections.deque(),waiters=waiters,seqno=0,qlimit=5)
         return port
+    def port_sets(self,name):
+        """Current reverse memberships, maintained by insert/extract/destroy."""
+        port=self.ports.get(name)
+        return tuple(port.get('sets',())) if port is not None else ()
     def _audit(self):
         # Use the kernel's own task audit-token policy, not an unrelated host session.
         ndr=bytes((0,0,0,0,1,0,0,0))
@@ -247,10 +286,11 @@ class IPCKernel(ThreadedMachVM):
     def _expire(self):
         self.timers.expire()
         now=time.monotonic_ns()
-        for state in self.ipc_ports.values():
-            for waiter in list(state['waiters']):
+        self._ensure_waiter_index()
+        for _,waiters in sorted(self.ipc_waiter_states.items()):
+            for waiter in list(waiters):
                 if waiter['deadline'] is not None and waiter['deadline']<=now:
-                    state['waiters'].remove(waiter);self.wake(waiter['thread'],RCV_TIMED_OUT)
+                    waiters.remove(waiter);self.wake(waiter['thread'],RCV_TIMED_OUT)
     def _fire_request(self,right,number,name):
         """ipc_notify_send_possible, _dead_name or _port_deleted: NDR and the name, on the request's send-once right. A dead notify port drops it, as ipc_notify_should_send."""
         target=self._port(right.name)
@@ -476,14 +516,14 @@ class IPCKernel(ThreadedMachVM):
     def trap(self,number,pc):
         self._expire()
         if number==-46: # pid_for_task(task,*pid): this task's own process id. Measured asker: real code on r71, for its own task. From memory of xnu: anything else writes -1 and is KERN_FAILURE.
-            task,pointer=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in (0,1)];task&=0xffffffff
+            task,pointer=read_x(self.machine,2);task&=0xffffffff
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(task),hex(pointer)]);self.record(event)
             if not self.writable_pointer(pointer,4):return self.mach_return(pc,event,14)
             own=task==self.SELF
             self.machine.mem_write(pointer,struct.pack('<i',self.guest_pid if own else -1))
             return self.mach_return(pc,event,0 if own else 5)
         if number==-44: # task_name_for_pid, xnu bsd/vm/vm_unix.c1030..1126.
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(3)]
+            args=read_x(self.machine,3)
             target,pid,pointer=args;target&=0xffffffff;pid&=0xffffffff
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             name=0;value=5 # KERN_FAILURE: no such guest process or invalid target task.
@@ -498,7 +538,7 @@ class IPCKernel(ThreadedMachVM):
             event['taskNamePort']=hex(name)
             return self.mach_return(pc,event,value)
         if number==-100: # iokit_user_client_trap: IOConnectTrap6, eight arm64 args (XNU syscall_sw.c).
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(8)]
+            args=read_x(self.machine,8)
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             port=self.ports.get(args[0]&0xffffffff)
             from arm64_iosurface import BAD_ARGUMENT
@@ -508,7 +548,7 @@ class IPCKernel(ThreadedMachVM):
             else:raise ValueError(f'IOKit fast trap{args[1]} on {port["client"]["cls"]} is not implemented')
             return self.mach_return(pc,event,value)
         if number in (-41,-42): # mach_port_guard / mach_port_unguard
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(4)]
+            args=read_x(self.machine,4)
             task,name,guard,strict=args;name&=0xffffffff
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             port=self.ports.get(name);value=0
@@ -525,7 +565,7 @@ class IPCKernel(ThreadedMachVM):
                 port.update(context=0,guard=None,strict_guard=False)
             return self.mach_return(pc,event,value)
         if number==-25: # mach_port_destruct: release receive right and signed send urefs delta.
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(4)]
+            args=read_x(self.machine,4)
             task,name,delta,guard=args;delta&=0xffffffff;delta-=1<<32 if delta&0x80000000 else 0
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             port=self.ports.get(name);value=0
@@ -541,7 +581,7 @@ class IPCKernel(ThreadedMachVM):
                 self.remove_port(name,port)
             return self.mach_return(pc,event,value)
         if number==-76: # _kernelrpc_mach_port_type_trap(task,name,*type): xnu osfmk/ipc/mach_port.c mach_port_type.
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(3)]
+            args=read_x(self.machine,3)
             task,name,pointer=args[0],args[1]&0xffffffff,args[2]
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             port=self._port(name) if name not in (0,0xffffffff) else None;value=0
@@ -561,7 +601,7 @@ class IPCKernel(ThreadedMachVM):
                 self.machine.mem_write(pointer,struct.pack('<I',kind));event.update(type=hex(kind))
             return self.mach_return(pc,event,value)
         if number==-40: # _kernelrpc_mach_port_get_attributes_trap(task,name,flavor,info,*count): xnu osfmk/ipc/mach_port.c
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(5)]
+            args=read_x(self.machine,5)
             task,name,flavor,info,count_pointer=args;name&=0xffffffff;flavor&=0xffffffff
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             if task&0xffffffff!=self.SELF:return self.mach_return(pc,event,16)
@@ -577,7 +617,7 @@ class IPCKernel(ThreadedMachVM):
             self._port(name);self.machine.mem_write(info,struct.pack('<I',self.ipc_ports[name]['qlimit']))
             return self.mach_return(pc,event,0)
         if number==-77:
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(7)]
+            args=read_x(self.machine,7)
             task,name,kind,sync,notify,disposition,previous=args
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             value=0;port=self._port(name)
@@ -599,22 +639,22 @@ class IPCKernel(ThreadedMachVM):
                 if kind==70:port['nssync']=sync;self._check_no_senders(name)
             return self.mach_return(pc,event,value)
         if number in (-91,-92,-93,-94):
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(2)]
+            args=read_x(self.machine,2)
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             return self.mach_return(pc,event,self.timers.call(number,args))
         if number==-95:
             # mk_timer_arm_leeway(port, flags, deadline, leeway). Measured on r58: real UpdateCycle (UC::DriverCore::continueProcessing -> LoopTapCFRunLoop::timerArm) passes a timer port, flags 1,
             # a deadline on the guest clock, leeway 0; argument order from memory of XNU, consistent with those values. Flags and leeway only tune how late the system may fire it, so firing at the deadline is correct.
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(4)]
+            args=read_x(self.machine,4)
             if args[1] not in (0,1):raise ValueError(f'mk_timer_arm_leeway with unread flags {args[1]:#x}')
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             return self.mach_return(pc,event,self.timers.call(-93,[args[0],args[2]]))
         if number in (-43,-70):
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(4)]
+            args=read_x(self.machine,4)
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             return self.mach_return(pc,event,self.vouchers.activity(args) if number==-43 else self.vouchers.create(args))
         if number in (-16,-20,-21,-22,-23):
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(4)]
+            args=read_x(self.machine,4)
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             return self.mach_return(pc,event,self._port_operation(number,args))
         if number==-50:
@@ -622,7 +662,7 @@ class IPCKernel(ThreadedMachVM):
             self._port(name);event=dict(kind='mach',number=number,pc=hex(pc));self.record(event)
             return self.mach_return(pc,event,name)
         if number!=-47:return super().trap(number,pc)
-        args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(8)]
+        args=read_x(self.machine,8)
         event=dict(kind='mach',number=-47,pc=hex(pc),arguments=[hex(v) for v in args],thread=self.current.ident)
         self.record(event);self.active_event=event
         try:value=self.exchange(args,pc,event)
@@ -730,7 +770,7 @@ class IPCKernel(ThreadedMachVM):
         return payload
     def answer_getattrlist(self,pc):
         """getattrlist on the read-only view, if this form is one answered here: True when answered, False to fall through. A method of its own, as a running process keeps its first bsd_trap (arm64_process binds it at start), and this must be reloadable at a stop."""
-        args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(5)]
+        args=read_x(self.machine,5)
         count,reserved,common,volume,directory,file,fork=struct.unpack('<HHIIIII',bytes(self.read(args[1],24)))
         # reserved is not read: xnu checks only the count, from memory. Real CarbonCore FSMount::_getattrs passes an attrlist it may not have zeroed, r75.
         if count==5 and not common&~0xee27de2f and not directory&~0x3f and not file&~0x3e2f and not fork&~0x20 and not volume&~0xc07ef001:
@@ -767,7 +807,7 @@ class IPCKernel(ThreadedMachVM):
             return
         if number in (334,423): # __semwait_signal(cond,mutex,timeout,relative,sec,nsec) and its _nocancel twin, as real nanosleep, usleep and sleep use them: xnu kern_sig.c, returning ETIMEDOUT at the deadline. Its semaphore is the
             # thread's own and nothing here signals it; any other form stops by name.
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(6)]
+            args=read_x(self.machine,6)
             event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             if args[1]&0xffffffff or args[2]&0xffffffff!=1 or args[3]&0xffffffff!=1:raise ValueError(f'__semwait_signal form {[hex(v) for v in args[:4]]} is not implemented')
             self.active_event=event
@@ -775,7 +815,7 @@ class IPCKernel(ThreadedMachVM):
             return
         self._expire()
         if number==336:
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(6)]
+            args=read_x(self.machine,6)
             if args[0]==2 and args[2] in (2,3): # PROC_PIDTBSDINFO, and PROC_PIDTASKALLINFO, which is that then proc_taskinfo; this virtual task only.
                 needed=136 if args[2]==3 else 232
                 event=dict(kind='bsd',number=number,pc=hex(pc),call=2,pid=args[1],flavor=args[2]);self.record(event)
@@ -793,7 +833,7 @@ class IPCKernel(ThreadedMachVM):
                 self.machine.mem_write(args[4],data)
                 return self.bsd_return(pc,event,needed,0)
         if number in (0,180):
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(8)]
+            args=read_x(self.machine,8)
             indirect=number==0
             if indirect:
                 number=args.pop(0)&0xffffffff
@@ -803,7 +843,7 @@ class IPCKernel(ThreadedMachVM):
             event=dict(kind='bsd',number=number,pc=hex(pc),indirect=indirect,arguments=[hex(v) for v in args]);self.record(event)
             return self.bsd_return(pc,event,0,0)
         if number==347: # getfsstat64: this view exposes one local read-only mount at /.
-            buffer,size,flags=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(3)]
+            buffer,size,flags=read_x(self.machine,3)
             event=dict(kind='bsd',number=347,pc=hex(pc),capacity=size,flags=flags);self.record(event)
             if size&0x80000000:return self.bsd_return(pc,event,0,22)
             if not buffer:return self.bsd_return(pc,event,1,0)
@@ -823,7 +863,7 @@ class IPCKernel(ThreadedMachVM):
             return self.bsd_return(pc,event,os.pathconf(host,query),0)
         if number==220 and self.answer_getattrlist(pc):return
         if number==461: # getattrlistbulk(dirfd,alist,buffer,size,options). xnu vfs_attrlist.c getattrlistbulk, readdirattr.
-            args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(5)]
+            args=read_x(self.machine,5)
             descriptor,buffer,size,options=args[0]&0xffffffff,args[2],args[3],args[4]&0xffffffff
             event=dict(kind='bsd',number=461,pc=hex(pc),descriptor=descriptor,options=hex(options));self.record(event)
             entry=self.files.get(descriptor)
@@ -854,7 +894,7 @@ class IPCKernel(ThreadedMachVM):
             entry['position']=index;event.update(returned=packed)
             return self.bsd_return(pc,event,packed,0)
         if number in (48,329): # sigprocmask / __pthread_sigmask, per calling thread.
-            how,pointer,old_pointer=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(3)]
+            how,pointer,old_pointer=read_x(self.machine,3)
             old=getattr(self.current,'signal_mask',0);new=old;error=0
             if pointer:
                 try:mask=struct.unpack('<I',bytes(self.read(pointer,4)))[0]&~((1<<8)|(1<<16))
@@ -876,7 +916,7 @@ class IPCKernel(ThreadedMachVM):
             # work_interval_instance_start 0x180564bfc (6, id, instance, 96), _update 0x180564c4c (7) and _finish 0x180564ca4 (8): the instance is {u64 interval id, u64 instance id at +8, ...}; update and finish do
             # nothing in the library while +8 is zero, so start assigns it, which is inferred to be the kernel's part. Nothing here measures work, so the instance's telemetry stays as the library left it.
             # A work interval is a hint to the scheduler, and this one has no such scheduling: the ids are real and checked, and a notify changes nothing. Operation 5 and joinable intervals stop by name.
-            operation,ident,argument,length=(self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(4));operation&=0xffffffff
+            operation,ident,argument,length=read_x(self.machine,4);operation&=0xffffffff
             event=dict(kind='bsd',number=number,pc=hex(pc),operation=operation,id=ident,length=length);self.record(event)
             known=self.__dict__.setdefault('work_intervals',set())
             if operation==4:
@@ -904,20 +944,29 @@ class IPCKernel(ThreadedMachVM):
         return super().bsd_trap(number,pc)
     idle_budget_end=None
     def expire_due(self,now):
-        super().expire_due(now)
+        awakened=super().expire_due(now)
+        runnable_before={id(t) for t in self.threads.values() if t.runnable()}
         self.timers.expire()
+        awakened.extend((now,t) for t in self.threads.values() if t.runnable() and id(t) not in runnable_before)
         world=self.__dict__.get('task_world') # A busy thread must not stop this task hearing from its children: idle waits are the only other place that polls.
         if world is not None:world.poll()
+        return awakened
     def expire_earliest_deadline(self):
-        if os.environ.get('MACRUN_INPUT_DIR'): # A person may click at any moment, so an idle app waits in short slices, however far its next deadline is.
+        if os.environ.get('MACRUN_INPUT_DIR'):
             from arm64_window_input import poll_input
+            from arm64_window_input_fast import wait_for_input
             if poll_input(self):return
             waits=[t.deadline for t in self.threads.values() if t.state=='blocked' and t.deadline is not None]
             deadlines=[*waits,*([self.timers.next_deadline()] if self.timers.next_deadline() is not None else [])]
             now=time.monotonic_ns()
-            if not deadlines or min(deadlines)-now>100_000_000:
-                if self.idle_budget_end is not None and now>self.idle_budget_end:raise ValueError('Run time budget ended while every thread was idle, waiting for input')
-                time.sleep(0.1);return
+            if self.idle_budget_end is not None and now>self.idle_budget_end:raise ValueError('Run time budget ended while every thread was idle, waiting for input')
+            remaining=(min(deadlines)-now)/1e9 if deadlines else .1
+            if remaining>0:
+                # A real input notification interrupts the wait. A timer is
+                # expired only once its actual deadline has arrived below.
+                wait_for_input(self,min(.1,remaining))
+                if poll_input(self):return
+                if not deadlines or time.monotonic_ns()<min(deadlines):return
         timer=self.timers.next_deadline()
         if timer is None:return super().expire_earliest_deadline()
         waits=[t.deadline for t in self.threads.values() if t.state=='blocked' and t.deadline is not None]

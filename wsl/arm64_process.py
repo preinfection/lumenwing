@@ -50,6 +50,7 @@ def child_environment(pid):
     os.environ['MACRUN_CHILD_TASK']='1'
     os.environ['MACRUN_WRITABLE_ROOT_SHARED']='1' # One filesystem, as on a real system: what a helper records, its client must see. Only the first task of a run starts a fresh home.
     for key in ('MACRUN_INPUT_DIR','MACRUN_CHECKPOINT','MACRUN_CA_VIEW_DIR','MACRUN_CA_CAPTURE_DIR','MACRUN_PROGRESS','MACRUN_NATIVE_CAPTURE_REQUEST'):os.environ.pop(key,None)
+    if os.environ.get('MACRUN_CHILD_PROGRESS')=='1':os.environ['MACRUN_PROGRESS']='1'
     live=os.environ.get('MACRUN_LIVE_DIR')
     if live:
         folder=os.path.join(live,f'child-{pid}');os.makedirs(folder,exist_ok=True);os.environ['MACRUN_LIVE_DIR']=folder
@@ -63,9 +64,26 @@ class ProcessSupport:
         self.kernel=None;self.files={};self.next_descriptor=3;self.signal_mask=0
         self.cloexec=set();self.transitions=[]
         self.spawn_children=spawn_children;self.children={};self.finished_children=[]
+        self.file_extensions=None
+        if os.environ.get('MACRUN_FILE_EXTENSIONS')=='1':
+            from arm64_file_extensions import FileExtensions
+            self.file_extensions=FileExtensions()
+    def inherit_file_view(self,kernel):
+        """Exec changes the executable, not the filesystem visible to a task.
+
+        Keep only app bundles already admitted by the runner. Fork naturally
+        copies this tuple; service exec must not hide its client's bundle.
+        No parent folder or arbitrary host path is admitted.
+        """
+        bundle=kernel.file_roots[1] if kernel.file_roots else None
+        bundles=getattr(self,'view_bundles',())
+        if bundle is not None and str(bundle) not in bundles:bundles=(*bundles,str(bundle))
+        self.view_bundles=bundles;kernel.inherited_bundles=bundles
+        kernel.view_allowed=None
     def attach(self,kernel):
         from unicorn import arm64_const as regs
         self.kernel=kernel
+        kernel.process_file_view=self
         if not hasattr(self,'task_identity'):self.task_identity=kernel.guest_identity()
         kernel.task_identity=self.task_identity # exec replaces the image, not the task.
         if self.spawn_children:self.attach_world(kernel)
@@ -73,8 +91,9 @@ class ProcessSupport:
         kernel.files=self.files;kernel.next_descriptor=self.next_descriptor;kernel.signal_mask=self.signal_mask
         original=kernel.bsd_trap if 'bsd_trap' in vars(kernel) else (lambda number,pc,k=kernel:type(k).bsd_trap(k,number,pc))
         kernel.BSD_SYSCALLS=kernel.BSD_SYSCALLS|{59,244}|({7,400} if self.spawn_children else set())
+        from arm64_reg_batch import read_x
         def trap(number,pc):
-            args=[kernel.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(8)]
+            args=read_x(kernel.machine,8)  # X0..X7 in one batched read
             if self.spawn_children and number in (3,396) and isinstance(kernel.files.get(args[0]&0xffffffff,{}).get('handle'),self.host_pipe_end()):
                 event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);kernel.record(event)
                 self.pipe_read(args,pc,event)
@@ -291,6 +310,7 @@ class ProcessSupport:
             self.apply_file_actions(actions,close_others)
             self.other_task_paths={parent:k.main_path} # The parent's path, kept for the new image's kernel.
             child_environment(os.getpid())
+            if self.file_extensions is not None:self.file_extensions=self.file_extensions.fork()
             raise request
         os.close(writer);os.set_blocking(reader,False);theirs.close()
         link=self.world.add(ours,f'child {pid}')
@@ -393,9 +413,23 @@ class ProcessSupport:
         self.files.clear()
         self.kernel=None
         # A host-side rule, not macOS behavior: a guest process left running past its parent's run would hold memory nobody is watching.
+        # Diagnostic runs can let owned children write their terminal traces
+        # before the same bounded host cleanup. This is not a guest exit code.
+        graceful=os.environ.get('MACRUN_CHILD_REPORT_ON_CLOSE')=='1'
+        deadline=time.monotonic()+1 if graceful else 0
+        if graceful:
+            for pid in self.__dict__.get('children',{}):
+                try:os.kill(pid,signal.SIGTERM)
+                except ProcessLookupError:pass
         for pid,child in list(self.__dict__.get('children',{}).items()):
             os.close(child['pipe'])
-            try:os.kill(pid,signal.SIGKILL);os.waitpid(pid,0)
+            try:
+                reaped=0
+                while graceful and time.monotonic()<deadline:
+                    reaped,_=os.waitpid(pid,os.WNOHANG)
+                    if reaped:break
+                    time.sleep(.005)
+                if not reaped:os.kill(pid,signal.SIGKILL);os.waitpid(pid,0)
             except OSError:pass
         self.__dict__.get('children',{}).clear()
 

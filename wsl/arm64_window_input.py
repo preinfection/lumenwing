@@ -38,7 +38,25 @@ def log_input(kernel, folder, **fields):
         log.write(json.dumps(dict(entry, at=now)) + '\n')
 
 
-TRACED_METHODS = ('-[NSApplication(NSEventRouting) sendEvent:]', '-[NSWindow(NSEventRouting) sendEvent:]', '-[NSWindow(NSEventRouting) _reallySendEvent:isDelayedEvent:]',
+TRACED_METHODS = ('-[NSApplication(NSEventRouting) sendEvent:]', '-[NSWindow(NSEventRouting) sendEvent:]', '-[NSWindow(NSEventRouting) _reallySendEvent:isDelayedEvent:]', '-[NSWindow screen]',
+                  '-[NSScrollView scrollWheel:]', '-[NSClipView scrollToPoint:]', '-[NSClipView _immediateScrollToPoint:]',
+                  '-[NSClipView setBoundsOrigin:]', '-[NSScrollView reflectScrolledClipView:]', '-[NSResponder scrollWheel:]',
+                  '-[NSClipView _animatedScrollToPoint:]', '-[NSScrollAnimationHelper scrollToPoint:]',
+                  '-[NSScrollAnimationHelper setCurrentProgress:]', '-[NSScrollAnimationHelper _displayLinkProvider]',
+                  '-[NSScrollingBehaviorLegacy scrollView:scrollWheelWithEvent:]',
+                  '-[NSScrollingBehaviorConcurrentVBL scrollView:scrollWheelWithEvent:]',
+                  '-[NSScrollingBehaviorSingleThreadedVBL scrollView:scrollWheelWithEvent:]',
+                  '-[NSScrollingBehaviorSingleThreadedVBL _advanceTimeWithDisplayLink:]',
+                  '-[NSScrollingBehaviorSingleThreadedVBL scrollingAnimatorTrackingMayBegin:]',
+                  '-[NSScrollingBehaviorSingleThreadedVBL scrollingAnimatorTrackingBegan:]',
+                  '-[NSScrollingBehaviorSingleThreadedVBL scrollingAnimatorTrackingEnded:]',
+                  '-[NSScreen(NSDisplayLink) displayLinkWithTarget:selector:]',
+                  '-[NSScreen(NSDisplayLinkInternal) _displayLinkWithOptions:target:selector:]',
+                  '-[CADisplayLink addToRunLoop:forMode:]', '-[CADisplayLink setPaused:]',
+                  '__ZN2CA7Display11DisplayLink19update_timer_lockedEb',
+                  '__ZN2CA7Display11DisplayLink18start_timer_lockedEv',
+                  '__ZN2CA7Display11DisplayLink14dispatch_itemsEyyy',
+                  '-[_NSScrollingClipViewAnimation _advanceWithDisplayLink:]',
                   '-[NSScroller hitTest:]', '-[NSScroller testPart:]', '-[NSScroller mouseDown:]', '-[NSScroller trackKnob:]', '-[NSScroller trackPagingArea:]',
                   '-[NSScrollerImp setExpanded:]', '-[NSScrollerImp mouseEnteredScroller]', '-[NSResponder mouseDown:]', '-[NSView mouseDown:]', '-[NSTextView mouseDown:]')
 TRACE_LIMIT = 2000
@@ -61,17 +79,18 @@ def install_input_trace(kernel, folder):
     from unicorn import UC_HOOK_CODE
     import arm64_progress
     loader = getattr(getattr(kernel.read, '__self__', None), 'loader', None)
-    images = [image for image in getattr(loader, 'images', ()) if str(image.path).endswith('/AppKit')]
+    images = [image for image in getattr(loader, 'images', ()) if str(image.path).rsplit('/',1)[-1] in ('AppKit','QuartzCore')]
     if not images:
         log_input(kernel, folder, action='input trace not installed: AppKit is not loaded')
         return
-    table = arm64_progress.Table(images[0])
     wanted = set(TRACED_METHODS)
     found = {}
-    for address, strx in zip(table.addresses, table.strings):
-        text = table.text(strx)
-        if text in wanted:
-            found[text] = address
+    for image in images:
+        table = arm64_progress.Table(image)
+        for address, strx in zip(table.addresses, table.strings):
+            text = table.text(strx)
+            if text in wanted:
+                found[text] = address
     count = [0]
 
     def watching(name):
@@ -79,12 +98,47 @@ def install_input_trace(kernel, folder):
             if count[0] < TRACE_LIMIT:
                 count[0] += 1
                 try:
+                    entry = dict(kind='input-trace', method=name, at=time.time())
+                    if name in ('-[NSClipView scrollToPoint:]', '-[NSClipView _immediateScrollToPoint:]', '-[NSClipView setBoundsOrigin:]'):
+                        try:
+                            import struct
+                            from unicorn.arm64_const import UC_ARM64_REG_D0, UC_ARM64_REG_D1, UC_ARM64_REG_X0, UC_ARM64_REG_X2, UC_ARM64_REG_X3
+                            entry.update(receiver=uc.reg_read(UC_ARM64_REG_X0),
+                                         point_fpr=[struct.unpack('<d', struct.pack('<Q', uc.reg_read(reg)))[0] for reg in (UC_ARM64_REG_D0, UC_ARM64_REG_D1)],
+                                         point_gpr=[uc.reg_read(UC_ARM64_REG_X2), uc.reg_read(UC_ARM64_REG_X3)])
+                        except Exception as problem:
+                            entry['register_error'] = repr(problem)
                     with open(os.path.join(folder, LOG_NAME), 'a') as log:
-                        log.write(json.dumps(dict(kind='input-trace', method=name, at=time.time())) + '\n')
+                        log.write(json.dumps(entry) + '\n')
                 except OSError:
                     pass  # A full disk must not disturb the guest.
         return hit
     kernel.input_trace_hooks = [kernel.machine.hook_add(UC_HOOK_CODE, watching(name), begin=address, end=address) for name, address in found.items()]
+    if found.get('-[NSWindow screen]')==0x18a4daea0:
+        from unicorn.arm64_const import UC_ARM64_REG_X0,UC_ARM64_REG_X19,UC_ARM64_REG_X20,UC_ARM64_REG_X21
+        observed={}
+        def screen_check(label,screen_register,owner_register):
+            def hit(uc,address,size,user):
+                pair=(uc.reg_read(owner_register),uc.reg_read(screen_register))
+                if observed.get(label)==pair:return
+                observed[label]=pair
+                with open(os.path.join(folder,LOG_NAME),'a') as log:
+                    log.write(json.dumps(dict(kind='scroll-screen-check',site=label,owner=pair[0],screen=pair[1],at=time.time()))+'\n')
+            return hit
+        kernel.input_trace_hooks.append(kernel.machine.hook_add(UC_HOOK_CODE,screen_check('NSWindow screen result',UC_ARM64_REG_X0,UC_ARM64_REG_X19),begin=0x18a4daed0,end=0x18a4daed0))
+        if found.get('-[NSScrollingBehaviorSingleThreadedVBL scrollingAnimatorTrackingBegan:]')==0x18af2adb0:
+            kernel.input_trace_hooks.append(kernel.machine.hook_add(UC_HOOK_CODE,screen_check('scroll display-link screen gate',UC_ARM64_REG_X21,UC_ARM64_REG_X20),begin=0x18af2ae1c,end=0x18af2ae1c))
+            kernel.input_trace_hooks.append(kernel.machine.hook_add(UC_HOOK_CODE,screen_check('scroll created display link',UC_ARM64_REG_X0,UC_ARM64_REG_X20),begin=0x18af2af08,end=0x18af2af08))
+        if found.get('__ZN2CA7Display11DisplayLink19update_timer_lockedEb')==0x18ddd7c28:
+            from unicorn.arm64_const import UC_ARM64_REG_Q8
+            def timer_period(uc,address,size,user):
+                import struct
+                pair=(uc.reg_read(UC_ARM64_REG_X19),uc.reg_read(UC_ARM64_REG_Q8)&((1<<64)-1))
+                if observed.get('timer period')==pair:return
+                observed['timer period']=pair
+                with open(os.path.join(folder,LOG_NAME),'a') as log:
+                    log.write(json.dumps(dict(kind='scroll-display-link-period',owner=pair[0],period=struct.unpack('<d',struct.pack('<Q',pair[1]))[0],at=time.time()))+'\n')
+            kernel.input_trace_hooks.append(kernel.machine.hook_add(UC_HOOK_CODE,timer_period,begin=0x18ddd7ca0,end=0x18ddd7ca0))
     kernel.machine.ctl_flush_tb()
     log_input(kernel, folder, action='input trace installed', methods=sorted(found), missing=sorted(wanted - set(found)))
 

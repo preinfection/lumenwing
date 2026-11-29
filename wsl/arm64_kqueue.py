@@ -51,12 +51,60 @@ class Knote:
         self.ident, self.filter, self.flags, self.qos, self.udata, self.sfflags, self.xflags, self.sdata = kev[:8]
         self.ext = list(kev[8:]); self.disabled = False; self.active = False; self.queued = False
 
+class _Knotes(dict):
+    """Mach-port notifications visit matching notes, in original insertion order."""
+    def __init__(self,owner=None,registry=None):
+        super().__init__();self.ports={};self.order={};self.serial=0
+        self.owner=owner;self.registry=registry  # registry: port name -> {queue: None} of queues with a knote on it (shared by the process's queues)
+    def _remove_port(self,key,kn):
+        if kn.filter==EVFILT_MACHPORT:
+            entries=self.ports[kn.ident];entries.pop(key)
+            if not entries:
+                self.ports.pop(kn.ident)
+                if self.registry is not None:
+                    queues=self.registry.get(kn.ident)
+                    if queues is not None:
+                        queues.pop(self.owner,None)
+                        if not queues:self.registry.pop(kn.ident)
+    def __setitem__(self,key,kn):
+        if key in self:self._remove_port(key,self[key])
+        else:self.order[key]=self.serial;self.serial+=1
+        super().__setitem__(key,kn)
+        if kn.filter==EVFILT_MACHPORT:
+            self.ports.setdefault(kn.ident,{})[key]=kn
+            if self.registry is not None:self.registry.setdefault(kn.ident,{})[self.owner]=None
+    def __delitem__(self,key):
+        self._remove_port(key,self[key]);super().__delitem__(key);self.order.pop(key)
+    def pop(self,key,*default):
+        if key not in self:
+            if default:return default[0]
+            raise KeyError(key)
+        value=self[key];del self[key];return value
+    def clear(self):
+        if self.registry is not None:
+            for name in self.ports:
+                queues=self.registry.get(name)
+                if queues is not None:
+                    queues.pop(self.owner,None)
+                    if not queues:self.registry.pop(name)
+        super().clear();self.ports.clear();self.order.clear()
+    def for_port(self,name):
+        entries=self.ports.get(name)
+        if not entries:return ()
+        if len(entries)==1:return list(entries.values())  # one watcher: registration order is trivially kept
+        return [entries[key] for key in sorted(entries,key=self.order.__getitem__)]
+
 
 class KQueue:
     """The process's workqueue kqueue (struct kqworkq): knotes keyed by (ident, filter), or with udata for EV_UDATA_SPECIFIC.
     Workloops (struct kqworkloop) are KQueue objects too, with a dynamic id, an owner and one servicer request."""
-    def __init__(self, kernel, workloop_id=None):
-        self.kernel = kernel; self.knotes = {}; self.workloop_id = workloop_id; self.workloops = {}
+    def __init__(self, kernel, workloop_id=None, root=None):
+        # root: the process's workqueue kqueue. Its port_queues index says which queues watch each Mach port, so a posted
+        # message visits only those (in creation order: the kqueue first, then workloops) instead of every workloop.
+        self.root = root if root is not None else self
+        if root is None: self.port_queues = {}; self.created = 0
+        self.root.created += 1; self.serial = self.root.created
+        self.kernel = kernel; self.knotes = _Knotes(self, self.root.port_queues); self.workloop_id = workloop_id; self.workloops = {}
         self.owner = None; self.request_qos = 0; self.request_pending = False; self.servicer = None
         self.manager_pending = False; self.manager_servicer = None
 
@@ -66,7 +114,7 @@ class KQueue:
         if found is not None and flags & KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST: return EEXIST, None
         if found is None:
             if flags & KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST: return ENOENT, None
-            found = self.workloops[ident] = KQueue(self.kernel, ident)
+            found = self.workloops[ident] = KQueue(self.kernel, ident, self.root)
         return 0, found
 
     def kevent_id(self, args, event):
@@ -145,8 +193,12 @@ class KQueue:
                 else:self.kernel.workloop_wakeup(queue)
 
     def machport_posted(self,name):
-        for queue in [self,*self.workloops.values()]:
-            for kn in list(queue.knotes.values()):
+        watching=self.root.port_queues.get(name)
+        if not watching:return  # no queue of the process has a knote on this port (the common case)
+        queues=list(watching) if len(watching)==1 else sorted(watching,key=lambda q:q.serial)
+        for queue in queues:
+            if queue is not self and self.workloops.get(queue.workloop_id) is not queue:continue  # not one of this queue's
+            for kn in queue.knotes.for_port(name):
                 if kn.filter!=EVFILT_MACHPORT or kn.ident!=name or kn.disabled:continue
                 kn.active=queue.machport_ready(name)
                 if kn.active:
@@ -174,9 +226,7 @@ class KQueue:
         else:data=actual;fflags=kn.sfflags
         kn.active=self.machport_ready(kn.ident)
         if flags&EV_DISPATCH:kn.disabled=True
-        if flags&EV_ONESHOT:
-            for key,value in list(self.knotes.items()):
-                if value is kn:del self.knotes[key]
+        if flags&EV_ONESHOT:self.finish_oneshot(kn)
         k.record(dict(kind='kqueue',action='machport receive',port=hex(kn.ident),buffer=hex(ext[0]),bytes=ext[1],status=fflags))
         return KEVENT_QOS.pack(kn.ident,kn.filter,flags,kn.qos,kn.udata,fflags,kn.xflags,data,*ext)
 
@@ -350,6 +400,14 @@ class KQueue:
         self.kernel.timers.knote_arm(self, kn)
         return 0, deadline <= now_ns()
 
+    def finish_oneshot(self,kn):
+        # XNU knote_process: ONESHOT + DISPATCH2 keeps a disabled tombstone
+        # until explicit deletion or the final enabled EV_DELETE delivery.
+        if kn.flags&EV_DISPATCH2==EV_DISPATCH2 and not getattr(kn,'deferdelete',False):
+            kn.deferdelete=True;kn.disabled=True;kn.active=False;return
+        for key,value in list(self.knotes.items()):
+            if value is kn:del self.knotes[key]
+
     def workloop_events(self, manager=None):
         """kqworkloop_begin_processing + filt_wlprocess: the active knotes' events, consumed (EV_CLEAR).
         On the workqueue kqueue, manager chooses the manager bucket (True) or the others (False)."""
@@ -357,14 +415,18 @@ class KQueue:
         for kn in list(self.knotes.values()):
             if not kn.active or kn.disabled: continue
             if manager is not None and manager != bool(kn.qos & PRIORITY_EVENT_MANAGER_FLAG): continue
+            if getattr(kn,'deferdelete',False):
+                events.append(KEVENT_QOS.pack(kn.ident,kn.filter,EV_DISPATCH2|EV_ONESHOT|EV_DELETE,kn.qos,kn.udata,0,0,0,0,0,0,0))
+                self.finish_oneshot(kn)
+                if len(events)==16:break
+                continue
             if kn.filter == EVFILT_TIMER:  # filt_timerprocess: fires so far in data, and the raw deadline stays hidden
                 events.append(KEVENT_QOS.pack(kn.ident, kn.filter, kn.flags, kn.qos, kn.udata, 0, kn.xflags, kn.sdata or 1, 0, *kn.ext[1:]))
                 kn.sdata = 0; kn.active = False
                 if kn.flags & EV_DISPATCH: kn.disabled = True
                 if kn.flags & EV_ONESHOT:
                     self.kernel.timers.knote_cancel(kn)
-                    for key, value in list(self.knotes.items()):
-                        if value is kn: del self.knotes[key]
+                    self.finish_oneshot(kn)
                 if len(events) == 16: break  # WQ_KEVENT_LIST_LEN
                 continue
             if kn.filter == EVFILT_WORKLOOP and self.owner is not None: continue  # stays active until ownership ends
@@ -376,9 +438,7 @@ class KQueue:
                 events.append(KEVENT_QOS.pack(kn.ident,kn.filter,kn.flags,kn.qos,kn.udata,kn.sfflags&NOTE_FFLAGSMASK,kn.xflags,kn.sdata,*kn.ext))
                 if kn.flags&EV_CLEAR:kn.active=False
                 if kn.flags&EV_DISPATCH:kn.disabled=True
-                if kn.flags&EV_ONESHOT:
-                    for key,value in list(self.knotes.items()):
-                        if value is kn:del self.knotes[key]
+                if kn.flags&EV_ONESHOT:self.finish_oneshot(kn)
                 continue
             if kn.filter==EVFILT_PROC: # filt_proc: which watched events happened, and with NOTE_EXITSTATUS the wait status in data. A process ends once, so this is its only event.
                 fired=NOTE_EXIT&kn.sfflags
@@ -386,9 +446,7 @@ class KQueue:
                 events.append(KEVENT_QOS.pack(kn.ident,kn.filter,kn.flags,kn.qos,kn.udata,fired,kn.xflags,kn.sdata,*kn.ext))
                 kn.active=False
                 if kn.flags&EV_DISPATCH:kn.disabled=True
-                if kn.flags&EV_ONESHOT:
-                    for key,value in list(self.knotes.items()):
-                        if value is kn:del self.knotes[key]
+                if kn.flags&EV_ONESHOT:self.finish_oneshot(kn)
                 continue
             if kn.filter != EVFILT_WORKLOOP:
                 raise ValueError(f'delivering EVFILT_{FILTERS.get(kn.filter, kn.filter)} events on a workloop is not implemented')
@@ -439,9 +497,13 @@ class KQueue:
                 result = False  # active only when the kernel posts pressure or limit events; this kernel posts none
             self.knotes[key] = kn
         elif flags & EV_DELETE:
-            if not flags & EV_ENABLE and kn.flags & EV_DISPATCH2 == EV_DISPATCH2 and kn.disabled: return fail(EINPROGRESS)
+            if not flags & EV_ENABLE and kn.flags & EV_DISPATCH2 == EV_DISPATCH2 and kn.disabled:
+                kn.deferdelete=True;return fail(EINPROGRESS)
             if kind == EVFILT_TIMER: self.kernel.timers.knote_cancel(kn)
             del self.knotes[key]; return
+        elif getattr(kn,'deferdelete',False):
+            result=bool(flags&EV_ENABLE)
+            if flags&EV_DISABLE:kn.disabled=True
         elif kind == EVFILT_TIMER:
             if flags & EV_DISABLE: kn.disabled = True
             error, result = self.timer_set(kn, kev)

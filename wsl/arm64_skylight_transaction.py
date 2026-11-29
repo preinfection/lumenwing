@@ -179,6 +179,9 @@ STATE_OPERATIONS = {
 }
 STATE_OPERATIONS[0x0f] = _fields('SetWindowTransform', 'window', 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8')  # Eight numbers, measured twice. Their meanings are not read.
 STATE_OPERATIONS[0x6e] = _fields('SetWindowCornerRadii', 'window', 'first', 'second', 'third', 'fourth')  # Four numbers; their meanings are not read.
+# 0x11: function name NOT read. Layout measured from real AppKit's stream on 2026-11-29 (Xcode welcome window -> New Project, What's New
+# window 6): 11 | 10 06 | 00, then the next operation (03 SetWindowAlpha) starts cleanly, so window then one number. State only.
+STATE_OPERATIONS[0x11] = _fields('Opcode0x11', 'window', 'value')
 STATE_OPERATIONS[0x44] = ('SetWindowDirectTouchEventShapePath', _bounds_path)
 STATE_OPERATIONS[0x46] = ('SetWindowEventShapePath', _bounds_path)
 # Window then region, measured with a real CGSNewRegionWithRect region (work/claude-2/txtruth2.py). State only, as the shapes above are.

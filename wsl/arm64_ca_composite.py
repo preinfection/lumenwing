@@ -39,6 +39,8 @@ def composite(result, read_attachment, width=None, height=None):
     R = objs.get(root)
     if not R: raise ValueError('commit names no root layer object')
     g0 = layer_geometry(R); W = int(width or g0['bounds'][2]); H = int(height or g0['bounds'][3])
+    if W <= 0 or H <= 0 or W * H > 7680 * 4320:
+        raise ValueError(f'unsupported compositor frame size: {W}x{H}')
     out = np.zeros((H, W, 4), np.float32); report = dict(drawn=[], skipped=[])
 
     def pixel_source(shm):
@@ -54,26 +56,11 @@ def composite(result, read_attachment, width=None, height=None):
 
     def draw_image(img, rect, clip, op, flipped):
         if img.get('type') != 'Image': report['skipped'].append(f"contents {img.get('type')} not drawn"); return
-        src = pixel_source(img['shmem'])
         fmt, iw, ih, rb = img['format'], img['width'], img['height'], img['rowbytes'][0]
-        if src is None: report['skipped'].append(f'image {iw}x{ih}: no pixel source'); return
         # 1: BGRA (red byte 2, opacity byte 3); 11: RGBA (red byte 0, opacity byte 3), per format_red_component_at_value and
         # format_opacity_at_value; premultiplied INFERRED. 9: A8.
         if fmt not in (1, 9, 11): report['skipped'].append(f'image format {fmt} not drawn'); return
         bpp = 1 if fmt == 9 else 4
-        raw = np.frombuffer(src, np.uint8)[:rb * ih]
-        if raw.size < rb * ih: raw = np.pad(raw, (0, rb * ih - raw.size))
-        a = raw.reshape(ih, rb)[:, :iw * bpp]
-        if fmt == 1: px = a.reshape(ih, iw, 4).astype(np.float32) / 255
-        elif fmt == 11: px = a.reshape(ih, iw, 4)[..., [2, 1, 0, 3]].astype(np.float32) / 255
-        else:
-            # A8 colored by the Texture's tint (Texture +72..+88, named "tint" by Image::show 0x18ddf2eac; decoded when flags bit 12).
-            # Blend = coverage * tint, premultiplied: INFERRED. No tint: black, a display choice (reported).
-            tint = img['texture'].get('extra'); cov = a.astype(np.float32) / 255
-            if tint: r_, g_, b_, a_ = struct.unpack('<4f', bytes.fromhex(tint)[:16])
-            else: r_ = g_ = b_ = 0.0; a_ = 1.0; report['skipped'].append('A8 image without tint shown black')
-            px = np.zeros((ih, iw, 4), np.float32); al = cov * a_
-            px[..., 0] = b_ * al; px[..., 1] = g_ * al; px[..., 2] = r_ * al; px[..., 3] = al
         # Row 0 at the screen top: CA puts row 0 at the layer's local max-y and compensates when contentsAreFlipped (odd number of
         # flipped superlayers); both flip with the same parity, so on screen row 0 is always at the top (derivation, see module doc).
         x0, y0, x1, y1 = rect; cx0, cy0, cx1, cy1 = clip
@@ -81,12 +68,32 @@ def composite(result, read_attachment, width=None, height=None):
         dx0 = max(int(np.floor(max(x0, cx0))), 0); dx1 = min(int(np.ceil(min(x1, cx1))), W)
         dy0 = max(int(np.floor(max(y0, cy0))), 0); dy1 = min(int(np.ceil(min(y1, cy1))), H)
         if dx0 >= dx1 or dy0 >= dy1: return
+        if iw <= 0 or ih <= 0 or rb < iw * bpp:
+            report['skipped'].append(f'image {iw}x{ih}: invalid row layout'); return
+        src = pixel_source(img['shmem'])
+        if src is None: report['skipped'].append(f'image {iw}x{ih}: no pixel source'); return
+        if len(src) < rb * (ih - 1) + iw * bpp:
+            report['skipped'].append(f'image {iw}x{ih}: truncated pixel source'); return
         xs = ((np.arange(dx0, dx1) + 0.5 - x0) / (x1 - x0) * iw).astype(int).clip(0, iw - 1)
         ys = ((y1 - (np.arange(dy0, dy1) + 0.5)) / (y1 - y0) * ih).astype(int).clip(0, ih - 1)  # image row 0 at the rect's top
-        patch = px[ys][:, xs] * op
-        rows = H - 1 - np.arange(dy0, dy1)  # window y up -> frame rows top-down
-        dst = out[rows, dx0:dx1]
-        out[rows, dx0:dx1] = patch + dst * (1 - patch[..., 3:4])
+        # Sample both axes before converting to float, so clipped layers only
+        # allocate and convert pixels that can actually reach the frame.
+        pixels = np.ndarray((ih, iw, bpp), dtype=np.uint8, buffer=src, strides=(rb, bpp, 1))
+        sample = pixels[ys[:, None], xs]
+        if fmt == 9:
+            # A8 coverage multiplied by the decoded premultiplied tint (inferred).
+            tint = img['texture'].get('extra')
+            if tint: r_, g_, b_, a_ = struct.unpack('<4f', bytes.fromhex(tint)[:16])
+            else: r_ = g_ = b_ = 0.0; a_ = 1.0; report['skipped'].append('A8 image without tint shown black')
+            alpha = (sample.astype(np.float32) / 255) * a_
+            patch = alpha * np.array([b_, g_, r_, 1], dtype=np.float32)
+        else:
+            patch = (sample if fmt == 1 else sample[..., [2, 1, 0, 3]]).astype(np.float32)
+            patch /= 255
+        patch *= op
+        dst = out[H - dy1:H - dy0, dx0:dx1][::-1]  # window y up -> frame rows top-down
+        dst *= 1 - patch[..., 3:4]
+        dst += patch
         report['drawn'].append(f'image {iw}x{ih} fmt{fmt} -> window ({x0:.0f},{y0:.0f})-({x1:.0f},{y1:.0f}) y-up, visible rows {dy0}-{dy1}')
 
     def visit(L, ox, oy, ys, clip, opacity, parity):

@@ -4,7 +4,7 @@ Each guest is compiled C that calls real cache functions by address in native ru
 initializer registers with bsdthread_register exactly as on a Mac. A passing test shows the named behaviour of
 those real functions on this kernel; it does not show that any framework or app works.
 """
-import importlib.util, subprocess, sys, tempfile, unittest
+import importlib.util, os, subprocess, sys, tempfile, unittest
 from unittest import mock
 from pathlib import Path
 
@@ -66,6 +66,26 @@ def calls(result, number):
 
 @unittest.skipUnless(CACHE.exists(), 'Apple cache not provisioned')
 class RealPthread(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('MACRUN_NATIVE_QUANTUM'), 'Native checkpoint is opt-in')
+    def test_compute_only_thread_gives_way_without_a_guest_system_call(self):
+        result=guest(r'''
+static volatile int started=0,done=0;
+static void *work(void *arg){
+    started=1;
+    while(!done){ __asm__ volatile("" ::: "memory"); }
+    return (void*)35;
+}
+int main(void){
+    void *thread=0,*value=0;
+    if(CREATE(&thread,0,work,0))return 90;
+    while(!started)YIELD();
+    done=1;
+    if(JOIN(thread,&value))return 91;
+    return (int)(long)value+7;
+}''',THREADS+['_sched_yield'],timeout_s=5)
+        self.assertEqual(result['exitCode'],42)
+        self.assertGreater(result['nativeSchedulingQuantum']['yields'],0)
+
     def test_real_pthread_create_runs_the_thread_and_join_returns_its_value(self):
         result = guest(r'''
 static void *work(void *arg){ *(volatile int*)arg=7; return (void*)(long)35; }
@@ -122,6 +142,35 @@ int main(void){
     return 42;
 }''', MUTEX + ['_pthread_cond_init', '_pthread_cond_timedwait_relative_np', '_mach_absolute_time'])
         self.assertEqual(result['exitCode'], 42)
+    def test_deadline_preemption_does_not_wait_for_a_compute_slice(self):
+        with mock.patch.dict('os.environ',{'MACRUN_DEADLINE_PREEMPT':'1'}):
+            result = guest(r'''
+static long mutex[8] __attribute__((aligned(16))), cond[6] __attribute__((aligned(16)));
+struct State { volatile int armed, seen; volatile u64 elapsed; };
+static void *work(void *arg){
+    struct State *s=arg;
+    struct timespec_ wait={0,50000000};
+    LOCK(mutex);
+    u64 start=((u64(*)(void))N_mach_absolute_time)();
+    s->armed=1;
+    ((int(*)(void*,void*,struct timespec_*))N_pthread_cond_timedwait_relative_np)(cond,mutex,&wait);
+    s->elapsed=((u64(*)(void))N_mach_absolute_time)()-start;
+    s->seen=1;UNLOCK(mutex);return 0;
+}
+int main(void){
+    struct State s={0};void *thread=0;
+    MUTEX_INIT(mutex,0);((int(*)(void*,void*))N_pthread_cond_init)(cond,0);
+    if(CREATE(&thread,0,work,&s))return 90;
+    u64 start=((u64(*)(void))N_mach_absolute_time)();
+    while(!s.seen)if(((u64(*)(void))N_mach_absolute_time)()-start>10000000000ul)return 91;
+    if(JOIN(thread,0))return 92;
+    char text[32];int n=31;text[n--]='\n';u64 value=s.elapsed;
+    do{text[n--]='0'+value%10;value/=10;}while(value);
+    ((long(*)(int,const void*,u64))N_write)(1,text+n+1,31-n);
+    return s.armed && s.elapsed>=50000000 && s.elapsed<150000000 ? 42 : 93;
+}''', MUTEX + ['_pthread_cond_init','_pthread_cond_timedwait_relative_np','_mach_absolute_time','_write'])
+        self.assertEqual(result['exitCode'],42,(result['stdout'],result.get('guestThreads')))
+        self.assertGreaterEqual(result['guestThreads']['deadlinePreemptions'],1)
     def test_a_short_blocking_program_is_not_preempted(self):
         # Under a slice nothing changes: the interleaving is still a pure function of the guest's own calls.
         result = guest(r'''
@@ -739,8 +788,11 @@ int main(void){
     if(!loop)return 90;
     ((void(*)(void*,void*,void(*)(void*)))N_dispatch_async_f)(loop,(void*)42L,work);
     if(((long(*)(void*,unsigned long))N_dispatch_semaphore_wait)(sema,~0UL))return 92;
+    /* Signalling makes main runnable before the callback returns. Let the
+       servicer finish and park before process exit, also with short slices. */
+    ((int(*)(void))N_sched_yield)();
     return value;
-}""", ['_dispatch_workloop_create', '_dispatch_async_f', '_dispatch_semaphore_create', '_dispatch_semaphore_wait', '_dispatch_semaphore_signal'])
+}""", ['_dispatch_workloop_create', '_dispatch_async_f', '_dispatch_semaphore_create', '_dispatch_semaphore_wait', '_dispatch_semaphore_signal', '_sched_yield'])
         self.assertEqual(result['exitCode'], 42)
         actions = [e['action'] for e in thread_events(result)]
         self.assertIn('workloop request', actions)  # kevent_id EVFILT_WORKLOOP NOTE_WL_THREAD_REQUEST from real libdispatch

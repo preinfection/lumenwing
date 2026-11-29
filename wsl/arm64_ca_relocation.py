@@ -6,8 +6,9 @@ offsets exclude a header, so verify the full raw-byte neighbourhood: it must occ
 exactly as many times as the decoder found such portals. Real Xcode, r58: one commit
 after a real click holds two portals onto one source layer, so two real fields.
 """
-import re,struct
+import hashlib,json,re,struct
 from collections import Counter
+from pathlib import Path
 def locate_context_fields(stream,source_layer,context,expected=1):
     pattern=struct.pack('<QI',source_layer,context)+b'\xff'
     found=[match.start()+8 for match in re.finditer(re.escape(pattern),stream)]
@@ -51,3 +52,51 @@ def portal_relocations(parts,context):
     for portal in portals:
         if portal['i'] not in (0,context):external.append(portal['i'])
     return sorted(set(offsets)),sorted(set(external))
+
+
+class NativePortalEvidence:
+    """Resolve opaque object streams using a completed exact native replay."""
+    def __init__(self, directory, context):
+        directory=Path(directory)
+        status=json.loads((directory/'status.json').read_text())
+        if (status.get('status')!='completed' or status.get('context')!=context
+                or status.get('portal_context_relocation') is not False
+                or status.get('frames')!=status.get('native_tree_dumps')):
+            raise ValueError('Portal evidence requires completed exact replay with one native tree dump per frame')
+        self.frames={}
+        for sequence in range(1,status['frames']+1):
+            receipt=json.loads((directory/f'frame-{sequence}-receipt.json').read_text())
+            tree=(directory/f'native-tree-{sequence}.txt').read_text()
+            if (receipt.get('sequence')!=sequence or receipt.get('source_context')!=context
+                    or receipt.get('kind')!='native-quartzcore-companion'):
+                raise ValueError(f'Native portal evidence has mismatched frame {sequence}')
+            if receipt['source_commit'] in self.frames:
+                raise ValueError('Native portal evidence repeats a source commit')
+            pattern=r'\(portal-layer (0x[0-9a-f]+)\s*\(sourceLayer (0x[0-9a-f]+)\)\s*\(sourceContext (?:0x)?([0-9a-f]+)\)'
+            # CARenderShow prints sourceContext in hex without a 0x prefix.
+            portals=[(int(owner,16),int(source,16),int(target,16)) for owner,source,target in re.findall(pattern,tree)]
+            if len(portals)!=tree.count('(portal-layer '):
+                raise ValueError(f'Unrecognized PortalLayer tree format in evidence frame {sequence}')
+            self.frames[receipt['source_commit']]=(receipt['inputs'],portals)
+
+    def offsets(self, index, parts, context, manifest_parts):
+        if index not in self.frames:
+            return portal_relocations(parts,context)
+        expected,portals=self.frames[index]
+        if manifest_parts is None:
+            actual=[(len(data),hashlib.sha256(data).hexdigest()) for _,data,_ in parts]
+        else:  # CommitFeed already verified these hashes against the actual packet.
+            actual=[(part['bytes'],part['sha256']) for part in manifest_parts]
+        if actual!=[(part['bytes'],part['sha256']) for part in expected]:
+            raise ValueError(f'Native portal evidence bytes differ at source commit {index}')
+        stream=parts[0][1]; offsets=[]
+        for owner,source,target in portals:
+            if target!=context:continue
+            # Both layer IDs came from the native tree. This also excludes
+            # unrelated occurrences of the context's short 4-byte value.
+            pattern=struct.pack('<QQI',owner,source,target)+b'\xff'
+            matches=[m.start()+16 for m in re.finditer(re.escape(pattern),stream)]
+            if len(matches)>1 or any(not portal_at(stream,at) for at in matches):
+                raise ValueError(f'Ambiguous native PortalLayer match at source commit {index}')
+            offsets.extend(matches)  # Zero is normal for a portal kept from an earlier commit.
+        return sorted(set(offsets)),sorted({target for _,_,target in portals if target not in (0,context)})

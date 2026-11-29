@@ -2,7 +2,9 @@
 
 XNU vm_user.c mach_make_memory_entry_internal's MAP_MEM_VM_COPY branch.
 The copy is eager here, retaining real source bytes independently of later writes
-or source deallocation. Shared entries and parent subentries remain named stops.
+or source deallocation. Shared entries retain their actual host pages; bounded
+non-executable entries can cross tasks through arm64_task_link. Parent subentries
+remain a named stop.
 """
 import struct
 from unicorn import UcError
@@ -46,6 +48,12 @@ def make_entry(kernel,bits,body):
         if cursor!=end:return error(1)
         data_offset=address-start if permission&DATA_ADDR else 0
         name=kernel.new_port('memory_object',shared_address=start,size=span,data_offset=data_offset,protection=permission&7,role='shared memory entry')
+        # The named object outlives the source mapping. Retain the real backing
+        # now, rather than trying to rediscover a possibly unmapped address.
+        for base,length in kernel.allocations.items():
+            if base<=start and end<=base+length and base in kernel.hosts:
+                host,shift=kernel.hosts[base];shift+=start-base;host.retain(shift,span)
+                kernel.ports[name].update(region=host,region_shift=shift,entry_region_ref=(host,shift,span));break
         kernel.record(dict(kind='memory_object',action='create share',name=hex(name),source=hex(address),bytes=span,dataOffset=data_offset))
         return True,struct.pack('<IIIHBB',1,name,0,0,17,0)+NDR+struct.pack('<Q',span-data_offset)
     if span>16*1024*1024:raise ValueError('Copied memory entry exceeds16MiB budget')

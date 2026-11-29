@@ -32,6 +32,13 @@ class NativeCompanion(unittest.TestCase):
         # actual native colour update only after another process rendered this
         # commit. No pixels/actions are supplied by this host scheduling gate.
         gate=os.environ.get('MACRUN_COMPANION_TEST_FRAME_GATE')
+        target_frames=int(os.environ.get('MACRUN_CA_BENCH_FRAMES','3'))
+        width=int(os.environ.get('MACRUN_CA_BENCH_WIDTH','64'))
+        height=int(os.environ.get('MACRUN_CA_BENCH_HEIGHT','48'))
+        if not 3<=target_frames<=2000 or gate and target_frames!=3:
+            raise ValueError('Native colour workload needs 3–2000 frames; live gate is for the three-frame fixture')
+        if not (1<=width<=1920 and 1<=height<=1080) or gate and (width,height)!=(64,48):
+            raise ValueError('Invalid colour workload dimensions')
         if gate:
             import arm64_ipc
             original_init=arm64_ipc.IPCKernel.__init__
@@ -49,7 +56,7 @@ class NativeCompanion(unittest.TestCase):
                 kernel.record=record
             arm64_ipc.IPCKernel.__init__=observed_init
         with patch.dict(os.environ,dict(MACRUN_CA_CAPTURE_DIR=str(commits),MACRUN_CA_VIEW_DIR='',MACRUN_INPUT_DIR='',MACRUN_LIVE_DIR='')):
-            result=source_guest(native.RAW+r'''
+            result=source_guest(native.RAW+f'\n#define FIXTURE_FRAMES {target_frames}\n#define FIXTURE_W {width}\n#define FIXTURE_H {height}\n'+r'''
 typedef void*id;typedef void*SEL;typedef unsigned u32;typedef struct{double x,y,w,h;}Rect;typedef struct{double x,y;}Point;
 static long len(const char*s){long n=0;while(s[n])n++;return n;}
 static void say(const char*s){int e;sys(4,1,(long)s,len(s),0,0,0,&e);}
@@ -68,38 +75,46 @@ int main(void){
  id context=((id(*)(id,SEL,u32,id))send)(cls("CAContext"),sel("contextWithCGSConnection:options:"),connection(),0);if(!context)return 92;
  say("OWN_TEST_CONTEXT=");num(((u32(*)(id,SEL))send)(context,sel("contextId")));
  M0(cls("CATransaction"),"begin");id layer=M0(cls("CALayer"),"layer");
- ((void(*)(id,SEL,Rect))send)(layer,sel("setBounds:"),(Rect){0,0,64,48});
- ((void(*)(id,SEL,Point))send)(layer,sel("setPosition:"),(Point){32,24});
- M1(layer,"setBackgroundColor:",color(1,0,0,1));M1(context,"setLayer:",layer);
- M0(cls("CATransaction"),"commit");M0(cls("CATransaction"),"flush");sleep(500000);
- M0(cls("CATransaction"),"begin");M1(layer,"setBackgroundColor:",color(0,0,1,1));M0(cls("CATransaction"),"commit");M0(cls("CATransaction"),"flush");sleep(500000);
- M0(cls("CATransaction"),"begin");M1(layer,"setBackgroundColor:",color(1,0,0,1));M0(cls("CATransaction"),"commit");M0(cls("CATransaction"),"flush");sleep(500000);
+ ((void(*)(id,SEL,Rect))send)(layer,sel("setBounds:"),(Rect){0,0,FIXTURE_W,FIXTURE_H});
+ ((void(*)(id,SEL,Point))send)(layer,sel("setPosition:"),(Point){FIXTURE_W/2.0,FIXTURE_H/2.0});
+ id red=color(1,0,0,1),blue=color(0,0,1,1);
+ M1(context,"setLayer:",layer);
+ for(int i=0;i<FIXTURE_FRAMES;i++){
+    if(i)M0(cls("CATransaction"),"begin");
+    M1(layer,"setBackgroundColor:",i%2?blue:red);
+    M0(cls("CATransaction"),"commit");M0(cls("CATransaction"),"flush");
+    if(FIXTURE_FRAMES==3)sleep(500000);
+ }
  return 42;
 }''',['_dlopen','_dlsym'],memory_mb=2048)
         (folder/'producer-trace.json').write_text(json.dumps(result,indent=1,default=str))
         self.assertEqual(result.get('exitCode'),42,str(result.get('error')))
         context=int(re.search(r'OWN_TEST_CONTEXT=(\d+)',result['stdout'])[1])
         manifests=[json.loads(path.read_text()) for path in commits.glob('*-commit.json')]
-        count=sum(item['context']==context for item in manifests);self.assertGreaterEqual(count,3)
+        count=sum(item['context']==context for item in manifests);self.assertGreaterEqual(count,target_frames)
         tokens={item.get('source_token') for item in manifests};self.assertEqual(len(tokens),1)
         token=next(iter(tokens));self.assertIsInstance(token,str);self.assertEqual(int(token.split(':')[0]),os.getpid())
         self.assertEqual({item['source_epoch'] for item in manifests},{os.getpid()})
         if os.environ.get('MACRUN_COMPANION_TEST_PRODUCER_ONLY')=='1':return
         gc.collect()
         command=[sys.executable,str(ROOT/'wsl/arm64_ca_companion.py'),'--source',str(commits),'--out',str(folder/'companion'),
-                 '--source-pid',str(os.getpid()),'--context',str(context),'--width','64','--height','48','--max-commits',str(count),'--wall-seconds','180',
+                 '--source-pid',str(os.getpid()),'--context',str(context),'--width',str(width),'--height',str(height),'--max-commits',str(count),'--wall-seconds','180',
+                 '--frames-per-commit',str(2 if target_frames==3 else 1),
                  '--source-label','OWN CALAYER COLOUR TEST (no window, not Xcode)']
         child=subprocess.run(command,capture_output=True,text=True,timeout=210)
         (folder/'companion-console.log').write_text(child.stdout+child.stderr)
         self.assertEqual(child.returncode,0,child.stdout[-2000:]+child.stderr[-1000:])
-        receipts=[json.loads(path.read_text()) for path in sorted((folder/'companion').glob('frame-*-receipt.json'))]
+        receipts=sorted((json.loads(path.read_text()) for path in (folder/'companion').glob('frame-*-receipt.json')),key=lambda item:item['sequence'])
         self.assertGreaterEqual(len(receipts),3);self.assertGreater(len({item['sha256'] for item in receipts}),1)
+        if target_frames>3:
+            self.assertEqual(len(receipts),target_frames)
+            self.assertTrue(all(a['sha256']!=b['sha256'] for a,b in zip(receipts,receipts[1:])))
         self.assertTrue(all(item['source_token']==token for item in receipts))
         self.assertTrue(all(item['source_epoch']==os.getpid() and item['source_epoch_verified'] for item in receipts))
         self.assertTrue(all(item['source_executable'].endswith('/OwnColourSource.app/Contents/MacOS/OwnColourSource') for item in receipts))
         centres=[]
         for receipt in receipts:
-            pixels=(folder/'companion/frames'/receipt['frame']).read_bytes();offset=(24*64+32)*4;centres.append(tuple(pixels[offset:offset+4]))
+            pixels=(folder/'companion/frames'/receipt['frame']).read_bytes();offset=((height//2)*width+width//2)*4;centres.append(tuple(pixels[offset:offset+4]))
         self.assertTrue(any(r>b+64 and r>g+64 for b,g,r,a in centres),centres)
         self.assertTrue(any(b>r+64 and b>g+64 for b,g,r,a in centres),centres)
         (folder/'verification.json').write_text(json.dumps(dict(source='Own actual CALayer test, no window/Xcode',context=context,commits=count,

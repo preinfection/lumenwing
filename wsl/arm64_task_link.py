@@ -6,47 +6,78 @@ through its normal queue, so the receiving thread, kqueue and trailer paths are 
 sender's own. Contract: xnu ipc_kmsg.c and ipc_right.c, for what a task sees; the transport is ours and no message is invented.
 
 Not carried yet, and what happens: a voucher is dropped (the receiver sees none, recorded). A copied memory entry is carried by value;
-a shared memory entry, whose pages would have to be live on both sides, and other kernel objects stop by name. A moved receive right with waiters or a port set stops by name. A full remote queue
+bounded non-executable shared entries use live memfd pages and SCM_RIGHTS. Other kernel objects stop by name. A moved receive right with waiters or a port set stops by name. A full remote queue
 does not hold the sender back. Notifications addressed to a port in another task are dropped.
 """
-import os,pickle,select,struct,time
+import array,os,pickle,select,socket,struct,time
 from arm64_ipc import Message,Right
 
 class Link:
     """The connection to one other task. proxies: their port name -> our proxy name. exported: our port name -> [send, send-once] held there."""
+    # Wire framing is size + descriptor count + pickle, with actual descriptor
+    # rights on the first byte. Use fresh cooperating processes after changing
+    # this protocol; an old checkpoint is not a compatible running peer.
     # The WindowServer stand-in's pages for a connecting client. It makes them and never writes them after (read in arm64_windowserver.py), so a copy shows what sharing would. Each process has its own copy of the one a client may write, 'state-table control': nothing here reads a client's writes to it.
     UNCHANGING_SERVER_PAGES=('connection shared state','server state','server state extension','state-table control','state table','state-table extension')
     def __init__(self,world,sock,label):
         self.world=world;self.kernel=world.kernel;self.sock=sock;self.label=label;self.proxies={};self.exported={}
         self.inbox=b'';self.closed=False;sock.setblocking(False)
+        self.outgoing_fds=[];self.incoming_fds=[];self.current_fds=();self.used_fds=set()
     # ----- bytes ---------------------------------------------------------------------------------------
     def send(self,*item):
-        if self.closed:return
-        data=pickle.dumps(item,protocol=5);data=struct.pack('<I',len(data))+data
-        while data:
-            # Both sides may be sending, so keep reading while the socket is full. What is read waits for the next poll.
-            readable,writable,_=select.select([self.sock],[self.sock],[])
-            if readable and not self.fill():return
-            if writable:
-                try:data=data[self.sock.send(data):]
-                except BlockingIOError:pass
-                except OSError:self.closed=True;return
+        descriptors=self.outgoing_fds;self.outgoing_fds=[]
+        try:
+            if self.closed:return
+            data=pickle.dumps(item,protocol=5)
+            if len(data)>128*1024*1024 or len(descriptors)>256:raise ValueError('Task-link message exceeds its bound')
+            data=struct.pack('<II',len(data),len(descriptors))+data;ancillary=bool(descriptors)
+            while data:
+                # Keep draining a peer that is also sending. Descriptor rights
+                # accompany the first byte once, even after a partial write.
+                readable,writable,_=select.select([self.sock],[self.sock],[])
+                if readable and not self.fill():return
+                if writable:
+                    try:
+                        count=self.sock.sendmsg([data],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',descriptors))]) if ancillary else self.sock.send(data)
+                        if count:ancillary=False;data=data[count:]
+                    except BlockingIOError:pass
+                    except OSError:self.closed=True;return
+        finally:
+            for fd in descriptors:os.close(fd)
     def fill(self):
         try:
-            chunk=self.sock.recv(1<<20)
+            chunk,controls,flags,_=self.sock.recvmsg(1<<20,socket.CMSG_SPACE(256*array.array('i').itemsize),getattr(socket,'MSG_CMSG_CLOEXEC',0))
         except BlockingIOError:return True
         except OSError:chunk=b''
+        else:
+            for level,kind,value in controls:
+                if level!=socket.SOL_SOCKET or kind!=socket.SCM_RIGHTS:raise ValueError('Unexpected task-link ancillary data')
+                received=array.array('i');received.frombytes(value[:len(value)-len(value)%received.itemsize]);self.incoming_fds.extend(received)
+            if flags&socket.MSG_CTRUNC or len(self.incoming_fds)>4096:
+                self.close_descriptors();raise ValueError('Task-link descriptor transfer exceeded its bound')
         if not chunk:self.closed=True;return False
         self.inbox+=chunk;return True
     def poll(self):
         while not self.closed and select.select([self.sock],[],[],0)[0]:
             if not self.fill():break
-        while len(self.inbox)>=4:
-            size=struct.unpack_from('<I',self.inbox)[0]
-            if len(self.inbox)<4+size:break
-            item=pickle.loads(self.inbox[4:4+size]);self.inbox=self.inbox[4+size:]
-            getattr(self,'on_'+item[0])(*item[1:])
+        while len(self.inbox)>=8:
+            size,count=struct.unpack_from('<II',self.inbox)
+            if size>128*1024*1024 or count>256:
+                self.close_descriptors();raise ValueError('Invalid task-link frame bounds')
+            if len(self.inbox)<8+size or len(self.incoming_fds)<count:break
+            packet=self.inbox[8:8+size];self.inbox=self.inbox[8+size:]
+            self.current_fds=self.incoming_fds[:count];del self.incoming_fds[:count];self.used_fds=set()
+            try:
+                item=pickle.loads(packet);getattr(self,'on_'+item[0])(*item[1:])
+            finally:
+                for fd in self.current_fds:os.close(fd)
+                self.current_fds=();self.used_fds=set()
+        if self.closed and self.inbox:
+            self.close_descriptors();raise ValueError('Task-link ended with an incomplete frame')
         if self.closed and not self.inbox:self.world.lost(self)
+    def close_descriptors(self):
+        for fd in self.outgoing_fds+self.incoming_fds:os.close(fd)
+        self.outgoing_fds=[];self.incoming_fds=[]
     # ----- rights leaving ------------------------------------------------------------------------------
     def export(self,right):
         """Right has been consumed by the sender, so transit_refs (and send_transit) already count it."""
@@ -61,6 +92,7 @@ class Link:
             else:port['link_onces']-=1
             return ('yours',port['remote'],right.kind)
         if port['kind']=='memory_object' and right.kind==17 and ('snapshot' in port or port.get('role') in self.UNCHANGING_SERVER_PAGES or self.is_session_page(port)):return self.export_memory_copy(name,port)
+        if port['kind']=='memory_object' and right.kind==17 and 'region' in port:return self.export_memory_shared(name,port)
         if port['kind']=='task_id_token' and right.kind==17:
             # A token only names the task that made it. Real SkyLight sends one when connecting to the WindowServer, from real iconservicesd or its agent. Using one, in any task, stops by name until something implements it, so the far side's copy names only where it came from.
             port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
@@ -84,6 +116,19 @@ class Link:
         if port['urefs']<=0 and port['transit_refs']<=0:k.remove_port(name,port)
         k.record(dict(kind='task-link',action='memory entry copied',bytes=len(fields['snapshot']),role=port.get('role')))
         return ('memory',fields)
+    def export_memory_shared(self,name,port):
+        k=self.kernel;host=port['region']
+        if port['protection']&4:raise ValueError('Cross-task executable memory sharing is not implemented')
+        for base,(region,_) in k.hosts.items():
+            if region is host and any(first<=base<=last and protection&4 for first,last,protection in k.machine.mem_regions()):
+                raise ValueError('Cross-task shared backing has an executable alias')
+        fields={key:port[key] for key in ('size','data_offset','protection','region_shift') if key in port}
+        fields.update(backing_size=len(host.region),role=port.get('role','shared memory entry')+', from another task')
+        fd=os.dup(host.ensure_shared_fd());index=len(self.outgoing_fds);self.outgoing_fds.append(fd)
+        port['transit_refs']-=1;port['send_transit']-=1
+        if port['urefs']<=0 and port['transit_refs']<=0:k.remove_port(name,port)
+        k.record(dict(kind='task-link',action='memory entry shared',bytes=fields['size'],backingBytes=fields['backing_size']))
+        return ('shared-memory-fd',index,fields)
     def export_receive(self,name,port):
         """MOVE_RECEIVE: this name becomes a proxy for the port's new home. Until the new name is known, sends to it wait in held."""
         k=self.kernel;state=k.ipc_ports[name]
@@ -108,12 +153,16 @@ class Link:
         if message.voucher:
             self.kernel.ports[message.voucher.name]['transit_refs']-=1
             self.kernel.record(dict(kind='task-link',action='voucher not carried',id=message.id))
-        descriptors=[]
-        for d in message.descriptors:
-            if d.get('kind')=='ool':descriptors.append(dict(kind='ool',data=d['data']))
-            else:descriptors.append(dict(kind='port',token=self.export(d['right'])))
-        self.send('msg',port['remote'],dict(bits=message.bits,id=message.id,body=bytes(message.body),aux=bytes(message.auxiliary),audit=bytes(message.sender_audit),
-                                           destination_type=message.destination_type,reply=self.export(message.reply),descriptors=descriptors))
+        try:
+            descriptors=[]
+            for d in message.descriptors:
+                if d.get('kind')=='ool':descriptors.append(dict(kind='ool',data=d['data']))
+                else:descriptors.append(dict(kind='port',token=self.export(d['right'])))
+            self.send('msg',port['remote'],dict(bits=message.bits,id=message.id,body=bytes(message.body),aux=bytes(message.auxiliary),audit=bytes(message.sender_audit),
+                                               destination_type=message.destination_type,reply=self.export(message.reply),descriptors=descriptors))
+        finally:
+            for fd in self.outgoing_fds:os.close(fd)
+            self.outgoing_fds=[]
     def sweep(self):
         """A proxy with no rights left: the owner stops counting them. A sender's message is always forwarded before this runs, so no-senders cannot overtake it."""
         k=self.kernel
@@ -145,6 +194,19 @@ class Link:
         if form=='memory':
             name=k.new_port('memory_object',**token[1]);port=k.ports[name]
             port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
+            return Right(name,17,17)
+        if form=='shared-memory-fd':
+            from arm64_mach import HostRegion
+            _,index,fields=token
+            if type(index) is not int or not 0<=index<len(self.current_fds) or index in self.used_fds:raise ValueError('Invalid shared-memory descriptor index')
+            span=fields.get('backing_size');shift=fields.get('region_shift',0);size=fields.get('size');protection=fields.get('protection');data_offset=fields.get('data_offset',0)
+            if any(type(v) is not int for v in (span,shift,size,protection,data_offset)) or shift<0 or size<=0 or shift%k.PAGE or size%k.PAGE or shift+size>span or protection&~3 or not 0<=data_offset<k.PAGE:
+                raise ValueError('Invalid shared-memory entry extent or protection')
+            regions={id(p['region']):p['region'] for p in k.ports.values() if p.get('entry_region_ref') and 'region' in p}
+            if sum(len(r.region) for r in regions.values())+span>256*1024*1024:raise ValueError('Shared memory entries exceed256MiB aggregate bound')
+            region=HostRegion.from_shared_fd(self.current_fds[index],span);self.used_fds.add(index)
+            name=k.new_port('memory_object',region=region,region_shift=shift,size=size,protection=protection,data_offset=data_offset,role=fields['role'],entry_region_ref=(region,0,span))
+            port=k.ports[name];port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
             return Right(name,17,17)
         _,remote,kind=token
         name=self.proxies.get(remote)
@@ -262,7 +324,7 @@ class TaskWorld:
     def lost(self,link):
         """The other task's process ended: every right into it is dead, and every right it held is released."""
         if link not in self.links:return
-        self.links.remove(link);k=self.kernel;link.sock.close()
+        self.links.remove(link);k=self.kernel;link.close_descriptors();link.sock.close()
         for name in list(link.proxies.values()):link.proxy_died(name)
         link.proxies.clear()
         for name,(sends,onces) in list(link.exported.items()):
@@ -275,5 +337,5 @@ class TaskWorld:
         k.record(dict(kind='task-link',action='other task ended',label=link.label))
     def close_sockets(self):
         """In a forked child: these belong to the parent's kernel."""
-        for link in self.links:link.sock.close()
+        for link in self.links:link.close_descriptors();link.sock.close()
         self.links=[]

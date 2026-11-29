@@ -9,12 +9,17 @@ class Frame:
     metadata:dict
     pixels:bytes
 
-def write_frame(directory,metadata,pixels):
-    root=pathlib.Path(directory).resolve();root.mkdir(parents=True,exist_ok=True)
+def frame_record(metadata,pixels):
     name=f"frame-{metadata['surface_id']}-{time.monotonic_ns()}.bgra"
     header=dict(metadata,version=1,frame=name)
     validate(header)
     if len(pixels)!=header['stride']*header['height']:raise ValueError('Frame byte count differs from stride times height')
+    return Frame(header,pixels)
+
+def write_frame(directory,metadata,pixels):
+    root=pathlib.Path(directory).resolve();root.mkdir(parents=True,exist_ok=True)
+    header=frame_record(metadata,pixels).metadata
+    name=header['frame']
     temporary=root/(name+'.tmp');temporary.write_bytes(pixels);os.replace(temporary,root/name)
     temporary=root/'current.json.tmp';temporary.write_text(json.dumps(header,separators=(',',':')),encoding='utf-8')
     # Windows readers can briefly open the old metadata without delete sharing.

@@ -62,12 +62,12 @@ RANKS={'dyld_cache':0,'arm64_mach':1,'arm64_bridge':1,'arm64_threads':2,'arm64_i
 class LiveSession:
     def __init__(self,folder,snapshot,result,kernel=None):
         self.folder=folder;self.snapshot=snapshot;self.result=result;self.hashes=source_hashes();self.stops=0;self.kernel=kernel
-        os.makedirs(folder,exist_ok=True)
+        os.makedirs(folder,exist_ok=True);self.checkpointing=bool(os.environ.get('MACRUN_CHECKPOINT'))
         for name in ('go','stop.json'):
             if os.path.exists(os.path.join(folder,name)):os.remove(os.path.join(folder,name))
         result['liveReloads']=[]
     def run(self,call):
-        self.periodic_checkpoint()
+        if self.checkpointing:self.periodic_checkpoint()  # MACRUN_CHECKPOINT read once: this wraps every retry-safe kernel call
         while True:
             try:return call()
             except Exception as error:

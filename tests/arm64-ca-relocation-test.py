@@ -1,9 +1,54 @@
-import struct,sys,unittest
+import hashlib,json,struct,sys,tempfile,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'wsl'))
 from unittest import mock
-from arm64_ca_relocation import locate_context_field,locate_context_fields,portal_relocations
+from arm64_ca_relocation import NativePortalEvidence,locate_context_field,locate_context_fields,portal_relocations
 class Relocation(unittest.TestCase):
+    def test_gradient20_preserves_portal_offsets_for_all_wire_options(self):
+        from arm64_ca_decode import Stream
+        for double_precision in (False,True):
+            for gradient_flags in (0,2,4,6):
+                for object_flags in (0,8):
+                    marker=struct.pack('<I',0xdecafbad)
+                    data=bytes([20])+struct.pack('<I',object_flags)+marker
+                    data+=struct.pack('<QII',2,5,gradient_flags)+struct.pack('<10f',*range(10))
+                    if gradient_flags&2:data+=struct.pack('<2f',0,1)
+                    if gradient_flags&4:data+=bytes(32)
+                    data+=marker+struct.pack('<4d' if double_precision else '<4f',0,0,1,1)
+                    data+=bytes([17])+struct.pack('<I',3)
+                    if object_flags&8:data+=bytes([7])+struct.pack('<I',0)+marker
+                    data+=bytes([1,5])+marker+bytes([85])
+                    parser=Stream(data,sanity=True,double_precision=double_precision)
+                    value=parser.obj()
+                    self.assertEqual(value['gradient']['count'],2)
+                    self.assertEqual(value['points'],[0,0,1,1])
+                    self.assertEqual(value['colorspace'],dict(named=5))
+                    self.assertEqual(value['color_function'] is not None,bool(object_flags&8))
+                    self.assertEqual(parser.i8(),85)
+                    with self.assertRaises(ValueError):Stream(data[:-8],sanity=True,double_precision=double_precision).obj()
+
+    def test_native_tree_proof_patches_only_the_named_portal_in_the_exact_stream(self):
+        portal=bytes.fromhex('2b1d000000665ea5af2f72b36266816bb02f72b36209000000ff00000000000000')
+        owner,source=struct.unpack_from('<QQ',portal,5)
+        unrelated=struct.pack('<I',9)+b'\xff'
+        stream=unrelated+portal
+        with tempfile.TemporaryDirectory() as folder:
+            d=Path(folder)
+            (d/'status.json').write_text(json.dumps(dict(status='completed',context=9,portal_context_relocation=False,frames=1,native_tree_dumps=1)))
+            (d/'native-tree-1.txt').write_text(f'(portal-layer {owner:#x}\n (sourceLayer {source:#x})\n (sourceContext 9))')
+            (d/'frame-1-receipt.json').write_text(json.dumps(dict(sequence=1,source_context=9,kind='native-quartzcore-companion',source_commit=4,
+                inputs=[dict(bytes=len(stream),sha256=hashlib.sha256(stream).hexdigest())])))
+            proof=NativePortalEvidence(d,9)
+            self.assertEqual(proof.offsets(4,[(1,stream,'stream')],9,None),([len(unrelated)+21],[]))
+            with self.assertRaisesRegex(ValueError,'bytes differ'):
+                proof.offsets(4,[(1,stream[:-1]+b'\xff','stream')],9,None)
+
+    def test_type_7_consumes_only_the_base_object_flags(self):
+        from arm64_ca_decode import Stream
+        parser=Stream(b'\x07'+struct.pack('<II',8,0xdecafbad)+b'\x55',sanity=True)
+        self.assertEqual(parser.obj(),dict(type='Object7',flags=8,at=0))
+        self.assertEqual(parser.i8(),0x55)
+
     def test_offsets_include_original_stream_header_and_only_the_u32_context(self):
         data=b'TEST HEADER'+struct.pack('<QI',0x123456789abc,17)+b'\xff'+b'TEST REST'
         where=locate_context_field(data,0x123456789abc,17)

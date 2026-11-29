@@ -143,7 +143,8 @@ class Reporter:
         self.total_ns+=time.monotonic_ns()-started-spent
 
 def enabled(folder):
-    return bool(os.environ.get('MACRUN_PROGRESS')) or os.path.exists(os.path.join(folder,'progress-on'))
+    configured=os.environ.get('MACRUN_PROGRESS','').lower()
+    return configured not in ('','0','false','no','off') or os.path.exists(os.path.join(folder,'progress-on'))
 
 def fail(folder,problem):
     try:

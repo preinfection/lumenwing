@@ -1,10 +1,29 @@
 """Portable frame protocol checks; all pixels are labelled synthetic fixtures."""
-import json,pathlib,sys,tempfile,unittest
+import json,pathlib,socket,sys,tempfile,unittest
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'wsl'))
 from arm64_surface_frames import Reader,write_frame
+from arm64_surface_stream import FrameStreamPublisher,receive_frame,stream_endpoint,stream_connection,local_stream_host
 
 class FrameTests(unittest.TestCase):
+    def test_explicit_address_and_legacy_descriptors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            descriptor=pathlib.Path(folder)/'stream.json'
+            publisher=FrameStreamPublisher(descriptor,bind_host='127.0.0.2')
+            try:
+                host,port,token=stream_connection(descriptor)
+                self.assertEqual(host,'127.0.0.2')
+                pixels=bytes(range(128))
+                publisher.publish(self.metadata(),pixels)
+                with socket.create_connection((host,port),timeout=3) as peer:
+                    peer.sendall(token)
+                    self.assertEqual(receive_frame(peer,True).pixels,pixels)
+            finally:publisher.close()
+            descriptor.write_text(json.dumps(dict(version=1,port=1234,token=bytes(32).hex())))
+            self.assertEqual(stream_connection(descriptor),('127.0.0.1',1234,bytes(32)))
+            for value in ('0.0.0.0','8.8.8.8','224.0.0.1','localhost',None,1234):
+                with self.assertRaises(ValueError):local_stream_host(value)
+
     def metadata(self):
         return dict(source='synthetic',surface_id=1,window_id=2,sequence=1,width=2,height=2,stride=64,pixel_format='BGRA')
 
@@ -46,5 +65,38 @@ class FrameTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder,patch.object(frames.os,'replace',replace):
             write_frame(folder,self.metadata(),bytes(128))
             self.assertEqual(len(failures),1);self.assertEqual(Reader(folder,True).poll().pixels,bytes(128))
+
+    def test_localhost_stream_requires_token_and_retains_latest_frame(self):
+        with tempfile.TemporaryDirectory() as folder:
+            descriptor=pathlib.Path(folder)/'stream.json'
+            publisher=FrameStreamPublisher(descriptor)
+            try:
+                port,token=stream_endpoint(descriptor)
+                with self.assertRaises(FileExistsError):FrameStreamPublisher(descriptor)
+                self.assertEqual(stream_endpoint(descriptor),(port,token))
+                publisher.publish(self.metadata(),bytes(128))
+                pixels=bytes(range(128))
+                publisher.publish(dict(self.metadata(),sequence=2),pixels)
+                with socket.create_connection(('127.0.0.1',port),timeout=3) as peer:
+                    peer.sendall(bytes(len(token)))
+                    self.assertEqual(peer.recv(1),b'')
+                with socket.create_connection(('127.0.0.1',port),timeout=3) as peer:
+                    peer.sendall(token)
+                    frame=receive_frame(peer,allow_synthetic=True)
+                    self.assertEqual(frame.metadata['sequence'],2)
+                    self.assertEqual(frame.pixels,pixels)
+            finally:
+                publisher.close()
+            self.assertFalse(descriptor.exists())
+
+class StreamBatch(unittest.TestCase):
+    def test_partial_scatter_send_preserves_all_bytes(self):
+        from arm64_surface_stream import send_buffers
+        class Partial:
+            def __init__(self):self.data=bytearray()
+            def sendmsg(self,parts):
+                data=b''.join(parts)[:3];self.data.extend(data);return len(data)
+        peer=Partial();send_buffers(peer,(b'head',b'pixels'))
+        self.assertEqual(peer.data,b'headpixels')
 
 if __name__=='__main__':unittest.main(verbosity=2)

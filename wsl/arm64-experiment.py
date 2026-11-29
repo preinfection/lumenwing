@@ -5,9 +5,12 @@ general Objective-C/Swift, threads and frameworks are not implemented.
 Unicorn is isolated under /root/macrun-tools/arm64-deps. Unsupported operations
 fail explicitly. This backend is never selected automatically by macrun.
 """
-import argparse, importlib.util, json, os, struct, sys
+import argparse, importlib.util, json, os, struct, sys, time
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
+# Translation cache: opt-in (MACRUN_TC_CACHE=1). Its Unicorn build carries the same fast-memory patches as unicorn-fast.
+# Tried as default 2026-11-19 and broke real Xcode: r93 (cold cache) died at 50 s on an unmapped write in objc map_images,
+# r94 (warm cache, 11k hits) died at 12 s fetching from unmapped 0x17ff00000. It passes its fixtures only.
 if os.environ.get('MACRUN_TC_CACHE')=='1':
     sys.path.insert(0,str(HERE))
     import arm64_translation_cache; arm64_translation_cache.prepare_environment()
@@ -16,6 +19,7 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE,
 from unicorn.arm64_const import UC_ARM64_REG_PC,UC_ARM64_REG_SP,UC_ARM64_REG_LR,UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_X3,UC_ARM64_REG_X16,UC_ARM64_REG_NZCV,UC_CPU_ARM64_MAX
 
 if str(HERE) not in sys.path: sys.path.insert(0,str(HERE))
+import arm64_cython; arm64_cython.activate()  # opt-in compiled kernel modules (MACRUN_CYTHON_DIR)
 from arm64_process import process_entrypoint,attach_current_process,current_argv0
 import arm64_scout
 spec=importlib.util.spec_from_file_location('macho_audit',HERE/'xcode-audit.py')
@@ -25,6 +29,16 @@ PAGE=4096; MAX_MEMORY=256*1024*1024
 GUEST_HEAP=0x540000000000
 WARM_FRAMEWORKS=os.environ.setdefault('MACRUN_WARM_FRAMEWORKS','1') not in ('0','false','False','')
 if WARM_FRAMEWORKS: import framework_warm_load; framework_warm_load.ensure_started()
+# Native Obj-C and Swift runtime thunks (docs/objc-thunks-2026-11.md, docs/swift-shim-2026-11.md).
+# Obj-C thunks stay OFF by default (MACRUN_OBJC_THUNKS=1 opts in): they were built against the Python stand-in runtime (arm64_objc),
+# and real Xcode with --native-runtime crashed at once in r92 (2026-11-19): HostBridge.invoke -> 'NativeObjC' object has no attribute 'object_class'.
+# Swift shim is also OFF by default (MACRUN_SWIFT_SHIM=1 opts in): r93/r95 with it on died at ~55 s writing to 0x1580000000800,
+# its arena (DEFAULT_ARENA_GUEST_BASE 0x580000000000) with bit 48 set, from Apple code during objc map_images. r96 with all three off ran on.
+# Registrations are idempotent (this file also loads as a second copy under arm64_process).
+if os.environ.setdefault('MACRUN_OBJC_THUNKS','0')=='1':
+    import arm64_objc_thunks; arm64_objc_thunks.register_dyld_hooks(); arm64_objc_thunks.set_enabled(True)
+if os.environ.setdefault('MACRUN_SWIFT_SHIM','0')=='1':
+    import arm64_swift_shim; arm64_swift_shim.register_swift_thunks()
 
 class ExecutionBlocked(ValueError):
     def __init__(self,message,result):
@@ -133,6 +147,13 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         total=sum(((vmaddr%PAGE+vmsize+PAGE-1)//PAGE)*PAGE for vmaddr,vmsize,*_ in segments)
         if total>memory_limit: raise ValueError('Probe exceeds mapped-memory budget')
         machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM); entry=None
+        cpu_page_size=os.environ.get('MACRUN_CPU_PAGE_SIZE')
+        if cpu_page_size is not None:
+            # The loader maps 4-KiB units. Configure before any API that
+            # initializes Unicorn; larger units would merge distinct mappings.
+            if cpu_page_size not in ('1024','4096'):raise ValueError('CPU page size must be 1024 or 4096')
+            machine.ctl_set_page_size(int(cpu_page_size))
+        import arm64_fast_registers; arm64_fast_registers.install(machine)
         import arm64_mach; arm64_mach.cache_mem_regions(machine)
         # Real ARM64e libraries use LSE atomics and LDAPR, absent from the default
         # model. PAC keys stay disabled, so MAX still neither signs nor authenticates.
@@ -265,6 +286,8 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
                 if not os.environ.get('MACRUN_WRITABLE_ROOT_SHARED'):os.symlink('private/var',os.path.join(real,'var'));os.symlink('private/tmp',os.path.join(real,'tmp')) # A child uses its parent's.
                 kernel.writable_root=real;roots=[real,*roots];result['writableRoot']=real
             kernel.file_roots=([Path(r) for r in roots],apps[-1] if apps else None) # Same outermost bundle as the Loader.
+            process=kernel.__dict__.get('process_file_view')
+            if process is not None:process.inherit_file_view(kernel)
         if cache is not None:
             program=argv[0].encode('utf8')
             result['machBootstrap']=kernel.bootstrap(cache,pager,dict(argc=len(argv),argv=argv_pointer,envp=environment_pointer,
@@ -314,7 +337,11 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             import arm64_pac
             pc=address+4; word=struct.unpack('<I',bytes(uc.mem_read(pc,4)))[0]
             if arm64_pac.is_pacga(word):
-                runner.defer(lambda:arm64_pac.execute_pacga(uc,pc,word)); return
+                # PACGA only reads and writes registers. Unlike a kernel trap,
+                # it cannot change mappings or require a scheduler transition.
+                arm64_pac.execute_pacga(uc,pc,word)
+                result['pacgaCalls']=result.get('pacgaCalls',0)+1
+                return
         if number!=2: raise ValueError(f'Guest CPU exception {number} at or near {address+4:#x}; no recovery was synthesized')
         result['systemCalls']=result.get('systemCalls',0)+1
         system_call(uc,address,struct.unpack('<I',bytes(uc.mem_read(address,4)))[0])
@@ -339,17 +366,67 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             preempt=getattr(kernel,'preempt_if_due',None)
             if preempt is not None:preempt()
         return run
+    syscall_profile=None
+    if os.environ.get('MACRUN_SYSCALL_PROFILE')=='1':
+        try:syscall_profile=kernel.__dict__.setdefault('syscall_profile',{})
+        except NameError:pass  # a run without the Mach kernel: nothing to profile
+    def profiled(key,call):
+        # MACRUN_SYSCALL_PROFILE=1: count and time each deferred kernel call by number (written with MACRUN_THREAD_CPU samples).
+        def run():
+            started=time.monotonic_ns()
+            try:call()
+            finally:
+                detail=key
+                if key=='mach-47':  # split message calls by the message id sent (or 'rcv' for receive-only)
+                    sent=(kernel.__dict__.get('active_event') or {}).get('message')
+                    detail=f'msg:{sent if sent is not None else "rcv"}'
+                if detail!=key:
+                    row=syscall_profile.get(detail)
+                    if row is None:row=syscall_profile[detail]=[0,0]
+                    row[0]+=1;row[1]+=time.monotonic_ns()-started
+                row=syscall_profile.get(key)
+                if row is None:row=syscall_profile[key]=[0,0]
+                row[0]+=1;row[1]+=time.monotonic_ns()-started
+        return run
     def system_call(uc,address,instruction):
         if (instruction>>5)&0xffff!=0x80: raise ValueError('Unsupported ARM supervisor call')
         number=uc.reg_read(UC_ARM64_REG_X16)
+        if syscall_profile is not None:
+            key='mach%d'%(number-(1<<64)) if number&(1<<63) else ('bsd%d'%number)
+            if number in (5,398) and os.environ.get('MACRUN_SYSCALL_PROFILE_PATHS')=='1':  # open/openat by path (first 48 bytes)
+                try:
+                    raw=bytes(uc.mem_read(uc.reg_read(UC_ARM64_REG_X0 if number==5 else UC_ARM64_REG_X1),48));key='open:'+raw.split(b'\0',1)[0].decode('utf8','replace')
+                except Exception:key='open:?'
+            if number==32752:key='metal:%d'%uc.reg_read(__import__('unicorn.arm64_const',fromlist=['x']).UC_ARM64_REG_X15)  # renderer Metal bridge call, by function index (X15)
+            row=syscall_profile.get('all:'+key)
+            if row is None:row=syscall_profile['all:'+key]=[0,0]
+            row[0]+=1
+            _defer=runner.defer
+            def defer(call,retry_safe):_defer(profiled(key,call),retry_safe=retry_safe)
+        else:defer=runner.defer
         if number&(1<<63):
             signed_number=number-(1<<64)
             # A Mach trap fails before it changes anything, so a live run may pause and retry it. Not the message traps, whose rights are already consumed; their services and routines retry inside.
-            runner.defer(sliced(lambda:arm64_scout.guarded_trap(kernel,signed_number,address,lambda:kernel.trap(signed_number,address))),retry_safe=signed_number not in (-31,-32,-47));return
+            defer(sliced(lambda:arm64_scout.guarded_trap(kernel,signed_number,address,lambda:kernel.trap(signed_number,address))),retry_safe=signed_number not in (-31,-32,-47));return
         if number in kernel.BSD_SYSCALLS:
-            runner.defer(sliced(lambda:arm64_scout.guarded_bsd(kernel,number,address,lambda:kernel.bsd_trap(number,address))),retry_safe=True);return
+            inline=getattr(kernel,'inline_bsd_trap',None)
+            if inline is not None and inline(number,address):return
+            defer(sliced(lambda:arm64_scout.guarded_bsd(kernel,number,address,lambda:kernel.bsd_trap(number,address))),retry_safe=True);return
         if number in kernel.TIME_TRAPS:
-            runner.defer(sliced(lambda:kernel.time_trap(number,address)),retry_safe=True);return
+            # A clock read needs no host transition until input, capture or
+            # the scheduler requires work. Keep the normal path at slice boundaries.
+            if (hasattr(kernel,'slice_started')
+                    and not getattr(kernel.current,'suspend_count',0)
+                    and (not getattr(kernel,'deadline_preempt',False)
+                         or time.monotonic_ns()<getattr(kernel,'deadline_checked_at',0))
+                    and time.monotonic_ns()-kernel.slice_started<kernel.SLICE_NS
+                    and (not any(os.environ.get(name) for name in
+                                ('MACRUN_INPUT_DIR','MACRUN_NATIVE_CAPTURE_REQUEST','MACRUN_LIVE_DIR'))
+                         or (os.environ.get('MACRUN_CLOCK_FAST')=='1'
+                             and os.environ.get('MACRUN_NATIVE_CLOCK')!='1'
+                             and time.monotonic_ns()<getattr(kernel,'clock_poll_deadline',0)))):
+                kernel.time_trap(number,address,poll=False);return
+            defer(sliced(lambda:kernel.time_trap(number,address)),retry_safe=True);return
         if number==1:
             result['exitCode']=uc.reg_read(UC_ARM64_REG_X0)&255; uc.emu_stop(); return
         if number==328 and uc.reg_read(UC_ARM64_REG_X1)&0xffffffff==6 and bridge is not None and native_runtime:
@@ -405,6 +482,14 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         raise ValueError(f'Unsupported Darwin syscall {number}; no success was synthesized')
     from arm64_runner import Runner
     runner=Runner(machine,bridge); runner.use_count=(not native_runtime) if instruction_limit is None else instruction_limit
+    if os.environ.get('MACRUN_NATIVE_QUANTUM'):
+        if not native_runtime:raise ValueError('Native quantum requires native runtime')
+        from arm64_native_quantum import NativeQuantum
+        def service_quantum():
+            kernel.poll_host_events()
+            kernel.preempt_if_due()
+        runner.native_quantum=NativeQuantum(machine,os.environ['MACRUN_NATIVE_QUANTUM'],
+            service_quantum,min(2_000_000,kernel.SLICE_NS))
     if os.environ.get('MACRUN_LIVE_DIR') and native_runtime:
         # A live development run. Its trace carries liveReloads; arm64_live says what that does and does not change.
         from arm64_live import LiveSession
@@ -422,10 +507,23 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         # PAC instructions natively (keys off) and svc arrives as an interrupt. Unicorn's count argument
         # adds such a hook, measured 35x slower (outputs/claude-2/speed/), so native runs pass none:
         # only timeout_us stops them, unless a caller opts back in with instruction_limit=True.
-        machine.hook_add(UC_HOOK_CODE,intercept,begin=bridge.CODE,end=bridge.CODE+bridge.CODE_SIZE-1)
+        from arm64_tcg_dyld import install as install_tcg_dyld
+        pure_dyld=install_tcg_dyld(bridge)
+        from arm64_native_selector import install as install_native_selector
+        install_native_selector(bridge) # opt-in; its Python bridge hook stays as the fallback
+        from arm64_native_tlv import install as install_native_tlv
+        pure_dyld|=install_native_tlv(bridge,intercept)
+        # Native bridge-owned entries must not also run the Python range hook.
+        cursor=bridge.CODE
+        for address in sorted(a for a in pure_dyld if bridge.CODE<=a<bridge.CODE+bridge.CODE_SIZE):
+            if cursor<address:machine.hook_add(UC_HOOK_CODE,intercept,begin=cursor,end=address-1)
+            cursor=address+4
+        if cursor<bridge.CODE+bridge.CODE_SIZE:machine.hook_add(UC_HOOK_CODE,intercept,begin=cursor,end=bridge.CODE+bridge.CODE_SIZE-1)
         for address in bridge.calls:
-            if not bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE: machine.hook_add(UC_HOOK_CODE,intercept,begin=address,end=address)
-        machine.hook_add(UC_HOOK_INTR,interrupt)
+            if address not in pure_dyld and not bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE: machine.hook_add(UC_HOOK_CODE,intercept,begin=address,end=address)
+        import arm64_pac
+        if not arm64_pac.install_native_interrupt(machine,interrupt):
+            machine.hook_add(UC_HOOK_INTR,interrupt)
         result['instructionsCounted']=False
         if count_blocks:
             # Native mode's instruction measure: slows the run, so never time a run that uses it. Whole blocks are counted, so a
@@ -456,6 +554,9 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         result['blockedContext']=blocked_context(machine,pager,bridge)
         raise ExecutionBlocked(message,result) from exc
     finally:
+        if runner.native_quantum is not None:
+            result['nativeSchedulingQuantum']=runner.native_quantum.report()
+            runner.native_quantum.close()
         result['stdout']=streams[1].decode('utf8','replace'); result['stderr']=streams[2].decode('utf8','replace')
         import resource; result['hostPeakRSSMiB']=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024
         result['pc']=hex(machine.reg_read(UC_ARM64_REG_PC))
@@ -480,20 +581,111 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             result['mappedImageBytes']=total+loader.image_pager.mapped_bytes
             loader.close()
         if pager is not None: result['mappedCacheBytes']=pager.mapped_bytes
+        if hasattr(machine,'native_pac_interrupt'):
+            result['pacgaNativeCalls']=machine.native_pac_interrupt[0].calls
+            result['clockNativeCalls']=machine.native_pac_interrupt[0].clock_calls
+        if getattr(machine,'macrun_tcg_pacga',False):
+            import ctypes
+            from unicorn.unicorn_py3.unicorn import uclib
+            count=uclib.uc_macrun_pacga_count
+            count.argtypes=[ctypes.c_void_p];count.restype=ctypes.c_uint64
+            result['pacgaTCGCalls']=count(machine._uch)
+        if os.environ.get('MACRUN_HOOK_CACHE')=='1':
+            import ctypes
+            from unicorn.unicorn_py3.unicorn import uclib
+            counts=uclib.uc_macrun_hook_cache_counts
+            counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.POINTER(ctypes.c_uint64)]
+            counts.restype=None
+            hits,misses=ctypes.c_uint64(),ctypes.c_uint64()
+            counts(machine._uch,ctypes.byref(hits),ctypes.byref(misses))
+            result['emulatorHookCache']=dict(enabled=True,hits=hits.value,misses=misses.value)
+        native_memmove=getattr(bridge,'native_memmove',None)
+        native_tlv=getattr(bridge,'native_tlv',None)
+        if native_tlv is not None:
+            result['nativeTLV']=native_tlv.report();native_tlv.close()
+        if native_memmove is not None:
+            result['nativeMemmove']=dict(calls=native_memmove.state.calls,
+                bytes=native_memmove.state.bytes,fallbacks=native_memmove.state.fallbacks,
+                rangeCalls=native_memmove.state.range_calls)
+            native_memmove.close()
         result['machTrapsDropped']=kernel.events_dropped
         if bridge is not None: result['guestCallbacksDropped']=bridge.callbacks.events_dropped
         if hasattr(kernel,'thread_report'):
             result['guestThreads']=kernel.thread_report(); result['guestThreadStacks']=thread_stacks(machine,kernel)
+            result['cpuPageSize']=machine.ctl_get_page_size()
         if bridge is not None and hasattr(bridge,'heap'):
             result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
+            if hasattr(bridge,'tcg_dyld_counts'): result['tcgDyldCalls']=bridge.tcg_dyld_counts()
+            if hasattr(bridge,'native_selector_counts'): result['nativeSelector']=bridge.native_selector_counts()
+            if os.environ.get('MACRUN_DUMP_BRIDGE_CALLS'):
+                import json as _json
+                with open(os.environ['MACRUN_DUMP_BRIDGE_CALLS'],'w') as _out:_json.dump({hex(k):v for k,v in bridge.calls.items()},_out)
             result['nativeObjCCallbacks']=bridge.native_objc_callbacks
             result['recentHostCalls']=list(bridge.recent)[-64:]
+            if kernel.__dict__.get('syscall_profile'):result['syscallProfile']={k:list(v) for k,v in kernel.syscall_profile.items()}
+            if os.environ.get('MACRUN_GUEST_SYMBOLS') and getattr(bridge,'loader',None) is not None:
+                # Profiling aid: name every guest block Dynarmic compiled (its perf map, PERF_BUILDID_DIR), so host perf samples
+                # can be summed per guest function. Writes {guest pc: "image!symbol+off"}.
+                import json as _json,re as _re,arm64_progress as _progress
+                _perf=os.path.join(os.environ.get('PERF_BUILDID_DIR','/tmp'),f'perf-{os.getpid()}.map');_names={}
+                if os.path.exists(_perf):
+                    _symbols=_progress.Symbols(bridge.loader)
+                    for _line in open(_perf):
+                        _m=_re.search(r'a64_([0-9A-F]{16})_',_line)
+                        if not _m or _m.group(1) in _names:continue
+                        try:_entry=_symbols.name(int(_m.group(1),16))
+                        except Exception as _error:_entry=dict(error=type(_error).__name__)
+                        _names[_m.group(1)]=f"{_entry.get('image','?')}!{_entry.get('name','?')}"
+                with open(os.environ['MACRUN_GUEST_SYMBOLS'].replace('{pid}',str(os.getpid())),'w') as _out:_json.dump(_names,_out)  # {pid}: one file per process
         if os.environ.get('MACRUN_VM_PROFILE')=='1':
             result['vmChurnProfile']=dict(
                 regionCache=dict(getattr(machine,'_region_cache_stats',{})),
                 liveRegions=len(list(machine.mem_regions())),
                 liveAllocations=len(kernel.allocations) if 'kernel' in locals() else 0,
             )
+        if os.environ.get('MACRUN_INCREMENTAL_MAP')=='1':
+            import ctypes
+            from unicorn.unicorn_py3.unicorn import uclib
+            delta_count=uclib.uc_macrun_map_delta_count
+            delta_count.argtypes=[ctypes.c_void_p];delta_count.restype=ctypes.c_uint64
+            result['incrementalMemoryMap']=dict(enabled=True,deltas=int(delta_count(machine._uch)))
+        if os.environ.get('MACRUN_TCG_FORWARD_TRACE')=='1':
+            import ctypes
+            from unicorn.unicorn_py3.unicorn import uclib
+            trace_sites=uclib.uc_macrun_forward_trace_sites
+            trace_sites.argtypes=[ctypes.c_void_p];trace_sites.restype=ctypes.c_uint64
+            result['nativeForwardTrace']=dict(enabled=True,translated_sites=int(trace_sites(machine._uch)),executed_instructions_counted=False)
+        if cache is not None and hasattr(cache,'selector_cache_stats'):
+            result['immutableSelectorCache']=dict(cache.selector_cache_stats,entries=len(cache.selector_cache),retained_name_bytes=cache.selector_cache_bytes)
+        if os.environ.get('MACRUN_TB_VICTIM_CACHE')=='1':
+            import ctypes
+            from unicorn.unicorn_py3.unicorn import uclib
+            victim_counts=uclib.uc_macrun_tb_victim_counts
+            victim_counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];victim_counts.restype=None
+            values=(ctypes.c_uint64*2)();victim_counts(machine._uch,values)
+            result['nativeTBVictimCache']=dict(enabled=True,second_slot_hits=int(values[0]),second_slot_misses=int(values[1]))
+        if os.environ.get('MACRUN_LAZY_FILL_RESTORE') in ('0','1'):
+            import ctypes
+            from unicorn.unicorn_py3.unicorn import uclib
+            lazy_counts=getattr(uclib,'uc_macrun_lazy_fill_counts',None)
+            if lazy_counts is not None: # only the build-lazy-fill emulator exports it
+                lazy_counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];lazy_counts.restype=None
+                values=(ctypes.c_uint64*2)();lazy_counts(machine._uch,values)
+                result['nativeLazyFill']=dict(enabled=os.environ['MACRUN_LAZY_FILL_RESTORE']=='1',restores_skipped=int(values[0]),jump_cache_clears=int(values[1]))
+            for name,key,fields in (('uc_macrun_jc_miss_counts','nativeJumpCacheMisses',('empty_slot','same_pc_other_flags','other_block')),
+                                    ('uc_macrun_keep_jmp_counts','nativeKeepJumpOnMap',('clears_kept','clears_done'))):
+                counts=getattr(uclib,name,None) # only the build-branch-cache emulator exports these
+                if counts is None:continue
+                counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];counts.restype=None
+                values=(ctypes.c_uint64*len(fields))();counts(machine._uch,values)
+                result[key]=dict(zip(fields,(int(v) for v in values)),bti_flagless=os.environ.get('MACRUN_BTI_FLAGLESS')=='1',keep_jump_on_map=os.environ.get('MACRUN_KEEP_JMP_ON_MAP')=='1')
+        clock_server=getattr(getattr(kernel,'launchd',None),'windowserver',None)
+        clock_receiver=getattr(clock_server,'native_timing_receiver',None)
+        if clock_receiver is not None:
+            sample=clock_receiver.latest or {}
+            result['nativeDisplayClock']=dict(transport='authenticated native C++ UDP',
+                accepted_observations=clock_receiver.accepted,provider_pid=sample.get('pid'),
+                last_sequence=sample.get('sequence'),period_ns=sample.get('period_ns'))
         if translation_cache is not None:
             result['translationCache']=translation_cache.close(flush=True)
         if cache is not None: cache.close()
@@ -526,7 +718,15 @@ def main():
         signal.signal(signal.SIGALRM,stopped_from_outside); signal.signal(signal.SIGTERM,stopped_from_outside)
         if args.wall_seconds: signal.alarm(args.wall_seconds)
     try:
-        result=run_image(args.binary,library_root=args.library_root,host_bridge=args.host_bridge,instructions=args.instructions,timeout_us=args.timeout_us,shared_cache=args.shared_cache,unsigned_pac=args.unsigned_pac,memory_mb=args.memory_mb,guest_heap_mb=args.guest_heap_mb,native_runtime=args.native_runtime,count_blocks=args.count_blocks,instruction_limit=args.instruction_limit)
+        invoke=run_image
+        if os.environ.get('MACRUN_SPAWN_CHILDREN'):
+            # The service opt-in must attach the process manager at the CLI
+            # boundary too. A bare run_image has no current virtual process,
+            # so launchd cannot actually start an allowed service.
+            from functools import partial
+            from arm64_process import run_exec_chain
+            invoke=partial(run_exec_chain,run_image)
+        result=invoke(args.binary,library_root=args.library_root,host_bridge=args.host_bridge,instructions=args.instructions,timeout_us=args.timeout_us,shared_cache=args.shared_cache,unsigned_pac=args.unsigned_pac,memory_mb=args.memory_mb,guest_heap_mb=args.guest_heap_mb,native_runtime=args.native_runtime,count_blocks=args.count_blocks,instruction_limit=args.instruction_limit)
         if args.trace: args.trace.write_text(json.dumps(result,indent=2,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))+'\n')
         print(json.dumps(result,indent=2,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))); return result['exitCode']
     except (OSError,ValueError,struct.error,UcError) as exc:

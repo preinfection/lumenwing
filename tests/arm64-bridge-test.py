@@ -167,7 +167,8 @@ int main(void) { return (int)[Child extra]; }
         result=self.run_guest(binary)
         self.assertEqual(result['exitCode'],42)
         self.assertTrue(any('Child(Extra)' in item['categories'] for item in result['objcRegistrations']))
-        self.assertTrue(any('guestIMP' in call for call in result['hostCalls']))
+        # With the native Obj-C thunks on (default since 2026-11-19), guest IMPs run without passing through the Python hostCalls log.
+        if __import__('os').environ.get('MACRUN_OBJC_THUNKS')=='0': self.assertTrue(any('guestIMP' in call for call in result['hostCalls']))
     def test_unimplemented_appkit_call_retains_failure_trace(self):
         appkit=self.runtime('appkit',['_NSApplicationMain'])
         binary=self.build('extern int NSApplicationMain(int,const char **); int main(int c,const char **v){return NSApplicationMain(c,v);}',libraries=[appkit,self.runtime('system',[])])

@@ -44,6 +44,16 @@ class NativeObjC:
     def register_image(self,image): pass
     def take_load_calls(self,image): return []
 
+_writable_probe=[]
+def _native_writable():
+    if not _writable_probe:
+        import ctypes
+        from unicorn.unicorn_py3.unicorn import uclib
+        function=getattr(uclib,'uc_macrun_writable',None)
+        if function is not None:function.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64];function.restype=ctypes.c_int
+        _writable_probe.append(function)
+    return _writable_probe[0]
+
 class CacheBridge(HostBridge):
     # Guest malloc family backed by arm64_heap.GuestHeap. This is the default
     # malloc zone's C entry points only; malloc_zone_*/introspection imports
@@ -131,8 +141,11 @@ class CacheBridge(HostBridge):
     def install_native_runtime(self):
         """Apple's own libSystem, libobjc and frameworks run as ordinary cached images. The
         bridge only stands in for dyld, which is the one component absent from this process:
-        its functions are bridged and everything else is native code on the virtual kernel."""
+        its functions are bridged and everything else is native code on the virtual kernel,
+        apart from explicitly enabled ABI acceleration such as native memmove."""
         self.proxies={}; self.objc=NativeObjC(); self.quiet_calls=AllCalls()
+        from arm64_native_memmove import install
+        self.native_memmove=install(self.machine,self.cache)
         self.objc_mapped=self.objc_init=None; self.mutable_requests=[]
         self.image_notifiers=[]; self.path_strings={}
         kept=('_dlopen','_dlsym','_dlerror','__tlv_bootstrap')
@@ -449,10 +462,7 @@ class CacheBridge(HostBridge):
             self.write(a,path); return 0
         if name=='__dyld_objc_class_count':
             # ClassHashTable::classCount in dyld: occupied entries plus the duplicate count stored after the entries.
-            table=self.cache.objc_tables.get('classes')
-            if not table: return 0
-            _,capacity,occupied,_,mask=struct.unpack('<5I',self.cache.read(table,20))
-            return occupied+struct.unpack('<I',self.cache.read(table+32+1024+mask+1+capacity+capacity*4+capacity*8,4))[0]
+            return self.cache.objc_class_count()
         if name in ('__dyld_for_each_objc_class','__dyld_for_each_objc_protocol'):
             label=self.cstring(a); kind='classes' if name.endswith('class') else 'protocols'; event.update(lookup=label.decode('utf8','replace'))
             found=self.objc_cache_objects(kind,label)
@@ -667,6 +677,13 @@ class CacheBridge(HostBridge):
     def write(self,address,data):
         if not data: return
         self.pager.ensure(address,len(data)); position=address; end=address+len(data)
+        writable=_native_writable()
+        if writable is not None:  # the Dynarmic-backed libunicorn answers from its region map (same rule, no region listing)
+            if not writable(self.machine._uch,address,len(data)):
+                for start,last,protection in self.machine.mem_regions():
+                    if start<=address<=last and not protection&2: raise ValueError('C memory operation targets read-only guest memory')
+                raise ValueError('C memory write exceeds guest mappings')
+            self.machine.mem_write(address,data); return
         for start,last,protection in sorted(self.machine.mem_regions()):
             if start<=position<=last:
                 if not protection&2: raise ValueError('C memory operation targets read-only guest memory')

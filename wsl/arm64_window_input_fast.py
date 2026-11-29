@@ -21,6 +21,7 @@ import ctypes.util
 import errno
 import os
 import pathlib
+import select
 import shutil
 import struct
 import sys
@@ -68,6 +69,20 @@ V9FS_MAGIC = 0x01021997
 LIVE_REQUEST_FILES = frozenset({'threads-dump-request', 'watch-on', 'messages-on', 'watch-at.json', 'calls-on'})
 INPUT_REQUEST_FILES = frozenset({'trace-on'})
 EVENT_HEADER = struct.Struct('<iIII')
+
+
+def wait_for_input(kernel,seconds):
+    """Interrupt an idle sleep on the existing input watch, without faking a timeout.
+
+    The scheduler polls/delivers the actual event after this returns. Other watch
+    notifications may wake it too; they do not make any guest thread runnable.
+    """
+    if seconds<=0:return
+    binding=getattr(kernel,'_input_watcher_binding',None)
+    watcher=binding[2] if binding is not None else None
+    if watcher is not None and watcher.owner_pid==os.getpid() and not watcher._closed and watcher._fd>=0:
+        select.select([watcher._fd],[],[],seconds)
+    else:time.sleep(seconds)
 
 _LIBC = None
 _LIBC_READY = None

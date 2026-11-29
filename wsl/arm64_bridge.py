@@ -142,6 +142,8 @@ class HostBridge:
             if initial is None: initial=bytes(read(start,end-start))
             key=len(self.tls_registrations)+1; self.tls_templates[key]=initial
             for position,offset in entries:
+                native_tlv=getattr(self,'native_tlv',None)
+                if native_tlv is not None:native_tlv.invalidate(position)
                 self.tls_descriptors[position]=(key,offset)
                 self.machine.mem_write(position,struct.pack('<QQ',self.exports['system']['__tlv_bootstrap'],key))
             self.tls_registrations.append(dict(image=str(image.path),descriptors=len(entries),bytes=end-start,guestThreads='per-tsd',sourceFormat=next(iter(formats)) if len(formats)==1 else 'mixed'))
@@ -205,11 +207,16 @@ class HostBridge:
         if name=='__tlv_bootstrap':
             if a not in self.tls_descriptors: raise ValueError('Unregistered Darwin TLS descriptor')
             entry=self.tls_descriptors[a]
-            if isinstance(entry,int): return entry
-            key,offset=entry; tsd=self.machine.reg_read(UC_ARM64_REG_TPIDRRO_EL0)&~7
-            store=self.__dict__.setdefault('tls_storage',{}); base=store.get((tsd,key))
-            if base is None: base=store[(tsd,key)]=self.alloc(self.tls_templates[key])
-            return base+offset
+            tsd=self.machine.reg_read(UC_ARM64_REG_TPIDRRO_EL0)&~7
+            if isinstance(entry,int):target=entry
+            else:
+                key,offset=entry
+                store=self.__dict__.setdefault('tls_storage',{}); base=store.get((tsd,key))
+                if base is None: base=store[(tsd,key)]=self.alloc(self.tls_templates[key])
+                target=base+offset
+            native_tlv=getattr(self,'native_tlv',None)
+            if native_tlv is not None:native_tlv.remember(a,tsd,target)
+            return target
         if name in ('_exit','__exit'):
             self.exit_code=a&255; self.machine.emu_stop(); return 0
         if name=='_getenv':

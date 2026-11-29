@@ -96,10 +96,15 @@ class GuestThread:
         self.qos = 0                 # THREAD_QOS_POLICY tier; 0 = no QoS policy
         self.overcommit = False
         self.on_resume = None        # called when a woken thread is put back on the CPU
+        self.suspend_count = 0       # user suspend count, independent of IPC waits
+
+    def runnable(self):
+        return self.state == 'runnable' and not getattr(self, 'suspend_count', 0)
 
     def describe(self):
         return dict(thread=self.ident, port=hex(self.port), kind=self.kind, state=self.state,
-                    wait=self.wait, pthread=hex(self.pthread) if self.pthread else None)
+                    wait=self.wait, suspendCount=getattr(self, 'suspend_count', 0),
+                    pthread=hex(self.pthread) if self.pthread else None)
 
 
 class ThreadedMachVM(MachVM):
@@ -119,6 +124,9 @@ class ThreadedMachVM(MachVM):
         self.ulocks = {}             # address -> dict(opcode, owner thread or None, waiters [threads])
         self.registration = None
         self.switches = 0; self.active_event = None
+        self.deadline_preempt = os.environ.get('MACRUN_DEADLINE_PREEMPT') == '1'
+        self.deadline_preemptions = 0
+        self.deadline_checked_at = 0
         from arm64_psynch import Psynch
         self.psynch = Psynch(self)
         self.workq = None            # created by workq_open, as xnu's struct workqueue
@@ -127,10 +135,21 @@ class ThreadedMachVM(MachVM):
 
     # ----- scheduler -----------------------------------------------------------------------------------
     def save(self, thread):
-        thread.context = [self.machine.reg_read(r) for r in CONTEXT]
+        if os.environ.get('MACRUN_NATIVE_THREAD_CONTEXT')=='1':
+            from arm64_native_context import SavedContext
+            saved=getattr(thread,'native_saved_context',None)
+            if saved is None:
+                saved=thread.native_saved_context=SavedContext(self.machine,CONTEXT)
+            else:saved.update(self.machine)
+            thread.context = saved
+        else:
+            thread.context = [self.machine.reg_read(r) for r in CONTEXT]
 
     def load(self, thread):
-        for register, value in zip(CONTEXT, thread.context): self.machine.reg_write(register, value)
+        from arm64_native_context import SavedContext
+        if isinstance(thread.context,SavedContext):thread.context.restore(self.machine)
+        else:
+            for register, value in zip(CONTEXT, thread.context): self.machine.reg_write(register, value)
         thread.context = None
 
     def reset_restartable_pcs(self):
@@ -150,23 +169,35 @@ class ThreadedMachVM(MachVM):
         from arm64_callbacks import Callbacks
         return Callbacks.for_machine(self.machine)
 
-    SLICE_NS = 500_000_000
+    # Keep the historical slice unless the caller requests a shorter UI
+    # quantum. A 500 ms slice can keep a runnable display thread off CPU for
+    # many refresh intervals while another guest thread performs work.
+    SLICE_NS = int(os.environ.get('MACRUN_SLICE_NS', '500000000'))
     slice_started = 0
     preemptions = 0
 
     def expire_due(self, now):
         """Timed waits whose deadline has passed, while some thread still runs, so no idle wait will reach them."""
+        awakened=[]
         for thread in list(self.threads.values()):
-            if thread.state == 'blocked' and thread.deadline is not None and thread.deadline <= now: thread.on_timeout(thread)
+            if thread.state == 'blocked' and thread.deadline is not None and thread.deadline <= now:
+                deadline=thread.deadline
+                thread.on_timeout(thread)
+                if thread.runnable():awakened.append((deadline,thread))
+        return awakened
 
     def flush_stderr(self, force=False):
         """The guest's real stderr, kept current in <live folder>/stderr.txt. It was only written at the run's end, and real Xcode's own report of an uncaught exception goes there (r71). Here, not in arm64_live, because arm64_live is not reloaded in a live run. Read only on the guest."""
+        now = time.monotonic()
+        if not force and now - self.__dict__.get('stderr_at', 0) < 2: return  # checked first: this runs after every kernel call
+        self.stderr_at = now
         folder = os.environ.get('MACRUN_LIVE_DIR')
+        if folder and os.environ.get('MACRUN_THREAD_CPU') == '1':  # per-guest-thread host time, sampled every 2 s
+            stamp = time.monotonic_ns(); current = self.__dict__.get('current')
+            totals = {t.ident: getattr(t, 'cpu_ns', 0) + (stamp - getattr(self, 'slice_started', stamp) if t is current else 0) for t in self.threads.values()}
+            with open(os.path.join(folder, 'threads-cpu.jsonl'), 'a') as stream: stream.write(__import__('json').dumps(dict(at=stamp, pid=os.getpid(), cpu=totals, kinds={t.ident: t.kind for t in self.threads.values()}, syscalls=self.__dict__.get('syscall_profile'))) + '\n')
         streams = self.__dict__.get('captured_streams')
         if not folder or not streams: return
-        now = time.monotonic()
-        if not force and now - self.__dict__.get('stderr_at', 0) < 2: return
-        self.stderr_at = now
         data = streams.get(2); start = self.__dict__.get('stderr_written', 0)
         if data is None or len(data) == start: return
         with open(os.path.join(folder, 'stderr.txt'), 'ab') as stream: stream.write(bytes(data[start:]))
@@ -174,11 +205,28 @@ class ThreadedMachVM(MachVM):
     def preempt_if_due(self):
         """Called between kernel calls, outside the CPU, with the current thread's call already returned."""
         self.flush_stderr()
+        if getattr(self.current, 'suspend_count', 0):
+            self.switch()
+            return
         now = time.monotonic_ns()
+        if getattr(self,'deadline_preempt',False) and now>=getattr(self,'deadline_checked_at',0):
+            self.deadline_checked_at=now+1_000_000
+            awakened=self.expire_due(now)
+            if awakened:
+                # A real timed wait must not sit behind the rest of a 500 ms
+                # compute slice. The interrupted thread returns to the normal
+                # FIFO queue; untimed wakeups keep their existing ordering.
+                _,chosen=min(awakened,key=lambda item:(item[0],item[1].ident))
+                self.run_queue.remove(chosen)
+                self.run_queue.appendleft(chosen)
+                self.preemptions+=1
+                self.deadline_preemptions+=1
+                self.switch()
+                return
         if now - self.slice_started < self.SLICE_NS: return
         self.slice_started = now
         self.expire_due(now)
-        if any(t.state == 'runnable' for t in self.run_queue):
+        if any(t.runnable() for t in self.run_queue):
             self.preemptions += 1
             self.switch()
 
@@ -187,7 +235,7 @@ class ThreadedMachVM(MachVM):
         previous = self.current
         if previous.state == 'running': previous.state = 'runnable'; self.run_queue.append(previous)
         while True:
-            while self.run_queue and self.run_queue[0].state != 'runnable': self.run_queue.popleft()
+            while self.run_queue and not self.run_queue[0].runnable(): self.run_queue.popleft()
             if self.run_queue: break
             self.expire_earliest_deadline()
         chosen = self.run_queue.popleft()
@@ -206,7 +254,9 @@ class ThreadedMachVM(MachVM):
             chosen.blocked_event = None
             event['resumedWith'] = self.machine.reg_read(regs.UC_ARM64_REG_X0)
             if event.get('kind') == 'bsd': event['failed'] = bool(self.machine.reg_read(regs.UC_ARM64_REG_NZCV) & CARRY)
-        chosen.state = 'running'; self.current = chosen; self.switches += 1; self.slice_started = time.monotonic_ns()
+        now_ns = time.monotonic_ns()
+        previous.cpu_ns = getattr(previous, 'cpu_ns', 0) + now_ns - getattr(self, 'slice_started', now_ns)  # host time while it was current
+        chosen.state = 'running'; self.current = chosen; self.switches += 1; self.slice_started = now_ns
         self.record(dict(kind='thread', action='run', thread=chosen.ident, previous=previous.ident))
 
     def expire_earliest_deadline(self):
@@ -252,10 +302,13 @@ class ThreadedMachVM(MachVM):
     def yield_cpu(self, pc, value):
         """Return value from the current call and let every other runnable thread run first."""
         self.machine.reg_write(regs.UC_ARM64_REG_X0, value); self.machine.reg_write(regs.UC_ARM64_REG_PC, pc + 4)
-        if any(t.state == 'runnable' for t in self.run_queue): self.switch()
+        if any(t.runnable() for t in self.run_queue): self.switch()
 
     def thread_report(self):
-        return dict(threads=[t.describe() for t in self.threads.values()], switches=self.switches, preemptions=self.preemptions)
+        return dict(threads=[t.describe() for t in self.threads.values()], switches=self.switches, preemptions=self.preemptions,
+                    deadlinePreemptions=getattr(self,'deadline_preemptions',0),
+                    deadlinePreemptionEnabled=getattr(self,'deadline_preempt',False),
+                    deadlineLastCheck=getattr(self,'deadline_checked_at',0))
 
     # ----- dispatch ------------------------------------------------------------------------------------
     def bsd_trap(self, number, pc):
@@ -354,7 +407,7 @@ class ThreadedMachVM(MachVM):
         if self.registration is None: return self.bsd_return(pc, event, 0, EINVAL)
         if not flags & PTHREAD_START_CUSTOM: return self.bsd_return(pc, event, 0, EINVAL)
         if flags & PTHREAD_START_SUSPENDED:
-            raise ValueError('bsdthread_create with PTHREAD_START_SUSPENDED is not implemented (no thread_resume)')
+            raise ValueError('bsdthread_create with PTHREAD_START_SUSPENDED is not implemented')
         port = self.new_port('thread')
         thread = GuestThread(self.next_ident, port, 'pthread'); self.next_ident += 1
         thread.pthread = pthread
@@ -936,6 +989,29 @@ class ThreadedMachVM(MachVM):
                 # mach_msg_body_t, then a port descriptor delivering a send right (PORT_SEND=17, PORT_DESCRIPTOR=0).
                 return True, struct.pack('<IIIHBB', 1, self.iokit.get_master(), 0, 0, 17, 0)
             return self.iokit.rpc(port, name, message, bits, body)
+        if port['kind'] == 'thread' and message in (3605, 3606):
+            # XNU thread_act.defs: thread_suspend/thread_resume take only the
+            # target port. The glass fixture reaches the 24-byte suspend RPC.
+            if body or bits & 0x80000000: raise ValueError('Malformed thread suspend/resume request')
+            thread = self.threads.get(name)
+            result = KERN_SUCCESS
+            if thread is None:
+                result = KERN_INVALID_ARGUMENT
+            elif thread.state == 'exited':
+                result = KERN_TERMINATED
+            else:
+                count = getattr(thread, 'suspend_count', 0)
+                if message == 3605:
+                    thread.suspend_count = count + 1
+                elif not count:
+                    result = 5  # KERN_FAILURE, unmatched thread_resume in XNU.
+                else:
+                    thread.suspend_count = count - 1
+                    if thread.runnable() and thread not in self.run_queue:self.run_queue.append(thread)
+                if result == KERN_SUCCESS:
+                    self.record(dict(kind='thread', action='suspend' if message == 3605 else 'resume',
+                                     thread=thread.ident, suspendCount=thread.suspend_count))
+            return False, bytes((0, 0, 0, 0, 1, 0, 0, 0)) + struct.pack('<i', result)
         if port['kind'] == 'thread' and message == 3612:  # thread_info(thread, flavor, &out[], &count), numbers from memory of thread_act.defs and thread_info.h. Measured asker: real caulk under real audio HAL start, r70.
             if len(body) != 16: raise ValueError('Malformed thread_info request')
             flavor, count = struct.unpack_from('<iI', body, 8)
@@ -948,9 +1024,10 @@ class ThreadedMachVM(MachVM):
                 return False, body[:8] + struct.pack('<iI', 0, 28) + struct.pack('<QQ8i', 0, 0, 0, 1, 1 if running else 3, 0, 0, 31, 31, 63) + bytes(64)
             if flavor != 3: raise ValueError(f'thread_info flavor {flavor} is not implemented; count {count}')
             if count < 10: return False, body[:8] + struct.pack('<i', 4)  # THREAD_BASIC_INFO needs 10 words: KERN_INVALID_ARGUMENT.
-            # Inferred, stated: times and cpu_usage are 0, because this kernel does not count them per thread. POLICY_TIMESHARE, not suspended. run_state RUNNING for the caller, else WAITING, the only two this cooperative scheduler can show a caller.
+            # Times and cpu_usage are 0 because this kernel does not track them per thread.
             running = getattr(self.current, 'port', None) == name
-            info = struct.pack('<IIII6i', 0, 0, 0, 0, 0, 1, 1 if running else 3, 0, 0, 0)
+            suspended = getattr(self.threads.get(name), 'suspend_count', 0)
+            info = struct.pack('<IIII6i', 0, 0, 0, 0, 0, 1, 4 if suspended else 1 if running else 3, 0, suspended, 0)
             return False, body[:8] + struct.pack('<iI', 0, 10) + info
         if port['kind'] == 'thread' and message == 3617:  # thread_policy_set(thread, flavor, info[], count): xnu thread_policy.c. Kept, not applied, as thread_policy below: this scheduler has no priorities. Flavors: EXTENDED 1, TIME_CONSTRAINT 2, PRECEDENCE 3, AFFINITY 4, QOS 9, from memory of thread_policy.h.
             if len(body) < 16: raise ValueError('Malformed thread_policy_set request')
@@ -984,9 +1061,9 @@ class ThreadedMachVM(MachVM):
             event.update(option=option)
             if option > 5: return self.mach_return(pc, event, KERN_INVALID_ARGUMENT)
             target = self.threads.get(name) if name else None
-            if target is not None and target.state == 'runnable' and target in self.run_queue:
+            if target is not None and target.runnable() and target in self.run_queue:
                 self.run_queue.remove(target); self.run_queue.appendleft(target)  # hand off to the named thread
             # Depress and wait options only lower priority or bound a sleep; yielding is their effect here.
             return self.yield_cpu(pc, KERN_SUCCESS)
         # swtch_pri: yield, then report whether other threads are runnable.
-        self.yield_cpu(pc, 1 if any(t.state == 'runnable' for t in self.run_queue) else 0)
+        self.yield_cpu(pc, 1 if any(t.runnable() for t in self.run_queue) else 0)

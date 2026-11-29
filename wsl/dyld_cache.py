@@ -325,14 +325,33 @@ class Cache:
                 if not edge: raise ValueError('Empty dylibs trie edge')
                 stack.append((child,prefix+edge,ancestors|{offset}))
         return aliases
+    def objc_class_count(self):
+        """Immutable shared-cache class count, including duplicate entries."""
+        table=self.objc_tables.get('classes')
+        if not table:return 0
+        _,capacity,occupied,_,mask=struct.unpack('<5I',self.read(table,20))
+        return occupied+struct.unpack('<I',self.read(table+32+1024+mask+1+capacity+capacity*4+capacity*8,4))[0]
     def objc_selector(self,name):
+        """Bounded memoization of immutable selector-table lookups only."""
+        name=bytes(name);table=self.objc_tables.get('selectors');key=(table,name)
+        if not hasattr(self,'selector_cache'):
+            self.selector_cache={};self.selector_cache_bytes=0;self.selector_cache_stats=dict(hits=0,misses=0,clears=0)
+        if key in self.selector_cache:
+            self.selector_cache_stats['hits']+=1;return self.selector_cache[key]
+        self.selector_cache_stats['misses']+=1;result=self._objc_selector_uncached(name,table)
+        cost=len(name)
+        if cost<=4096:
+            if len(self.selector_cache)>=65536 or self.selector_cache_bytes+cost>8*1024*1024:
+                self.selector_cache.clear();self.selector_cache_bytes=0;self.selector_cache_stats['clears']+=1
+            self.selector_cache[key]=result;self.selector_cache_bytes+=cost
+        return result
+    def _objc_selector_uncached(self,name,table):
         """The cache's unique selector string for a name, or None, via its perfect hash table.
 
         Table layout per dyld's objc-shared-cache.h, checked against this cache by tests: a zero
         word, capacity, occupied, shift, mask, unused, salt, scramble[256], tab[mask+1],
         checkbytes[capacity], offsets[capacity]. The final comparison rejects any non-member.
         """
-        table=self.objc_tables.get('selectors')
         if table is None: return None
         _,capacity,occupied,shift,mask,_,salt=struct.unpack('<6IQ',self.read(table,32))
         value=lookup8(name,salt)

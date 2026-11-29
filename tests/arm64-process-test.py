@@ -102,6 +102,21 @@ class NotifyFixture(ProcessSupport):
 class AppleProcessTests(unittest.TestCase):
     def folder(self,base):
         root=pathlib.Path(base)/'Test.app/Contents/MacOS';root.mkdir(parents=True);return root
+    def test_exec_helper_can_read_original_bundle_without_exposing_siblings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base=pathlib.Path(folder);root=self.folder(folder);view=base/'view';view.mkdir()
+            secret=base/'unrelated';secret.write_text('secret')
+            payload=root.parent/'Resources/icon-data';payload.parent.mkdir();payload.write_text('actual-icon')
+            outside=root.parent/'Resources/escape';outside.symlink_to(secret)
+            services=base/'services';services.mkdir()
+            staged=view/str(services).lstrip('/');staged.parent.mkdir(parents=True);staged.symlink_to(services,target_is_directory=True)
+            helper=compile_guest(services,'helper',r'''int main(){char b[32];
+            int f=OPEN("ICON",0);if(f<0||READ(f,b,11)!=11||b[0]!='a'||b[10]!='n')return 81;
+            if(OPEN("SECRET",0)>=0||OPEN("ESCAPE",0)>=0)return 82;return 42;}'''
+                .replace('ICON',str(payload)).replace('SECRET',str(secret)).replace('ESCAPE',str(outside)))
+            source=r'''int main(){char*argv[]={"helper",0},*env[]={0};EXEC("HELPER",argv,env);return 99;}'''.replace('HELPER',str(helper))
+            result=run(compile_guest(root,'parent',source),view,ProcessSupport())
+            self.assertEqual(result['exitCode'],42);self.assertEqual(len(result['execTransitions']),1)
     def test_real_posix_spawnp_setexec_replaces_image_keeps_pid_args_env(self):
         with tempfile.TemporaryDirectory() as folder:
             root=self.folder(folder)

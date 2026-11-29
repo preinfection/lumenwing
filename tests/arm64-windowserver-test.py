@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,6 +78,13 @@ class Handlers(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'new-connection notice'):
             self.server.handle(request(30151, real[:-4]))
 
+    def test_display_accelerator_query_reports_absence_without_a_guest_device_port(self):
+        body=NDR+struct.pack('<II',self.server.DISPLAY['id'],0)
+        reply=self.server.handle(request(34005,body))
+        self.assertEqual(reply,dict(id=34105,body=NDR+struct.pack('<i',1000),descriptors=[]))
+        with self.assertRaisesRegex(ValueError,'display accelerator query'):
+            self.server.handle(request(34005,body[:-4]))
+
     def test_30504_refresh_timing_returns_stable_read_only_memory_without_inventing_vblank_samples(self):
         import ctypes
         # Exact scalar request captured at the live AppKit window-update stop.
@@ -111,6 +119,20 @@ class Handlers(unittest.TestCase):
             self.server.handle(request(33023,NDR+struct.pack('<I',2)))
         with self.assertRaisesRegex(ValueError,'Malformed'):
             self.server.handle(request(33023,NDR))
+
+    def test_33023_observed_host_timing_preserves_wire_and_reverts_when_unavailable(self):
+        body=NDR+struct.pack('<I',1)
+        sample=dict(phase=123456789,period=16661300,sequence=100,windows_pid=77,
+                    sample_age_ns=1200,correlation_read_span_ns=200,
+                    phase_correlation='Unix clocks; approximate')
+        with patch.dict(os.environ,{'MACRUN_HOST_VBLANK_FILE':'observation.json'}):
+            with patch('arm64_display_timing.host_timing',return_value=sample):
+                reply=self.server.handle(request(33023,body))
+                self.assertEqual(reply,dict(id=33123,body=NDR+struct.pack('<iQQ',0,123456789,16661300),descriptors=[]))
+                self.assertEqual(self.kernel.records[-1]['action'],'observed-dxgi-timing-fallback')
+            with patch('arm64_display_timing.host_timing',return_value=None):
+                reply=self.server.handle(request(33023,body))
+                self.assertEqual(struct.unpack_from('<QQ',reply['body'],12),(0,16666667))
 
     def test_30117_empty_event_queue_uses_real_server_error_without_invented_event_bytes(self):
         self.connect()

@@ -5,6 +5,41 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'wsl'))
 from arm64_ca_commit_feed import CommitFeed,MAGIC
 class FeedTests(unittest.TestCase):
+    def test_coalescing_lookahead_never_consumes_or_crosses_ready_boundary(self):
+        for index,context in enumerate((1,2,1)):self.inline(index,context)
+        self.feed.pump();before=(self.feed.index,self.feed.sequence,self.feed.acknowledged,self.feed.packet)
+        self.assertTrue(self.feed.ready_successor())
+        self.assertEqual(before,(self.feed.index,self.feed.sequence,self.feed.acknowledged,self.feed.packet))
+        self.feed.max_commits=1;self.assertFalse(self.feed.ready_successor())
+        self.feed.max_commits=0
+        (self.source/'2-inline.bin').unlink();self.assertFalse(self.feed.ready_successor())
+        self.feed.ack(1);self.assertFalse(self.feed.ready_successor())
+
+    def test_coalescing_requires_complete_verified_successor_and_current_epoch(self):
+        for index in range(2):
+            body=struct.pack('<4I',0,0,1,0);name=f'{index}-bytes.bin'
+            if index==0:(self.source/name).write_bytes(body)
+            (self.source/f'{index}-commit.json').write_text(json.dumps(dict(version=1,index=index,message=40002,context=1,
+                parts=[dict(kind='inline',file=name,bytes=len(body),sha256=hashlib.sha256(body).hexdigest())])))
+        header=self.source/'capture-format.json'
+        header.write_text(json.dumps(dict(version=1,first_manifest_index=0,source_epoch=123,valid_count=2)))
+        self.feed.expected_epoch=123;self.feed.pump();self.assertFalse(self.feed.ready_successor())
+        (self.source/'1-bytes.bin').write_bytes(body);self.assertTrue(self.feed.ready_successor())
+        header.write_text(json.dumps(dict(version=1,first_manifest_index=0,source_epoch=123,valid_count=1)))
+        self.assertFalse(self.feed.ready_successor())
+        header.write_text(json.dumps(dict(version=1,first_manifest_index=0,source_epoch=124,valid_count=2)))
+        self.assertFalse(self.feed.ready_successor())
+
+    def test_verified_blob_reuse_detects_same_size_replacement(self):
+        path=self.source/'immutable.bin';data=b'verified bytes'
+        path.write_bytes(data);digest=hashlib.sha256(data).hexdigest()
+        self.assertEqual(self.feed.verified_blob(path,len(data),digest),data)
+        self.assertEqual(self.feed.verified_blob(path,len(data),digest),data)
+        self.assertEqual(self.feed.blob_stats['hits'],1)
+        replacement=self.source/'new.bin';replacement.write_bytes(b'x'*len(data))
+        replacement.replace(path)
+        with self.assertRaisesRegex(ValueError,'integrity mismatch'):
+            self.feed.verified_blob(path,len(data),digest)
     def test_source_history_can_be_released_after_filtering_or_native_ack(self):
         # Long-lived captured runs now permit200k commits. Metadata must not
         # accumulate for every skipped menu context or acknowledged window.
@@ -39,6 +74,19 @@ class FeedTests(unittest.TestCase):
             kind,size=struct.unpack_from('<II',packet,cursor);cursor+=8;seen.append((kind,packet[cursor:cursor+size]));cursor+=size
         self.assertEqual([kind for kind,_ in seen],[1,0,1]);self.assertEqual(seen[1][1],b'ACTUAL MEMORY ENTRY BYTES')
         self.assertEqual(seen[0][1],struct.pack('<3I',0,1,77)) # host does not relocate context bytes.
+    def test_verified_live_context_ignores_unrelated_missing_attachment(self):
+        header=dict(version=1,first_manifest_index=0,source_epoch=123,valid_count=2)
+        (self.source/'capture-format.json').write_text(json.dumps(header))
+        self.feed.expected_epoch=123
+        for index,context in enumerate((2,1)):
+            body=struct.pack('<4I',0,0,context,0);name=f'{index}-source.bin'
+            manifest=dict(version=1,index=index,message=40002,context=context,source_epoch=123,
+                source_received_ns=456,parts=[dict(kind='inline',file=name,bytes=len(body),sha256=hashlib.sha256(body).hexdigest())])
+            if context==1:(self.source/name).write_bytes(body)
+            (self.source/f'{index}-commit.json').write_text(json.dumps(manifest))
+        self.feed.pump()
+        self.assertEqual(self.feed.inflight['index'],1)
+        self.assertEqual(self.feed.inflight['source_received_ns'],456)
     def test_inline_stream_with_descriptors_has_its_context_at_plus_four(self):
         # r53, real Xcode with Liquid Glass off: an inline 40002 with descriptors starts flags, context, as a block does. It stopped the live path at 03:29.
         (self.source/'0-inline.bin').write_bytes(struct.pack('<4I',1,1,0x83ba047c,0))
@@ -69,6 +117,16 @@ class FeedTests(unittest.TestCase):
     def test_commit_limit_ends_only_after_native_ack(self):
         self.feed.max_commits=1;self.inline(0,1);self.feed.pump();self.assertFalse(self.feed.done)
         self.feed.ack(1);self.assertTrue(self.feed.done);self.assertEqual(struct.unpack_from('<I',(self.root/'guest/codex-live/next.bin').read_bytes(),8)[0],0)
+    def test_memory_packets_match_the_file_transport_through_completion(self):
+        self.inline(0,1);self.feed.max_commits=1
+        memory=CommitFeed(self.source,self.root/'memory',1,480,628,max_commits=1,memory_packets=True)
+        self.assertIsNone(memory.packet)
+        self.feed.pump();memory.pump()
+        path=self.root/'guest/codex-live/next.bin'
+        self.assertEqual(memory.packet,path.read_bytes())
+        self.feed.ack(1);memory.ack(1)
+        self.assertTrue(memory.done);self.assertEqual(memory.packet,path.read_bytes())
+        self.assertFalse((self.root/'memory/codex-live').exists())
     def test_restart_cannot_inherit_previous_done_packet(self):
         self.feed.finish('old run ended');self.assertTrue((self.root/'guest/codex-live/next.bin').exists())
         new=CommitFeed(self.source,self.root/'guest',1,480,628)

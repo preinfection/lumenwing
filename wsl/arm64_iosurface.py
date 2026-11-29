@@ -320,4 +320,29 @@ class Manager:
             old=surface.__dict__.get('purgeable',0)
             if state!=3:surface.__dict__['purgeable']=state
             return 0,b'',(old,)
-        raise ValueError(f'IOSurface selector{selector} needs implementation: scalars={scalars}, input={inband.hex()}, outputs=({inband_max},{scalar_max})')
+        if selector==61 and len(scalars)==5 and not inband and not inband_max and scalar_max==3:
+            # Real _IOSurfaceClientQueryTransactionList (measured asker 2026-11-29: QuartzCore CA::SurfaceUtil::CASurfaceQuerySharedEvent,
+            # from MetalContext::discover_shared_event, rendering Xcode's first-launch window). Scalars: surface id, a guest buffer, its
+            # capacity, two flags. Nothing here ever attaches a shared-event transaction to a surface, so the list is empty: success, zero
+            # outputs and the buffer untouched. INFERENCE: the three outputs read as counts; zero means none to wait on.
+            if client['surfaces'].get(scalars[0]) is None:return NOT_FOUND,b'',()
+            return 0,b'',(0,0,0)
+        raise ValueError(f'IOSurface selector{selector} needs implementation: scalars={scalars}, input={inband.hex()}, outputs=({inband_max},{scalar_max}), callers={self.caller_names()}')
+
+    def caller_names(self,depth=10):
+        """Read-only names of the real guest frames that asked, for an unimplemented selector's stop message. Never raises."""
+        try:
+            import gc,arm64_dyld,arm64_progress
+            from unicorn.arm64_const import UC_ARM64_REG_X29,UC_ARM64_REG_X30
+            loader=next(item for item in gc.get_objects() if isinstance(item,arm64_dyld.Loader))
+            names=arm64_progress.Symbols(loader);machine=self.kernel.machine
+            def name(a):
+                e=names.name(a&((1<<40)-1));return f"{e.get('image','?')}!{e.get('name',hex(a))}"
+            out=[name(machine.reg_read(UC_ARM64_REG_X30))];fp=machine.reg_read(UC_ARM64_REG_X29)
+            while len(out)<depth and fp and not fp&15:
+                parent,link=struct.unpack('<QQ',bytes(machine.mem_read(fp,16)))
+                if link:out.append(name(link))
+                if parent<=fp:break
+                fp=parent
+            return out
+        except Exception as error:return f'unavailable: {error!r}'

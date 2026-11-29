@@ -30,9 +30,9 @@ SYMBOLS+=['_bootstrap_look_up','_bootstrap_port']
 SYMBOLS+=['_mach_port_guard','_mach_port_unguard','_mach_port_destruct','_mach_port_get_context']
 SYMBOLS+=['_task_name_for_pid','_getpid','_mach_port_deallocate']
 SYMBOLS+=['_mach_port_get_refs','_mach_port_get_attributes','_mach_port_set_attributes','_mach_port_request_notification']
-def guest(source,service=False,timeout_us=30000000):
+def guest(source,service=False,timeout_us=30000000,symbols=()):
     from dyld_cache import Cache
-    with Cache(CACHE) as cache:defines=''.join(f'#define N{n} {cache.lookup(SYSTEM,n):#x}ULL\n' for n in SYMBOLS)
+    with Cache(CACHE) as cache:defines=''.join(f'#define N{n} {cache.lookup(SYSTEM,n):#x}ULL\n' for n in (*SYMBOLS,*symbols))
     with tempfile.TemporaryDirectory() as folder:
         root=pathlib.Path(folder);(root/'main.c').write_text(defines+PRELUDE+source)
         subprocess.run(['clang-15','-target','arm64-apple-macos11','-nostdlib','-fuse-ld=lld','-O1','-fno-stack-protector','-Wl,-e,_main',str(root/'main.c'),'-o',str(root/'main')],check=True,capture_output=True,text=True)
@@ -52,6 +52,36 @@ def guest(source,service=False,timeout_us=30000000):
         finally:
             if service:arm64_ipc.IPCKernel=original
 class RealIPC(unittest.TestCase):
+    def test_native_thread_suspend_counts_and_self_suspend(self):
+        result=guest(r'''
+#define SUSPEND ((int(*)(u32))N_thread_suspend)
+#define RESUME ((int(*)(u32))N_thread_resume)
+static volatile int phase;
+static void* worker(void*arg) {
+    phase=1;
+    u32 self=((u32(*)(void))N_mach_thread_self)();
+    if(SUSPEND(self))return (void*)1;
+    phase=2;
+    return 0;
+}
+int main(void) {
+    void* t=0;
+    if(CREATE(&t,0,worker,0))return 90;
+    u32 port=((u32(*)(void*))N_pthread_mach_thread_np)(t);
+    if(!port||SUSPEND(port)||SUSPEND(port))return 91;
+    YIELD();if(phase)return 92;
+    if(RESUME(port))return 93;
+    YIELD();if(phase)return 94;
+    if(RESUME(port))return 95;
+    YIELD();if(phase!=1)return 96;
+    if(RESUME(port))return 97;
+    void* status=(void*)2;
+    if(JOIN(t,&status)||status||phase!=2)return 98;
+    if(RESUME(((u32(*)(void))N_mach_thread_self)())!=5)return 99;
+    return 42;
+}''',symbols=('_thread_suspend','_thread_resume','_mach_thread_self','_pthread_mach_thread_np'))
+        self.assertEqual(result.get('exitCode'),42,str(result.get('error')))
+
     def test_task_name_for_self_is_restricted_refcounted_and_not_a_control_port(self):
         r=guest(r'''int main(){
           int(*name)(u32,int,u32*)=(void*)N_task_name_for_pid;

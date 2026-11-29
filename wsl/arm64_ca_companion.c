@@ -7,7 +7,25 @@ static long sys(long n,long a,long b,long c,long d,long e,long f,int *failed){
  register long x0 __asm__("x0")=a,x1 __asm__("x1")=b,x2 __asm__("x2")=c,x3 __asm__("x3")=d,x4 __asm__("x4")=e,x5 __asm__("x5")=f,x16 __asm__("x16")=n;long carry;
  __asm__ volatile("svc #0x80\ncset %[c],cs":[c]"=r"(carry),"+r"(x0),"+r"(x1),"+r"(x2),"+r"(x3),"+r"(x4),"+r"(x5),"+r"(x16)::"memory","cc");*failed=carry;return x0;
 }
-static void say(const char*s){long n=0;while(s[n])n++;int e;sys(4,1,(long)s,n,0,0,0,&e);}
+static void wait_packet(unsigned microseconds,int(*sleep_)(unsigned)){
+#if EVENT_SOURCE_WAIT
+ int error;sys(32755,microseconds,0,0,0,0,0,&error);
+#else
+ sleep_(microseconds);
+#endif
+}
+/* The host acts on complete lines. Each marker needs one guest/host write,
+ * including its numbers, instead of one transition per field. */
+static char log_line[512];
+static unsigned log_size;
+static void say(const char*s){
+ while(*s){
+  char ch=*s++;log_line[log_size++]=ch;
+  if(ch=='\n'||log_size==sizeof(log_line)){
+   int error;sys(4,1,(long)log_line,log_size,0,0,0,&error);log_size=0;
+  }
+ }
+}
 static void number(u64 v){char s[24];int i=23;s[i]=0;do{s[--i]='0'+v%10;v/=10;}while(v);say(s+i);}
 static void value(const char*k,u64 v){say(k);number(v);say("\n");}
 static void *need(void*l,const char*n){void*p=sym(l,n);if(!p){say("MISSING ");say(n);say("\n");}return p;}
@@ -52,6 +70,9 @@ int main(void){
  double(*now)(void)=need(qc,"CACurrentMediaTime");void*callbacks=need(qc,"kCARenderSoftwareCallbacks");void*(*make)(void*,void*,long)=need(qc,"CARenderOGLNew");
  void(*dest)(void*,void*,long,u64,void*,long,int,int,int,int)=need(qc,"CARenderSoftwareSetDestination");void*(*begin)(void*,u64,double,void*,unsigned,void*)=need(qc,"CARenderUpdateBegin");
  void(*add)(void*,void*)=need(qc,"CARenderUpdateAddContext");void(*added)(void*)=need(qc,"CARenderUpdateAddedAllContexts");void(*rect)(void*,const Rect*)=need(qc,"CARenderUpdateAddRect");void(*render)(void*,void*)=need(qc,"CARenderOGLRender");void(*finish)(void*)=need(qc,"CARenderUpdateFinish");
+#if RENDER_SEED_MODE
+ u32(*update_seed)(void*)=need(qc,"CARenderUpdateGetSeed");if(!update_seed)return 123;
+#endif
  if(!open_||!read_||!close_||!alloc||!free_||!clear_||!sleep_||!task||!vm_alloc||!vm_free||!entry||!insert||!mach||!start||!newctx||!ctxport||!ctxid||!seed||!root||!now||!callbacks||!make||!dest||!begin||!add||!added||!rect||!render||!finish)return 91;
  start();void*ctx=newctx(0);if(!ctx)return 92;u32 port=ctxport(ctx);if(!port||insert(*task,port,port,20))return 93;
  void*renderer=make(callbacks,0,0);if(!renderer)return 94;
@@ -78,22 +99,45 @@ int main(void){
  void(*show)(void*)=need(qc,"CARenderShow");
 #if DAMAGE_ONLY
  Rect(*changed)(void*)=need(qc,"CARenderUpdateGetBounds");if(!changed)return 116;
+#if NATIVE_DAMAGE_REGION
+ void*graphics=dlopen_("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",1);if(!graphics)return 124;
+ void*(*copy_region)(void*)=need(qc,"CARenderUpdateCopyRegion");
+ int(*region_bounds)(void*,Rect*)=need(graphics,"CGSGetRegionBounds");
+ int(*release_region)(void*)=need(graphics,"CGSReleaseRegion");
+ if(!copy_region||!region_bounds||!release_region)return 124;
+#if SKIP_IDLE_RENDERS
+ double(*next_time)(void*)=need(qc,"CARenderUpdateGetNextTime");if(!next_time)return 126;
+#endif
+#endif
  int drawn_once=0;
+ int last_drawn_static=0; /* the last drawn update had no pending animation (SKIP_IDLE_RENDERS) */
 #endif
  value("LIVE_NATIVE_CONTEXT=",ctxid(ctx));say("LIVE_READY\n");u32 expected=1,source_context=0;u64 retained_source_bytes=0;
+ unsigned packet_wait=POLL_PACKET_US;
+ unsigned group_count=0;double group_started=0;
+ u32 previous_render_seed=0;
  for(;;){
-  int fd=open_("/codex-live/next.bin",0);if(fd<0){sleep_(POLL_PACKET_US);continue;}
+  int fd=open_("/codex-live/next.bin",0);
+  if(fd<0){wait_packet(packet_wait,sleep_);if(packet_wait<POLL_IDLE_US)packet_wait*=2;if(packet_wait>POLL_IDLE_US)packet_wait=POLL_IDLE_US;continue;}
   u32 h[8];long got=read_(fd,h,sizeof(h));if(got!=sizeof(h)){close_(fd);return 96;}
   if(h[0]!=0x4d524341||(h[1]!=1&&h[1]!=2)){close_(fd);return 97;}
   if(h[2]==0){close_(fd);say("LIVE_DONE\n");return 42;}
-  if(h[2]<expected){close_(fd);sleep_(POLL_PACKET_US);continue;}
+  if(h[2]<expected){close_(fd);wait_packet(packet_wait,sleep_);if(packet_wait<POLL_IDLE_US)packet_wait*=2;if(packet_wait>POLL_IDLE_US)packet_wait=POLL_IDLE_US;continue;}
   if(h[2]!=expected||h[5]!=WIDTH||h[6]!=HEIGHT||h[7]<1||h[7]>128){close_(fd);return 98;}
+  packet_wait=POLL_PACKET_US;
   if(source_context&&source_context!=h[4])return 99;source_context=h[4];
-  u64 addr[128],size[128];u32 kind[128];
+  u64 addr[128],size[128];u32 kind[128];int inline_in_message=0;int content_update=0;
   for(u32 i=0;i<h[7];i++){
    u32 item[2];if(read_(fd,item,8)!=8||item[0]>4||!item[1]||item[1]>64*1024*1024)return 100;
+   if(item[0]==0||item[0]==3)content_update=1; /* new backing-store or surface pixels: invisible to CA damage */
    if(item[0]==0||item[0]==3){retained_source_bytes+=(item[1]+16383u)&~16383u;if(retained_source_bytes>512ul*1024*1024){say("LIVE_RETAINED_MEMORY_LIMIT\n");return 110;}}
-   kind[i]=item[0];size[i]=item[1];addr[i]=0;if(vm_alloc(*task,&addr[i],size[i],1))return 101;
+   kind[i]=item[0];size[i]=item[1];addr[i]=0;
+   if(i==0&&h[7]==1&&kind[0]==2){
+    /* There are no descriptors ahead of this small commit's inline body.
+     * Read directly into the reusable Mach message, with no VM map or copy. */
+    if(size[0]<12||size[0]>8*1024*1024)return 103;
+    addr[0]=(u64)(message+24);inline_in_message=1;
+   }else if(vm_alloc(*task,&addr[i],size[i],1))return 101;
    u64 n=0;while(n<size[i]){long r=read_(fd,(void*)(addr[i]+n),size[i]-n);if(r<=0)return 102;n+=r;}
   }
   u32 patches=0;
@@ -102,6 +146,30 @@ int main(void){
    for(u32 i=0;i<patches;i++){u32 offset;if(read_(fd,&offset,4)!=4||offset+4>size[0]||*(u32*)(addr[0]+offset)!=source_context)return 115;*(u32*)(addr[0]+offset)=ctxid(ctx);}
   }
   close_(fd);value("LIVE_PORTAL_RELOCATIONS=",patches);u32 previous=seed(ctx);u32*mh=(u32*)message;unsigned char*d;
+  int retimed=0;
+  double frame_time=0;
+#if REPLAY_RECORDED_FRAME_TIME
+  /* Replay diagnostic only: compare original QuartzCore at the same recorded
+   * transaction time despite different host run speeds. Never live FPS data. */
+  u64 recorded_offset=(kind[0]==2&&h[7]==1)?12:8;
+  if((kind[0]!=1&&kind[0]!=2)||size[0]<recorded_offset+sizeof(double))return 126;
+  copy_(&frame_time,(void*)(addr[0]+recorded_offset),sizeof(frame_time));
+  if(!__builtin_isfinite(frame_time)||frame_time<=0)return 126;
+#endif
+#if APPLY_FUTURE_COMMITS_NOW
+  /* Saved transactions can outlive the monotonic clock that produced them.
+   * Adjust the scheduling header in this private replay copy only. A simple
+   * 40002 has an extra leading word; complex 40002 and 40003 do not. */
+  u64 time_offset=(kind[0]==2&&h[7]==1)?12:8;
+  if((kind[0]==1||kind[0]==2)&&size[0]>=time_offset+sizeof(double)){
+   void*field=(void*)(addr[0]+time_offset);
+   double source_time,local_time=now();
+   copy_(&source_time,field,sizeof(source_time));
+   if(__builtin_isfinite(source_time)&&source_time>local_time){
+    copy_(field,&local_time,sizeof(local_time));retimed=1;
+   }
+  }
+#endif
   mh[2]=port;mh[3]=0;mh[4]=0;
   if(kind[0]==2){
    /* r53: 40002 can carry descriptors, as a complex message: header, count, descriptors, then the stream. Its id is then at +4, not +8. */
@@ -115,7 +183,7 @@ int main(void){
      else return 106;
     }
    }
-   for(u64 i=0;i<size[0];i++)d[i]=((unsigned char*)addr[0])[i];
+   if(!inline_in_message)copy_(d,(const void*)addr[0],size[0]);
    *(u32*)(d+(extra?4:8))=ctxid(ctx);d+=size[0];
   }else{
    if(kind[0]!=1||size[0]<8)return 104;*(u32*)(addr[0]+4)=ctxid(ctx);
@@ -129,16 +197,75 @@ int main(void){
    }
   }
   mh[1]=(u32)((d-message+3)&~3ul);int sent=mach(message,1,mh[1],0,0,0,0);if(sent){value("LIVE_SEND_ERROR=",sent);return 107;}
-  u32 current=previous;for(int i=0;i<20000000/POLL_SEED_US&&current==previous;i++){sleep_(POLL_SEED_US);current=seed(ctx);} /* The same 20 s limit, however often it looks. */
+  u32 current=seed(ctx);double deadline=now()+20.0;unsigned seed_wait=POLL_SEED_US;
+  if(current==previous){
+   /* Sending makes the native server runnable. Give it the CPU before
+    * paying for a timed wait; future transactions still follow its timer. */
+   int error;sys(-61,0,0,0,0,0,0,&error);current=seed(ctx);
+  }
+  while(current==previous&&now()<deadline){
+   sleep_(seed_wait);current=seed(ctx);
+   if(seed_wait<50000)seed_wait*=2;
+   if(seed_wait>50000)seed_wait=50000;
+  }
   if(current==previous){say("LIVE_COMMIT_TIMEOUT\n");return 108;}
-  say("LIVE_APPLIED=");number(h[2]);say(",");number(h[3]);say(",");number(source_context);say(",");number(current);say(",");number(root(ctx)!=0);say("\n");
-  if(root(ctx)){
+  say("LIVE_APPLIED=");number(h[2]);say(",");number(h[3]);say(",");number(source_context);say(",");number(current);say(",");number(root(ctx)!=0);say(",");number(retimed);say("\n");
+  int draw_now=1;
+#if COALESCE_COMMITS > 1
+  /* Apply every message in order. Only drawing may be combined, with at most
+   * COALESCE_COMMITS transactions and 16.67 ms of transaction application.
+   * No sleep, fabricated frame, or source timestamp change is involved. */
+  if(!group_count)group_started=now();group_count++;
+  if(root(ctx)&&group_count<COALESCE_COMMITS&&now()-group_started<0.016666667){
+   int policy=open_("/codex-live/render-policy",0);u32 ready=0;
+   if(policy>=0){long count=read_(policy,&ready,4);close_(policy);if(count!=4)return 122;}
+   if(ready)draw_now=0;
+  }
+#endif
+  if(!draw_now){say("LIVE_COALESCED=");number(h[2]);say("\n");}
+  if(draw_now&&root(ctx)){
+   int rendered=1;
+#if !REPLAY_RECORDED_FRAME_TIME
+   frame_time=now();
+#endif
 #if DAMAGE_ONLY
    /* Only what real QuartzCore itself says changed, as real -[CARenderer updateBounds] reports it, over the pixels it drew last time. The first frame draws everything. */
-   {void*u=begin(storage,1<<20,now(),stamp,0,&bounds);if(!u)return 109;add(u,ctx);if(behind_native)add(u,behind_native);added(u);
+   {void*u=begin(storage,1<<20,frame_time,stamp,RENDER_SEED_MODE==1?previous_render_seed:0,&bounds);if(!u)return 109;add(u,ctx);if(behind_native)add(u,behind_native);added(u);
     Rect c=changed(u);
-    if(!drawn_once){rect(u,&bounds);drawn_once=1;c=bounds;}
-    if(c.w>0&&c.h>0){render(renderer,u);say("LIVE_DAMAGE=");number((u64)c.x);say(",");number((u64)c.y);say(",");number((u64)c.w);say(",");number((u64)c.h);say("\n");}else say("LIVE_NO_DAMAGE\n");
+#if NATIVE_DAMAGE_REGION
+    /* GetBounds is the viewport. CopyRegion converts the update's actual
+     * CA::Shape damage to an owned CGS region, as CARenderer.updateBounds
+     * queries the same shape. All region conversion stays in Apple code. */
+    void*dirty=copy_region(u);if(!dirty)return 125;
+    int region_error=region_bounds(dirty,&c);release_region(dirty);if(region_error)return 125;
+    if(c.w>0&&c.h>0){say("LIVE_NATIVE_DIRTY=");number((u64)c.x);say(",");number((u64)c.y);say(",");number((u64)c.w);say(",");number((u64)c.h);say("\n");}
+    else say("LIVE_NATIVE_DIRTY_EMPTY\n");
+#if SKIP_IDLE_RENDERS
+    /* Real QuartzCore reports no damage and no pending animation (its next update time is infinite): this update
+     * would redraw the same pixels, so it is not drawn. Anything animating, or the first frame, still draws in full. */
+    if(drawn_once&&last_drawn_static&&group_count<=1&&!content_update&&!(c.w>0&&c.h>0)&&next_time(u)>1e300){finish(u);rendered=0;say("LIVE_IDLE_SKIP\n");goto after_draw;}
+#endif
+#endif
+    /* An intervening transaction can change a filtered edge whose old
+     * intermediate image was never drawn. Invalidate the native target for
+     * combined updates rather than reuse incremental damage history. */
+    /* Empty geometric damage alone does not prove that time-dependent layers
+     * are unchanged. Preserve the original full draw in that case. For a
+     * partial clear, also invalidate the entire bounding rectangle: a shape
+     * can contain holes whose retained pixels the clear would otherwise lose. */
+    if(!drawn_once||group_count>1||!(c.w>0&&c.h>0)||(CLEAR_NATIVE_TARGET&&!PARTIAL_NATIVE_CLEAR)){rect(u,&bounds);drawn_once=1;c=bounds;}
+#if PARTIAL_NATIVE_CLEAR
+    else {rect(u,&c);}
+#endif
+    if(c.w>0&&c.h>0){render(renderer,u);
+#if SKIP_IDLE_RENDERS
+     last_drawn_static=next_time(u)>1e300; /* an animation in flight at this draw may end before the next update */
+#endif
+#if RENDER_SEED_MODE
+     u32 rendered_seed=update_seed(u);say("LIVE_RENDER_SEED=");number(rendered_seed);say(",");number(previous_render_seed);say("\n");previous_render_seed=rendered_seed;
+#endif
+     say("LIVE_DAMAGE=");number((u64)c.x);say(",");number((u64)c.y);say(",");number((u64)c.w);say(",");number((u64)c.h);say("\n");}
+    else {rendered=0;say("LIVE_NO_DAMAGE\n");}
     finish(u);
    }
 #else
@@ -146,18 +273,26 @@ int main(void){
     if(pass)sleep_(100000);
     /* Scratch clearing executes original Apple libc, never our own raster code. */
     clear_(pixels,0,WIDTH*HEIGHT*4);
-    void*u=begin(storage,1<<20,now(),stamp,0,&bounds);if(!u)return 109;add(u,ctx);if(behind_native)add(u,behind_native);added(u);rect(u,&bounds);render(renderer,u);finish(u);
+    void*u=begin(storage,1<<20,now(),stamp,RENDER_SEED_MODE==1?previous_render_seed:0,&bounds);if(!u)return 109;add(u,ctx);if(behind_native)add(u,behind_native);added(u);rect(u,&bounds);render(renderer,u);
+#if RENDER_SEED_MODE
+    previous_render_seed=update_seed(u);
+#endif
+    finish(u);
    }
 #endif
 #if DUMP_NATIVE_TREE
    if(show)show(root(ctx));
 #endif
-   say("LIVE_FRAME=");number(h[2]);say(",");number(h[3]);say(",");number(source_context);say(",");number(current);say(",");number((u64)pixels);say("\n");
+#if SKIP_IDLE_RENDERS
+   after_draw:
+#endif
+   if(rendered){say("LIVE_FRAME=");number(h[2]);say(",");number(h[3]);say(",");number(source_context);say(",");number(current);say(",");number((u64)pixels);say("\n");}
   }
+  if(draw_now){group_count=0;if(!root(ctx))say("LIVE_NO_ROOT\n");}
   /* Receipt follows completed drawing; next.bin is only advanced on this marker. */
   say("LIVE_ACK=");number(h[2]);say("\n");expected++;
   /* QuartzCore retained any live shared entry; do not free its guest pages here.
    * OOL virtual-copy source pages can be released once commit seed advanced. */
-  for(u32 i=0;i<h[7];i++)if(kind[i]!=0)vm_free(*task,addr[i],size[i]);
+  for(u32 i=0;i<h[7];i++)if(kind[i]!=0&&!(i==0&&inline_in_message))vm_free(*task,addr[i],size[i]);
  }
 }

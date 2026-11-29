@@ -1,6 +1,8 @@
 """Bounded Mach VM for the emulator's one virtual task, not host Mach IPC."""
 import bisect,struct,os,time
 from unicorn import UC_HOOK_MEM_READ,UC_HOOK_MEM_UNMAPPED,UcError,arm64_const as regs
+_XREG=tuple(getattr(regs,f'UC_ARM64_REG_X{i}') for i in range(29))+(regs.UC_ARM64_REG_X29,regs.UC_ARM64_REG_X30)  # register ids, looked up once
+from arm64_reg_batch import read_x  # X0..Xn in one uc_reg_read_batch call
 
 def _region_slice(regions,start,end_inclusive):
     lo=bisect.bisect_right(regions,(start,1<<64,8))-1
@@ -187,6 +189,46 @@ class HostRegion:
         import ctypes,mmap
         self.region=mmap.mmap(-1,span,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS|(0x4000 if noreserve else 0)) # 0x4000: Linux MAP_NORESERVE
         self.anchor=ctypes.c_char.from_buffer(self.region);self.address=ctypes.addressof(self.anchor);self.live=span;self.shared={}
+        self.shared_fd=None
+    def ensure_shared_fd(self):
+        """Preserve every alias's host address while making its pages shareable."""
+        if self.shared_fd is not None:return self.shared_fd
+        import ctypes,fcntl,mmap
+        span=len(self.region)
+        if span>64*1024*1024:raise ValueError('Shared memory backing exceeds64MiB bound')
+        fd=os.memfd_create('macrun-memory',os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
+        try:
+            os.ftruncate(fd,span)
+            contents=memoryview(self.region);written=0
+            try:
+                while written<span:
+                    count=os.pwrite(fd,contents[written:],written)
+                    if count<=0:raise OSError('Short shared-memory initialization')
+                    written+=count
+            finally:contents.release()
+            fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SEAL)
+            libc=ctypes.CDLL(None,use_errno=True);libc.mmap.restype=ctypes.c_void_p
+            libc.mmap.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_long]
+            placed=libc.mmap(self.address,span,mmap.PROT_READ|mmap.PROT_WRITE,mmap.MAP_SHARED|0x10,fd,0) # Linux MAP_FIXED, as in the file-backed mmap path.
+            if placed!=self.address:raise OSError(ctypes.get_errno(),'Shared-memory remap failed')
+            self.shared_fd=fd;return fd
+        except BaseException:
+            os.close(fd);raise
+    @classmethod
+    def from_shared_fd(cls,fd,span):
+        import ctypes,mmap,stat
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size!=span or not 0<span<=64*1024*1024 or span%cls.PAGE:
+            raise ValueError('Invalid shared-memory backing descriptor')
+        owned=os.dup(fd)
+        try:region=mmap.mmap(owned,span,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE)
+        except BaseException:os.close(owned);raise
+        result=cls.__new__(cls);result.region=region;result.anchor=ctypes.c_char.from_buffer(region)
+        result.address=ctypes.addressof(result.anchor);result.live=span;result.shared={};result.shared_fd=owned
+        return result
+    def __del__(self):
+        fd=getattr(self,'shared_fd',None)
+        if fd is not None:os.close(fd);self.shared_fd=None
     PAGE=16384
     def retain(self,offset,size):
         """One more guest mapping now shows these pages (a shared mach_vm_remap)."""
@@ -205,12 +247,18 @@ class HostRegion:
     def free(self,offset,size):
         import mmap
         self.live-=size
-        if self.live:self.region.madvise(mmap.MADV_DONTNEED,offset,size);return
+        if self.live:
+            if self.shared_fd is None:self.region.madvise(mmap.MADV_DONTNEED,offset,size)
+            return
         del self.anchor;self.region.close()
+        if self.shared_fd is not None:os.close(self.shared_fd);self.shared_fd=None
     def zero(self,offset,size):
         """Anonymous host pages read back as zero after this, and their memory is returned."""
         import mmap
-        self.region.madvise(mmap.MADV_DONTNEED,offset,size)
+        if self.shared_fd is None:self.region.madvise(mmap.MADV_DONTNEED,offset,size)
+        else:
+            import ctypes
+            ctypes.memset(self.address+offset,0,size)
 class MachVM:
     PAGE=16384
     SELF=0x1003
@@ -219,7 +267,8 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=BSD_SYSCALLS|{545}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -488,7 +537,7 @@ class MachVM:
         self.machine.mem_write(old,value[:capacity])
         return 12 if capacity<len(value) else 0 # ENOMEM: truncated copy, as BSD sysctl reports it.
     # Where a real Mac lets a root process write that real Xcode has been measured asking for (r39). Everything else in the view stays read-only.
-    WRITABLE_PREFIXES=('/private/var/root','/private/tmp','/private/var/tmp','/private/var/folders','/Library/Preferences') # The last: real DVTLicenseAgreement recordLicenseAcceptance writes there as root, atomically through a temp file beside it.
+    WRITABLE_PREFIXES=('/private/var/root','/private/tmp','/private/var/tmp','/private/var/folders','/Library/Preferences','/Library/Caches') # Preferences: real DVTLicenseAgreement atomic save. Caches: original iconservicesd's store, redirected into this run's own writable home.
     DARWIN_ERRNO={39:66,40:62,36:63} # Linux ENOTEMPTY, ELOOP and ENAMETOOLONG; the others used here have the same numbers.
     def writable_host(self,path):
         """The host path of a guest path inside the opt-in writable home (MACRUN_WRITABLE_ROOT), else None. /var and /tmp are links on a Mac, so they count; .. cannot climb out."""
@@ -568,11 +617,14 @@ class MachVM:
         if entry is None:return path,9 # EBADF
         if not entry['directory']:return path,20 # ENOTDIR
         return entry['path'].rstrip('/')+'/'+path,0
+    def view_bundles(self):
+        current=self.file_roots[1] if self.file_roots else None
+        return tuple(dict.fromkeys([*getattr(self,'inherited_bundles',()),*([str(current)] if current is not None else [])]))
     def view_candidates(self,path):
         """Where this guest path could be on the host, in the order host_path tries them."""
         roots,bundle=self.file_roots if self.file_roots else ((),None)
         candidates=[os.path.join(str(root),path.lstrip('/')) for root in roots]
-        if bundle is not None and (path==str(bundle) or path.startswith(str(bundle)+'/')):candidates.insert(0,path)
+        if any(path==bundle or path.startswith(bundle+'/') for bundle in self.view_bundles()):candidates.insert(0,path)
         return candidates
     def link_at(self,path):
         """The host path of the symlink this guest path names, if its last component is one, else None. A trailing slash follows it, as namei does."""
@@ -596,11 +648,10 @@ class MachVM:
         # r69: without the folder, real CFBundleGetMainBundle was NULL for a program outside the view, and real IOSurface then read through that NULL on its first connect. Measured: work/claude-2/bundle-probe.py.
         if not path.startswith('/') or not self.file_roots:return None
         roots,bundle=self.file_roots
-        candidates=[os.path.join(str(root),path.lstrip('/')) for root in roots]
-        if bundle is not None and (path==str(bundle) or path.startswith(str(bundle)+'/')):candidates.insert(0,path)
+        candidates=self.view_candidates(path)
         if getattr(self,'view_allowed',None) is None:
             from arm64_dyld import view_bases
-            self.view_allowed=[base for root in roots for base in view_bases(root)]+([os.path.realpath(str(bundle))] if bundle is not None else [])
+            self.view_allowed=[base for root in roots for base in view_bases(root)]+[os.path.realpath(bundle) for bundle in self.view_bundles()]
         allowed=self.view_allowed
         for candidate in candidates:
             real=os.path.realpath(candidate)
@@ -611,10 +662,14 @@ class MachVM:
     def bundle_child(self,path):
         """The next name toward the app bundle when this guest path is a folder above it, else None. A bundle's folders exist, so libc's realpath, which asks
         getattrlist of each component, can walk down to it. Inferred difference: a Mac has /Applications here, and these names are this machine's."""
-        bundle=self.file_roots[1] if self.file_roots else None
-        if bundle is None or not path.startswith('/'):return None
-        above=[part for part in path.split('/') if part and part!='.'];parts=[part for part in str(bundle).split('/') if part]
-        return parts[len(above)] if len(above)<len(parts) and parts[:len(above)]==above else None
+        return next(iter(self.bundle_children(path)),None)
+    def bundle_children(self,path):
+        if not path.startswith('/'):return ()
+        above=[part for part in path.split('/') if part and part!='.'];children=[]
+        for bundle in self.view_bundles():
+            parts=[part for part in bundle.split('/') if part]
+            if len(above)<len(parts) and parts[:len(above)]==above and parts[len(above)] not in children:children.append(parts[len(above)])
+        return tuple(children)
     def view_directories(self,path,host):
         """Host directories that make up one guest directory. The view is one tree: ordered roots overlay, so each root's copy contributes."""
         folders=[host];roots=self.file_roots[0] if self.file_roots else ()
@@ -626,26 +681,42 @@ class MachVM:
         """An open directory's names: ".", "..", then its children sorted. A name in an earlier root hides that name in a later one, as host_path resolves it."""
         if 'names' not in entry:
             host=entry['host'];listing=[('.',os.stat(host).st_ino,4),('..',os.stat(os.path.dirname(host) or host).st_ino,4)];children={}
-            toward=self.bundle_child(entry['path']) # Above the bundle only its own path shows: the rest of this machine's folder is not in the view.
+            toward=self.bundle_children(entry['path']) # Above admitted bundles only their own paths show.
             for folder in self.view_directories(entry['path'],host):
-                outside=toward is not None and not any(folder==base or folder.startswith(base+os.sep) for base in self.view_allowed)
+                outside=bool(toward) and not any(folder==base or folder.startswith(base+os.sep) for base in self.view_allowed)
                 with os.scandir(folder) as found:
                     for item in sorted(found,key=lambda item:item.name):
-                        if item.name in children or (outside and item.name!=toward):continue
+                        if item.name in children or (outside and item.name not in toward):continue
                         children[item.name]=item.path
                         kind=10 if item.is_symlink() else 4 if item.is_dir(follow_symlinks=False) else 8 if item.is_file(follow_symlinks=False) else 0
                         listing.append((item.name,item.inode(),kind))
-            if toward is not None and toward not in children:
-                found=os.path.join('/'+'/'.join(part for part in entry['path'].split('/') if part),toward)
-                children[toward]=found;listing.append((toward,os.stat(found).st_ino,4))
+            for name in toward:
+                if name in children:continue
+                found=os.path.join('/'+'/'.join(part for part in entry['path'].split('/') if part),name)
+                children[name]=found;listing.append((name,os.stat(found).st_ino,4))
             entry['names']=[*listing[:2],*sorted(listing[2:],key=lambda item:item[0])];entry['children']=children
         return entry['names']
     def c_string(self,pointer,limit=4096):
         data=bytearray()
-        for offset in range(limit):
-            byte=bytes(self.read(pointer+offset,1))
-            if byte==b'\0':return data.decode('utf8','replace')
-            data+=byte
+        while len(data)<limit:
+            address=pointer+len(data)
+            # Stop at the page boundary so a valid NUL at the end of a
+            # mapped page never forces a read from the following page.
+            count=min(256,limit-len(data),4096-address%4096)
+            try:chunk=bytes(self.read(address,count))
+            except (ValueError,UcError):
+                # A guest segment can end within a page. Preserve the exact
+                # first unreadable byte when a bulk copy is rejected.
+                for offset in range(count):
+                    byte=bytes(self.read(address+offset,1))
+                    if byte==b'\0':return data.decode('utf8','replace')
+                    data.extend(byte)
+                continue
+            end=chunk.find(b'\0')
+            if end>=0:
+                data.extend(chunk[:end])
+                return data.decode('utf8','replace')
+            data.extend(chunk)
         raise ValueError('Guest C string exceeds kernel budget')
     def writable_pointer(self,address,length=8):
         try:self.read(address,length)
@@ -656,7 +727,7 @@ class MachVM:
         index=bisect.bisect_right(regions,(address,1<<64,8))-1 # The one region that could hold address: Unicorn's regions do not overlap.
         return index>=0 and regions[index][0]<=address and address+length<=regions[index][1]+1 and bool(regions[index][2]&2)
     def bsd_trap(self,number,pc):
-        args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(8)]
+        args=read_x(self.machine,8)
         event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
         try:outcome=self.file_call(number,args,event)
         except ValueError as error: # xnu's copyin and copyinstr answer EFAULT for a bad user pointer, in any call. Real IconServices calls open(NULL) (r40).
@@ -765,6 +836,20 @@ class MachVM:
                     if end>address:self.set_protection(address,end-address,protection)
                     error=0
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
+        if number==545: # proc_info_extended_id; XNU proc_info.c, proc_pidpath_audittoken's real wrapper.
+            call,pid,flavor,flags=args[0]&0xffffffff,args[1]&0xffffffff,args[2]&0xffffffff,args[3]&0xffffffff
+            if flags&3==3:
+                event.update(returnValue=22);self.bsd_finish(pc,22,True);return
+            if flags&~3:raise ValueError(f'proc_info_extended_id flags {flags:#x} are not implemented')
+            if call!=2:raise ValueError(f'proc_info_extended_id call {call} is not implemented')
+            # The existing task audit token and UNIQIDENTIFIERINFO use version
+            # 1 and the actual task PID as unique ID. Reject stale identities;
+            # never query unrelated host tasks or ignore the comparison.
+            known=pid==self.guest_pid or pid in getattr(self,'other_task_paths',{})
+            if not known or flags==1 and args[4]!=1 or flags==2 and args[4]!=pid:
+                event.update(returnValue=3);self.bsd_finish(pc,3,True);return
+            event.update(identityFlags=flags,identityChecked=bool(flags))
+            args=[call,pid,flavor,args[5],args[6],args[7]];number=336
         if number==336: # proc_info(call,pid,flavor,arg,buffer,size)
             call,pid,flavor,buffer,size=args[0]&0xffffffff,args[1]&0xffffffff,args[2]&0xffffffff,args[4],args[5]&0xffffffff
             if call==1 and pid==1 and flavor==0: # PROC_INFO_CALL_LISTPIDS, PROC_ALL_PIDS, numbers from memory of libproc: bytes of pids, or the bytes needed for a null buffer. Measured asker: real IDEKit, r73, under its template chooser.
@@ -844,6 +929,12 @@ class MachVM:
             event.update(returnValue=47);self.bsd_finish(pc,47,True);return # EAFNOSUPPORT
         if number==381: # __mac_syscall(policy,call,arg): this kernel has no MAC policies.
             policy=self.c_string(args[0]);call=args[1]&0xffffffff
+            if policy=='Sandbox' and os.environ.get('MACRUN_FILE_EXTENSIONS')=='1':
+                from arm64_file_extensions import syscall
+                result=syscall(self,call,args[2],event)
+                if result is not None:
+                    value,error=result;event.update(policy=policy,call=call,returnValue=error or value)
+                    self.bsd_finish(pc,error or value,bool(error));return
             # A real daemon enters its real sandbox at start, and real trustd exits if it cannot (measured: "Failed to enter trustd sandbox"). Real libsandbox compiled its real profile first. This kernel ACCEPTS that one call in a
             # launched child and DOES NOT ENFORCE the profile: entering a sandbox only ever takes rights away, so nothing is granted, but the daemon runs with more access than on a real Mac. Stated in the trace.
             if policy=='Sandbox' and call==0 and os.environ.get('MACRUN_CHILD_TASK'):
@@ -1142,6 +1233,10 @@ class MachVM:
         return descriptor
     def file_call(self,number,args,event):
         """Read-only file syscalls over the guest's view. Returns (value, errno or 0); None if not a file call."""
+        if number==284:
+            from arm64_access_extended import check
+            event.update(entries_bytes=args[1])
+            return check(self,args[0],args[1],args[2])
         # A kqueue descriptor is no file. xnu's kqueue fileops: fo_no_read and fo_no_write give ENXIO; lseek on a non-vnode is ESPIPE. Other calls stop by name.
         target=args[4] if number==197 else args[0]
         if number in (3,396,153,414,199,339,346,344,228,235,241,197) and self.files.get(target&0xffffffff,{}).get('kqueue') and not (number==197 and args[3]&0x1000):
@@ -1251,8 +1346,7 @@ class MachVM:
         if '..' in parts:raise ValueError(f'A no-follow open of a path with .. is not implemented: {path}')
         for count in range(1,len(parts)+1):
             prefix='/'+'/'.join(parts[:count])
-            candidates=[os.path.join(str(root),prefix.lstrip('/')) for root in roots]
-            if bundle is not None and (prefix==str(bundle) or prefix.startswith(str(bundle)+'/')):candidates.insert(0,prefix)
+            candidates=self.view_candidates(prefix)
             # Staged by this machine's own folders, above the guest's real tree: a bundle's host path is a fact of here, not of the guest's path.
             found=next((candidate for candidate in candidates if os.path.lexists(candidate)),None)
             if found is None:return False
@@ -1593,8 +1687,25 @@ class MachVM:
             if entry is None or entry.get('access')==1:return 0,9 # EBADF, also for a write-only descriptor.
             if entry['directory']:return 0,21 # EISDIR
             size=args[2]
-            if size>16*1024*1024:raise ValueError('File read exceeds buffer budget')
             positional=number in (153,414);offset=args[3] if positional else entry['position']
+            if size>16*1024*1024:
+                if size>256*1024*1024 or not entry.get('host') or entry.get('pipe'):
+                    raise ValueError('File read exceeds buffer budget')
+                # Foundation reads QuartzCore's metallib in one syscall.
+                # Validate the guest destination first and keep each host
+                # allocation small even though the requested read is large.
+                chunk=4*1024*1024
+                if any(not self.writable_pointer(args[1]+start,min(chunk,size-start)) for start in range(0,size,chunk)):
+                    return 0,14
+                entry['handle'].seek(offset)
+                copied=0
+                while copied<size:
+                    data=entry['handle'].read(min(chunk,size-copied))
+                    if not data:break
+                    self.machine.mem_write(args[1]+copied,data)
+                    copied+=len(data)
+                if not positional:entry['position']=offset+copied
+                return copied,0
             if size and not self.writable_pointer(args[1],size):return 0,14
             entry['handle'].seek(offset);data=entry['handle'].read(size)
             if data:self.machine.mem_write(args[1],data)
@@ -1774,18 +1885,31 @@ class MachVM:
             if command==0x1b:return commands[offset+8:offset+24]
             offset+=length
         return bytes(16)
-    def time_trap(self,number,pc):
+    def time_trap(self,number,pc,poll=True):
         """arm64 machine-dependent clock traps: real host monotonic time, in one-nanosecond ticks."""
         value=time.monotonic_ns();self.record(dict(kind='machdep',number=number,pc=hex(pc),returnValue=value))
         self.machine.reg_write(regs.UC_ARM64_REG_X0,value);self.machine.reg_write(regs.UC_ARM64_REG_PC,pc+4)
+        if not poll:return
+        self.poll_host_events(value)
+    def poll_host_events(self,value=None):
+        """Poll actual host events outside CPU execution, without changing guest registers."""
+        if value is None:value=time.monotonic_ns()
+        self.clock_poll_deadline=value+1_000_000
+        profile=self.__dict__.get('syscall_profile') if os.environ.get('MACRUN_POLL_PROFILE')=='1' else None
+        def timed(label,started):  # MACRUN_POLL_PROFILE=1: time each host poll by part, in the syscall profile
+            if profile is not None:
+                row=profile.setdefault('poll:'+label,[0,0]);row[0]+=1;row[1]+=time.monotonic_ns()-started
+        if os.environ.get('MACRUN_HOST_VBLANK_PAGE')=='1':
+            from arm64_display_timing import poll_refresh_page
+            started=time.monotonic_ns();poll_refresh_page(self);timed('vblank-page',started)
         if os.environ.get('MACRUN_INPUT_DIR'):
             from arm64_window_input import poll_input
-            poll_input(self)
+            started=time.monotonic_ns();poll_input(self);timed('input',started)
         if os.environ.get('MACRUN_NATIVE_CAPTURE_REQUEST') or os.environ.get('MACRUN_LIVE_DIR'):
             # Explicit route C developer request only. All rendering remains in
             # Apple AppKit/CoreGraphics; no Apple instruction bytes are changed.
             from arm64_window_capture import poll_capture_request
-            poll_capture_request(self)
+            started=time.monotonic_ns();poll_capture_request(self);timed('capture-request',started)
     def bsd_finish(self,pc,value,failed=False):
         """Darwin's syscall return: the carry flag selects success or errno in x0."""
         flags=self.machine.reg_read(regs.UC_ARM64_REG_NZCV)&~(1<<29)
@@ -2076,6 +2200,8 @@ class MachVM:
         raise ValueError(f'mach_port_mod_refs right {right} is not implemented')
     def remove_port(self,name,port):
         del self.ports[name]
+        retained=port.pop('entry_region_ref',None)
+        if retained is not None:retained[0].release(retained[1],retained[2])
         if port['kind']=='clock':del self.clock_ports[port['clock']]
     def port_construct(self,task,options,context,pointer):
         if task!=self.SELF:return 16
@@ -2115,7 +2241,10 @@ class MachVM:
                 # when VM_FLAGS_OVERWRITE replaced an older mapping.
                 self.__dict__.setdefault('purgable',{})[address]=[span,0]
             return result,address
-        if span>self.budget.limit-self.budget.used:return 6,0 # KERN_RESOURCE_SHORTAGE
+        reserve=self.is_unbacked_reservation(span,protection,max_protection)
+        if reserve:
+            if self.unbacked_bytes()+span>self.UNBACKED_LIMIT:return 6,0
+        elif span>self.budget.limit-self.budget.used:return 6,0 # KERN_RESOURCE_SHORTAGE
         if alignment&(alignment-1):raise ValueError(f'Unsupported Mach VM alignment mask {mask:#x}')
         if anywhere:address=(self.next_address+alignment-1)&~(alignment-1)
         else:
@@ -2124,18 +2253,29 @@ class MachVM:
         if not self.available(address,span):return 3,0 # KERN_NO_SPACE
         self.map_region(address,span,protection,max_protection)
         if flags&self.VM_FLAGS_PURGABLE:self.__dict__.setdefault('purgable',{})[address]=[span,0]
-        self.budget.claim(span);self.allocations[address]=span;self.mapped_bytes+=span
+        if not reserve:self.budget.claim(span)
+        self.allocations[address]=span;self.mapped_bytes+=span
         if max_protection!=7:self.max_protections[address]=max_protection
         if anywhere:self.next_address=address+span
         return 0,address
     LAZY_BYTES=256*1024*1024
+    # Permanent no-access address space uses no host pages. Bound it
+    # independently so libmalloc can reserve its arena without enlarging the
+    # host-backed mapping budget.
+    UNBACKED_LIMIT=128*1024**3
+    def is_unbacked_reservation(self,span,protection,max_protection):
+        return span>=self.LAZY_BYTES and protection==max_protection==0
+
+    def unbacked_bytes(self):
+        return sum(last-first for first,last in self.unbacked)
+
     def map_region(self,address,span,protection,max_protection=7):
         """Map zero-filled guest memory over host memory this kernel owns, so tagged_fault can alias it. Large requests are
         MAP_NORESERVE: like a real kernel, untouched pages cost nothing. A large reservation with current and maximum
         protection NONE, such as malloc's 24 GiB pointer range, can never become accessible, and is not given to Unicorn
         at all: Unicorn's cost to split, protect or unmap part of a region grows with the size of the whole region
         (about 5 s per call at 24 GiB). It has no hosts entry, so a tagged access to it stays a visible fault."""
-        if span>=self.LAZY_BYTES and not protection and not max_protection:
+        if self.is_unbacked_reservation(span,protection,max_protection):
             self.unbacked.append((address,address+span));return
         host=HostRegion(span,span>=self.LAZY_BYTES)
         self.machine.mem_map_ptr(address,span,protection,host.address)
@@ -2217,14 +2357,19 @@ class MachVM:
                 if cursor<stop and start<=cursor:cursor=max(cursor,finish)
             if cursor<stop:raise ValueError(f'VM_FLAGS_OVERWRITE over memory outside guest Mach VM allocations is not implemented: {cursor:#x}')
         replaced=sum(last-first for first,last in owned)
-        if span-replaced>self.budget.limit-self.budget.used:return 6,0 # KERN_RESOURCE_SHORTAGE
+        unbacked_replaced=sum(max(0,min(end,last)-max(address,first)) for first,last in self.unbacked)
+        reserve=self.is_unbacked_reservation(span,protection,max_protection)
+        if reserve:
+            if self.unbacked_bytes()-unbacked_replaced+span>self.UNBACKED_LIMIT:return 6,0
+        elif span-(replaced-unbacked_replaced)>self.budget.limit-self.budget.used:return 6,0
         purgeable=[base for base,value in self.__dict__.get('purgable',{}).items()
                    if base<end and address<base+value[0]]
         if any(base<address or base+self.purgable[base][0]>end for base in purgeable):
             raise ValueError('Partial overwrite of an existing purgeable object is not implemented')
         self.unmap_owned(address,end)
         self.map_region(address,span,protection,max_protection)
-        self.budget.claim(span);self.allocations[address]=span;self.mapped_bytes+=span
+        if not reserve:self.budget.claim(span)
+        self.allocations[address]=span;self.mapped_bytes+=span
         if max_protection!=7:self.max_protections[address]=max_protection
         for base in purgeable:del self.purgable[base]
         return 0,address
@@ -2249,7 +2394,8 @@ class MachVM:
         for base,length in list(self.allocations.overlapping(start,end)):
             first=max(start,base);last=min(end,base+length)
             for view,size in self.tagged_views(first,last):self.machine.mem_unmap(view,size)
-            if not self.release_unbacked(first,last):self.machine.mem_unmap(first,last-first)
+            backed=not self.release_unbacked(first,last)
+            if backed:self.machine.mem_unmap(first,last-first)
             del self.allocations[base]
             host,offset=self.hosts.pop(base,(None,0))
             if host is not None:host.release(offset+first-base,last-first)
@@ -2262,7 +2408,8 @@ class MachVM:
                 self.allocations[last]=base+length-last
                 if host is not None:self.hosts[last]=(host,offset+last-base)
                 if maximum!=7:self.max_protections[last]=maximum
-            self.budget.release(last-first);self.mapped_bytes-=last-first
+            if backed:self.budget.release(last-first)
+            self.mapped_bytes-=last-first
     def purgable_control(self,task,address,control,pointer):
         """mach_vm_purgable_control, per xnu vm_map_purgable_control. This kernel never purges, so a volatile region keeps its
         bytes and is never reported empty, which a kernel is free to do. Each answer is the region's real last state."""
@@ -2330,7 +2477,7 @@ class MachVM:
         self.set_protection(start,end-start,protection)
         return 0
     def trap(self,number,pc):
-        args=[self.machine.reg_read(getattr(regs,'UC_ARM64_REG_X'+str(i))) for i in range(8)]
+        args=read_x(self.machine,8)
         event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
         if number==-28:value=self.send_right(self.SELF)
         elif number==-27:value=self.send_right(self.THREAD)

@@ -4,6 +4,65 @@ from pathlib import Path
 spec=importlib.util.spec_from_file_location('experiment',Path(__file__).resolve().parents[1]/'wsl/arm64-experiment.py')
 runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
 class MachTests(unittest.TestCase):
+    def test_large_regular_read_copies_in_bounded_chunks_and_keeps_pread_position(self):
+        from arm64_mach import MachVM
+        from io import BytesIO
+        from types import SimpleNamespace
+        size=17*1024*1024
+        writes=[]
+        data=b'x'*size
+        entry=dict(directory=False,host='/fixture',handle=BytesIO(data),position=8)
+        kernel=SimpleNamespace(files={3:entry},
+                               machine=SimpleNamespace(mem_write=lambda addr, payload:writes.append((addr,len(payload),payload[:1]))),
+                               writable_pointer=lambda addr, length:length<=4*1024*1024)
+        self.assertEqual(MachVM.file_call_rest(kernel,153,(3,0x10000,size,0),{}),(size,0))
+        self.assertEqual(entry['position'],8)
+        self.assertEqual(sum(count for _,count,_ in writes),size)
+        self.assertEqual(writes[-1],(0x10000+16*1024*1024,1024*1024,b'x'))
+        writes.clear()
+        kernel.writable_pointer=lambda addr,length:addr==0x10000
+        self.assertEqual(MachVM.file_call_rest(kernel,3,(3,0x10000,size),{}),(0,14))
+        self.assertFalse(writes)
+
+    def test_c_string_reads_chunks_without_crossing_an_unmapped_page(self):
+        from arm64_mach import MachVM
+        from types import SimpleNamespace
+        memory=bytes(4096-201)+b'a'*200+b'\0'
+        reads=[]
+        def read(address,length):
+            reads.append((address,length))
+            if address+length>len(memory):
+                raise ValueError('Unmapped guest memory read')
+            return memory[address:address+length]
+        kernel=SimpleNamespace(read=read)
+        self.assertEqual(MachVM.c_string(kernel,4096-201),'a'*200)
+        self.assertEqual(reads,[(4096-201,201)])
+        with self.assertRaisesRegex(ValueError,'budget'):
+            MachVM.c_string(kernel,4096-201,200)
+        with self.assertRaisesRegex(ValueError,'Unmapped'):
+            MachVM.c_string(SimpleNamespace(read=lambda address,length:read(address, length).replace(b'\0',b'_')),4096-201)
+
+    def test_inaccessible_reservation_has_separate_budget_and_backed_overwrite_is_charged(self):
+        from arm64_mach import MachVM
+        from arm64_memory import Budget
+        from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
+        cpu=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
+        budget=Budget(1024*1024)
+        kernel=MachVM(cpu,budget,lambda address,size:cpu.mem_read(address,size))
+        reserve=24*1024**3
+        kr,base=kernel.map_anonymous(0,reserve,1,0,0,0)
+        self.assertEqual(kr,0)
+        self.assertEqual(budget.used,0)
+        self.assertFalse(kernel.available(base,reserve))
+        self.assertEqual(kernel.map_anonymous(0,kernel.UNBACKED_LIMIT,1,0,0,0),(6,0))
+        overwrite=kernel.VM_FLAGS_OVERWRITE
+        self.assertEqual(kernel.map_anonymous(base,2*budget.limit,overwrite,0,3),(6,0))
+        self.assertEqual(kernel.map_anonymous(base,kernel.PAGE,overwrite,0,3),(0,base))
+        self.assertEqual(budget.used,kernel.PAGE)
+        self.assertEqual(kernel.deallocate(kernel.SELF,base,reserve),0)
+        self.assertTrue(kernel.available(base,reserve))
+        self.assertEqual(budget.used,0)
+
     def test_signal_mask_updates_are_observable_and_invalid_how_sets_carry(self):
         result=self.run_guest('''stp x29,x30,[sp,#-32]!
 mov w8,#16

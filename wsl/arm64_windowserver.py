@@ -3,7 +3,7 @@
 No window is displayed until a client creates one and supplies its real pixels.
 Unknown requests stop with their captured wire data instead of inventing replies.
 """
-import plistlib,struct,time
+import os,plistlib,struct,time
 from arm64_mach import HostRegion
 
 class ServerRegion(HostRegion):
@@ -47,7 +47,12 @@ class WindowServer:
         # converter 0x182697ebc and the dictionary builder 0x18269afd0 (keys Width, kCGDisplayPixelsWide, ...).
         d=self.DISPLAY;w,h=int(d['width']*d['scale']),int(d['height']*d['scale'])
         out=struct.pack('<I',6)                                             # m+0 version
-        out+=struct.pack('<IIIIf',1,1,0,0,d['refresh'])                     # m+4 mode number, m+8 IODisplayModeID, m+12 flags, m+16 IOFlags, m+20 refresh
+        # The public mode number is the zero-based index, distinct from the
+        # IODisplayModeID. SLSGetCurrentDisplayMode (0x18282dcdc) returns +4;
+        # SLSGetDisplayModeDescription (0x182697f58) uses it as an array index.
+        # Advertising 1 with one mode made that lookup fail and left the
+        # real CALocalDisplay refresh interval at zero, disabling scroll timers.
+        out+=struct.pack('<IIIIf',0,1,0,0,d['refresh'])                     # m+4 mode index 0, m+8 IODisplayModeID 1, m+12 flags, m+16 IOFlags, m+20 refresh
         out+=struct.pack('<IIIII',w,h,d['width'],d['height'],w*4)           # m+28/32 pixels wide/high, m+36/40 points, m+44 row bytes
         out+=struct.pack('<IIf',72,72,d['scale'])                           # m+48/52 resolutions (72 dpi, inferred), m+56 resolution (scale)
         out+=bytes(1)                                                         # m+64 name: empty C string
@@ -325,7 +330,10 @@ class WindowServer:
         for ident,window in sorted(self.windows.items()):
             if not window.get('ordered'):continue
             bounds=self.region_bounds(window.get('regions',{}).get('SetWindowShape',b''))
-            if bounds is None or window.get('origin') is None:raise ValueError(f'Window query: window {ident} has no known bounds')
+            # r97 (2026-11-19): New Project ordered window 8 before its shape/origin arrived, and raising here stopped the whole run.
+            # INFERENCE: a window with no geometry yet is not listed (as if not yet on screen); it is recorded so the gap stays visible.
+            if bounds is None or window.get('origin') is None:
+                self.kernel.record(dict(kind='window',action='query-skip-unsized',window=ident));continue
             x,y=window['origin'];rect=(x,y,bounds[2],bounds[3])
             connection=next((n for n,c in self.connections.items() if window['endpoint'] in c['endpoints']),0)
             psn,app=next(iter(getattr(self,'applications',{}).items()),((0,0),dict(pid=0)))
@@ -478,7 +486,9 @@ class WindowServer:
         if not ports or ipc is None:return
         for port in sorted(ports):
             queue=ipc.get(port,{}).get('queue',())
-            sets=sorted(hex(n) for n,p in table.items() if isinstance(p,dict) and p.get('kind')=='portset' and port in p.get('members',()))
+            indexed=getattr(self.kernel,'port_sets',None)
+            candidates=((n,table.get(n)) for n in indexed(port)) if indexed is not None else table.items()
+            sets=sorted(hex(n) for n,p in candidates if isinstance(p,dict) and p.get('kind')=='portset' and port in p.get('members',()))
             state=(len(queue),tuple(sets))
             if last.get(port)!=state:
                 last[port]=state;self.notification_port_state=last
@@ -603,6 +613,14 @@ class WindowServer:
                 # empty server has zero generations/counts and no entries.
                 self.state_tables=(self.new_memory(40,'state-table control',3),self.new_memory(13824,'state table'),self.new_memory(13856,'state-table extension'))
             return dict(id=34106,body=b'',descriptors=[dict(name=name,disposition=20) for name in self.state_tables])
+        if message['id']==34005:
+            # SkyLight displayAccelerator (0x182832ad8), called by
+            # SLSDisplayCopyCurrentMetalDevice. Success carries a port and an
+            # accelerator ID. This display has no Darwin accelerator service.
+            # The client maps a simple failure reply to kCGErrorFailure (1000).
+            if len(message['body'])!=16 or message['descriptors']:
+                raise ValueError('Malformed WindowServer display accelerator query')
+            return dict(id=34105,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<i',1000),descriptors=[])
         if message['id']==34003:
             if len(message['body'])!=16 or message['descriptors']:raise ValueError('Malformed WindowServer state snapshot query')
             # "GetDisplaySystemState" (SkyLight 0x18282918c; reply 34103 OOL). Header read at 0x1828295b4..65c: u32, u64,
@@ -1274,7 +1292,19 @@ class WindowServer:
             if ident!=self.DISPLAY['id']:raise ValueError(f'Refresh timing requested for unknown display {ident}')
             if not hasattr(self,'refresh_timing_memory'):
                 self.refresh_timing_memory=self.new_memory(144,f'display {ident} refresh timing; no vblank samples',1)
-            self.kernel.record(dict(kind='display',action='refresh-timing-memory',display=ident,valid=False))
+                if os.environ.get('MACRUN_NOMINAL_REFRESH_PAGE')=='1' and os.environ.get('MACRUN_HOST_VBLANK_PAGE')!='1':
+                    # Opt-in: the page carries the same nominal fixed-rate timing the 33023 fallback below returns
+                    # (phase 0, period from the advertised mode), so QuartzCore reads it from shared memory instead
+                    # of asking this server several times a frame. No hardware vblank sample is claimed.
+                    from arm64_display_timing import fixed_rate_page
+                    region=(self.kernel.ports.get(self.refresh_timing_memory) or {}).get('region')
+                    if region is not None:
+                        region.region[:144]=fixed_rate_page(dict(phase=0,period=round(1_000_000_000/self.DISPLAY['refresh'])))
+                        self.kernel.record(dict(kind='display',action='nominal-refresh-page',display=ident,period=round(1_000_000_000/self.DISPLAY['refresh'])))
+            if os.environ.get('MACRUN_HOST_VBLANK_PAGE')=='1':
+                from arm64_display_timing import poll_refresh_page
+                poll_refresh_page(self.kernel,force=True)
+            self.kernel.record(dict(kind='display',action='refresh-timing-memory',display=ident,valid=getattr(self,'host_refresh_identity',None) is not None))
             return dict(id=message['id']+100,body=b'',descriptors=[dict(name=self.refresh_timing_memory,disposition=20)])
         if message['id']==33023:
             # Timing fallback after an invalid shared sample. Client0x182b21a28
@@ -1292,6 +1322,14 @@ class WindowServer:
             refresh=self.DISPLAY['refresh']
             if refresh<=0:raise ValueError('Software display has no nominal refresh interval')
             phase=0;period=round(1_000_000_000/refresh)
+            timing_path=os.environ.get('MACRUN_HOST_VBLANK_FILE')
+            if timing_path:
+                from arm64_display_timing import host_timing
+                observed=host_timing(timing_path)
+                if observed is not None:
+                    phase,period=observed['phase'],observed['period']
+                    self.kernel.record(dict(kind='display',action='observed-dxgi-timing-fallback',display=ident,**observed))
+                    return dict(id=33123,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iQQ',0,phase,period),descriptors=[])
             self.kernel.record(dict(kind='display',action='nominal-timing-fallback',display=ident,phase=phase,period=period,hardwareSample=False))
             return dict(id=33123,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iQQ',0,phase,period),descriptors=[])
         if message['id']==33027:
@@ -1343,7 +1381,7 @@ class WindowServer:
             for ident,window in sorted(self.windows.items()):
                 if not window.get('ordered'):continue
                 bounds=self.region_bounds(window.get('regions',{}).get('SetWindowShape',b''))
-                if bounds is None or window.get('origin') is None:raise ValueError(f'Routing-records query at ({x},{y}): ordered window {ident} has no known bounds')
+                if bounds is None or window.get('origin') is None:continue # no geometry yet (see the window query above): it cannot be under the point
                 ox,oy=window['origin']
                 if ox<=x<ox+bounds[2] and oy<=y<oy+bounds[3]:hits.append((ident,window,ox,oy))
             if not hits:
