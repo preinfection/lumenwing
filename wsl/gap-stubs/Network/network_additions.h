@@ -11,8 +11,8 @@
  *   - Apple Silicon ARM64 Mach-O (-target arm64-apple-macos11 -ffreestanding)
  */
 
-#ifndef MACRUN_NETWORK_ADDITIONS_H
-#define MACRUN_NETWORK_ADDITIONS_H
+#ifndef LUMENWING_NETWORK_ADDITIONS_H
+#define LUMENWING_NETWORK_ADDITIONS_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -491,4 +491,4 @@ typedef struct nw_swift_full_value_metadata {
 }
 #endif
 
-#endif /* MACRUN_NETWORK_ADDITIONS_H */
+#endif /* LUMENWING_NETWORK_ADDITIONS_H */

@@ -217,7 +217,7 @@ class SpawnTests(unittest.TestCase):
         kernel=types.SimpleNamespace(_expire=lambda:None,expire_earliest_deadline=lambda:self.fail('the idle path without children ran'),remove_port=lambda *a:None,threads={},timers=types.SimpleNamespace(next_deadline=lambda:None,expire=lambda:None),idle_budget_end=None)
         world=arm64_task_link.TaskWorld(kernel);ours,theirs=socket.socketpair();world.add(ours,'child')
         asked=[]
-        with mock.patch.dict(os.environ,MACRUN_INPUT_DIR='/nowhere'),mock.patch.object(arm64_window_input,'poll_input',lambda k:asked.append(k) or 1):
+        with mock.patch.dict(os.environ,LUMENWING_INPUT_DIR='/nowhere'),mock.patch.object(arm64_window_input,'poll_input',lambda k:asked.append(k) or 1):
             kernel.expire_earliest_deadline()
         self.assertEqual(asked,[kernel])
         ours.close();theirs.close()

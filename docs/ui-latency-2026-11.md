@@ -7,7 +7,7 @@
   - `wsl/arm64_window_input.py` (internals swapped to `arm64_window_input_fast` with 1-line fallback; public API unchanged)
   - `wsl/framework_warm_load.py` (new — background Mach-O export trie & `LC_SYMTAB` warm-loader + zero-copy `ExportTrie` / `Loader.lookup` hooks)
   - `wsl/apply-darling-additions.sh` (additive `$ADD/manifest.json` stub manifest emission)
-  - `wsl/arm64-experiment.py` (top-of-file `MACRUN_WARM_FRAMEWORKS=1` default-on flag)
+  - `wsl/arm64-experiment.py` (top-of-file `LUMENWING_WARM_FRAMEWORKS=1` default-on flag)
   - `tests/run.mjs` (new regression & latency tests; `76/76` passing)
 - **Ownership boundary verification:** `arm64_windowserver.py`, `arm64_bridge.py`, `arm64_skylight_transaction.py`, `drive_run.py`, `arm64_mach.py`, `arm64_dyld.py`, and `arm64_translation_cache.py` were **not** modified.
 
@@ -17,7 +17,7 @@
 
 ### 1.1 Live `py-spy` CPU Profile (`/root/macrun-prof/spy-r81.raw`)
 
-After `MACRUN_FAST_MEMORY=1` and `unicorn-fast/libunicorn.so.2` reduced `Uc.mem_map_ptr` from `41.48%` (`spy-toggles.raw`) to `1.08%`, filesystem polling inside `wsl/arm64_window_input.py` became the single largest host CPU stall in live UI runs (`555` total samples):
+After `LUMENWING_FAST_MEMORY=1` and `unicorn-fast/libunicorn.so.2` reduced `Uc.mem_map_ptr` from `41.48%` (`spy-toggles.raw`) to `1.08%`, filesystem polling inside `wsl/arm64_window_input.py` became the single largest host CPU stall in live UI runs (`555` total samples):
 
 | Function (`spy-r81.raw`) | Self Samples | % Total CPU | Call Path |
 |---|---:|---:|---|
@@ -55,7 +55,7 @@ Recorded from live capture artifacts (`<live>/ca-commits/*-commit.json` and `<li
 
 - **Kernel `inotify` watcher (`InotifyInputWatcher`):**
   Uses `pyinotify` when installed or raw `libc.so.6` `inotify_init1(IN_NONBLOCK | IN_CLOEXEC)` / `inotify_add_watch` via `ctypes` to watch:
-  - `<MACRUN_INPUT_DIR>` (`*.json` viewer click/key/wheel files and `trace-on`),
+  - `<LUMENWING_INPUT_DIR>` (`*.json` viewer click/key/wheel files and `trace-on`),
   - `<live>` (`guest-watch.txt`, `threads-dump-request`, `watch-on`, `messages-on`, `watch-at.json`, `calls-on`, plus dynamic creation of `input` or `ca-commits`),
   - `<live>/ca-commits` (`*-commit.json` and `capture-format.json`).
 - **WSL2 9P (`/mnt/c`, `V9FS_MAGIC = 0x01021997`) detection & lock-free off-thread relay:**
@@ -72,7 +72,7 @@ Recorded from live capture artifacts (`<live>/ca-commits/*-commit.json` and `<li
 - **Additive Darling stub manifest (`wsl/apply-darling-additions.sh`):**
   Emits `$ADD/manifest.json` (`17` Darling components, `173` stubbed C/ObjC symbols, build outputs, installed `/usr/local/libexec/darling` Mach-O paths, and canonical macOS install names) without altering what `apply-darling-additions.sh` patches or installs.
 - **Background warm-loader worker (`wsl/framework_warm_load.py`):**
-  Wired behind `MACRUN_WARM_FRAMEWORKS=1` (default on) at the top of `wsl/arm64-experiment.py`. On startup, a daemon worker thread walks:
+  Wired behind `LUMENWING_WARM_FRAMEWORKS=1` (default on) at the top of `wsl/arm64-experiment.py`. On startup, a daemon worker thread walks:
   1. All `17` Darling stub components & installed Mach-O libraries from `manifest.json` (`17/17` Mach-Os warmed, handling both universal `x86_64`/`i386` and `arm64` slices plus `cctools` empty-edge tries and `LC_SYMTAB`),
   2. All `54` Mach-O frameworks under `/root/macrun-apps/Xcode27_2/Xcode.app/Contents/Frameworks`,
   3. All `19` counterpart UI/toolbar shared-cache frameworks (`SwiftUI`, `SwiftUICore`, `AttributeGraph`, `AppKit`, `HIToolbox`, `HIServices`, `QuartzCore`, `CoreGraphics`, `Foundation`, `CoreFoundation`, `ServiceManagement`, `CloudKit`, `CFNetwork`, `AE`, `CarbonCore`, `libsystem_trace`, `libcompression`, `libxar`, `libcorecrypto`),
@@ -86,14 +86,14 @@ Recorded from live capture artifacts (`<live>/ca-commits/*-commit.json` and `<li
 
 | Environment & Mode | Mean `latency_ms` | Median `latency_ms` | p95 `latency_ms` | Max `latency_ms` | Main-Thread `stat` / `exists` / `listdir` Calls (1.5 s) | Improvement |
 |---|---:|---:|---:|---:|---:|---:|
-| **Linux ext4 (`/tmp`) — Before (`MACRUN_DISABLE_INOTIFY=1`)** | `25.523 ms` | `23.909 ms` | `47.546 ms` | `49.077 ms` | `2` / `1` / `32` (`35` total) | Baseline |
+| **Linux ext4 (`/tmp`) — Before (`LUMENWING_DISABLE_INOTIFY=1`)** | `25.523 ms` | `23.909 ms` | `47.546 ms` | `49.077 ms` | `2` / `1` / `32` (`35` total) | Baseline |
 | **Linux ext4 (`/tmp`) — After (`inotify-fast`)** | **`1.105 ms`** (`2.253 ms` under load) | **`1.009 ms`** | **`1.430 ms`** | **`4.234 ms`** | **`0` / `0` / `0` (`0` total)** | **`23.1×` lower mean latency (`-95.7%`), `100%` polling syscalls eliminated** |
-| **WSL2 9P (`/mnt/c`) — Before (`MACRUN_DISABLE_INOTIFY=1`)** | `69.084 ms` | `66.013 ms` | `139.830 ms` | `144.923 ms` | `2` / `1` / `34` (`37` 9P RPCs) | Baseline (`23.07%` CPU in `spy-r81.raw`) |
+| **WSL2 9P (`/mnt/c`) — Before (`LUMENWING_DISABLE_INOTIFY=1`)** | `69.084 ms` | `66.013 ms` | `139.830 ms` | `144.923 ms` | `2` / `1` / `34` (`37` 9P RPCs) | Baseline (`23.07%` CPU in `spy-r81.raw`) |
 | **WSL2 9P (`/mnt/c`) — After (`inotify-fast` + 9P relay)** | **`36.228 ms`** | **`35.303 ms`** | **`45.779 ms`** | **`62.273 ms`** | **`0` / `0` / `0` (`0` on main thread)** | **`1.91×` lower mean / `3.05×` lower p95, `+27.2%` guest trap throughput, `0` main-thread 9P stats** |
 
 #### Logged Timestamp Excerpts (`input-log.jsonl`)
 
-**Before (`MACRUN_DISABLE_INOTIFY=1`, legacy 50 ms polling):**
+**Before (`LUMENWING_DISABLE_INOTIFY=1`, legacy 50 ms polling):**
 ```json
 {"kind": "input", "action": "delivered", "event": "left-down", "x": 240.0, "y": 314.0, "window": 7, "owner": 3, "event_number": 1, "queued_at": 1794971809.9043374, "latency_ms": 48.55, "at": 1794971809.952887}
 {"kind": "input", "action": "delivered", "event": "left-up", "x": 240.0, "y": 314.0, "window": 7, "owner": 3, "event_number": 2, "queued_at": 1794971809.9157226, "latency_ms": 76.935, "at": 1794971809.992658}
@@ -113,7 +113,7 @@ Recorded from live capture artifacts (`<live>/ca-commits/*-commit.json` and `<li
 
 Queries `164` real `AppKit`, `SwiftUI`, `HIToolbox`, `QuartzCore`, Darling stub, `IDEKit`, and `IDEFoundation` symbols (including `50` missing-symbol toolbar probes that traverse all `74` frameworks):
 
-| Metric | Cold Baseline (`MACRUN_WARM_FRAMEWORKS=0`) | Warm Eager-Load (`MACRUN_WARM_FRAMEWORKS=1`) | Improvement |
+| Metric | Cold Baseline (`LUMENWING_WARM_FRAMEWORKS=0`) | Warm Eager-Load (`LUMENWING_WARM_FRAMEWORKS=1`) | Improvement |
 |---|---:|---:|---:|
 | **Total First-Frame `dlsym` Burst (`164` lookups)** | `234.11 ms` (`547.84 ms` cold cache) | **`18.20 ms`** (`17.73 ms` best) | **`12.86×` – `30.10×` faster (`-215.9 ms` to `-529.6 ms`)** |
 | **Mean Latency per `dlsym`** | `1.426 ms` (`3.338 ms` cold) | **`0.111 ms`** | **`12.85×` – `30.07×` faster** |
@@ -125,7 +125,7 @@ Queries `164` real `AppKit`, `SwiftUI`, `HIToolbox`, `QuartzCore`, Darling stub,
 
 ### 3.3 Fresh End-to-End ARM64 `--native-runtime` Session (First-Paint / Lazy-Load -> Interactive Click Response)
 
-Executed via `wsl/arm64-experiment.py --host-bridge --native-runtime --unsigned-pac` (`LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast`, `MACRUN_FAST_MEMORY=1`, `MACRUN_CACHE_MAP_WHOLE=1`) loading `CoreGraphics`, `ServiceManagement`, and `HIToolbox` dynamically via `dlopen`, running `245` `dlsym(RTLD_DEFAULT, ...)` toolbar/stub lookups, and processing `8` live viewer clicks during the guest runloop:
+Executed via `wsl/arm64-experiment.py --host-bridge --native-runtime --unsigned-pac` (`LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast`, `LUMENWING_FAST_MEMORY=1`, `LUMENWING_CACHE_MAP_WHOLE=1`) loading `CoreGraphics`, `ServiceManagement`, and `HIToolbox` dynamically via `dlopen`, running `245` `dlsym(RTLD_DEFAULT, ...)` toolbar/stub lookups, and processing `8` live viewer clicks during the guest runloop:
 
 | Metric | Fresh Baseline (`WARM_FRAMEWORKS=0`, Legacy Poll) | Fresh Optimized (`WARM_FRAMEWORKS=1`, `inotify`) | Improvement |
 |---|---:|---:|---:|
@@ -137,7 +137,7 @@ Executed via `wsl/arm64-experiment.py --host-bridge --native-runtime --unsigned-
 ## 4. Test & Regression Summary
 
 - `node tests/run.mjs`: **`76 passed, 0 failed`** (all `70` prior unit, `osascript`, `darling-additions`, and end-to-end conversion/Darling tests plus `6` new `input-fast` and `warm-load` checks).
-- `python3 tests/arm64-window-input-test.py`: **`19/19` passed** in default `inotify` mode (`0.277 s`), fallback `MACRUN_DISABLE_INOTIFY=1` mode (`0.399 s`), and WSL2 `/mnt/c` 9P relay mode (`7.023 s`).
+- `python3 tests/arm64-window-input-test.py`: **`19/19` passed** in default `inotify` mode (`0.277 s`), fallback `LUMENWING_DISABLE_INOTIFY=1` mode (`0.399 s`), and WSL2 `/mnt/c` 9P relay mode (`7.023 s`).
 - `python3 tests/arm64-guest-watch-test.py`: **`8/8` passed**.
 - `python3 tests/arm64-spawn-test.py`: **`12/12` passed** (verified fork-safety across `arm64_process.py`).
 - `python3 tests/dyld-cache-test.py`: **`16/16` passed**.

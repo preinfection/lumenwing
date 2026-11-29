@@ -491,7 +491,7 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--directory',required=True);parser.add_argument('--allow-synthetic',action='store_true');parser.add_argument('--send-clicks',action='store_true',help='write mouse button changes to <directory>/input for the runtime; off by default');parser.add_argument('--check-frame',action='store_true',help='verify GDI pixel blit without opening a window, then exit')
     parser.add_argument('--no-activate',action='store_true',help='show the viewer without taking focus from other work')
     parser.add_argument('--send-keys',action='store_true',help='write key changes to <directory>/input for the runtime; off by default')
-    parser.add_argument('--input-directory',help='exact source runtime MACRUN_INPUT_DIR folder; default <directory>/input; does not enable input')
+    parser.add_argument('--input-directory',help='exact source runtime LUMENWING_INPUT_DIR folder; default <directory>/input; does not enable input')
     parser.add_argument('--input-follows-run',action='store_true',help='send input to the run the frame came from, by the follower; nothing is sent when that cannot be confirmed. Does not enable input')
     parser.add_argument('--poll-hz',type=int,choices=(30,60,120),default=30,help='fallback directory polling rate when a frame notification is missed')
     parser.add_argument('--stream-descriptor',help='read live frames from a companion stream.json instead of frame files')

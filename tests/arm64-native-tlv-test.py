@@ -6,7 +6,7 @@ from unicorn import arm64_const as r
 from arm64_native_tlv import NativeTLV
 from arm64_bridge import HostBridge as Bridge
 
-@unittest.skipUnless(os.environ.get('MACRUN_NATIVE_TLV'),'requires compiled native cache')
+@unittest.skipUnless(os.environ.get('LUMENWING_NATIVE_TLV'),'requires compiled native cache')
 class TLV(unittest.TestCase):
     def test_original_pthread_runtime_keeps_compiled_thread_local_values_independent(self):
         root=pathlib.Path(__file__).resolve().parents[1]
@@ -46,7 +46,7 @@ int main(void){
             descriptor=machine.reg_read(r.UC_ARM64_REG_X0);cold.append(descriptor)
             target=Bridge.invoke(bridge,'__tlv_bootstrap',descriptor,0,0,{})
             machine.reg_write(r.UC_ARM64_REG_X0,target);machine.reg_write(r.UC_ARM64_REG_PC,machine.reg_read(r.UC_ARM64_REG_LR))
-        cache=bridge.native_tlv=NativeTLV(bridge,os.environ['MACRUN_NATIVE_TLV'],0x10000,intercept)
+        cache=bridge.native_tlv=NativeTLV(bridge,os.environ['LUMENWING_NATIVE_TLV'],0x10000,intercept)
         regs=[getattr(r,'UC_ARM64_REG_X'+str(i)) for i in range(31)]+[r.UC_ARM64_REG_SP,r.UC_ARM64_REG_NZCV,r.UC_ARM64_REG_FPCR,r.UC_ARM64_REG_FPSR,r.UC_ARM64_REG_TPIDRRO_EL0]+[getattr(r,'UC_ARM64_REG_Q'+str(i)) for i in range(32)]
         rng=random.Random(6471);seen={}
         try:

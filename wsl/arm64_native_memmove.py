@@ -84,13 +84,13 @@ class TCGMemmove:
         self.active=False
 
 def install(machine,cache):
-    path=os.environ.get('MACRUN_NATIVE_MEMMOVE')
-    tcg=os.environ.get('MACRUN_TCG_MEMMOVE')=='1'
+    path=os.environ.get('LUMENWING_NATIVE_MEMMOVE')
+    tcg=os.environ.get('LUMENWING_TCG_MEMMOVE')=='1'
     if not path and not tcg:return None
     entry=cache.lookup('/usr/lib/system/libsystem_platform.dylib','__platform_memmove')
     if entry is None or cache.read(entry,12)!=bytes.fromhex('030001cb7f0002eb430e0054'):
         raise ValueError('Native memmove platform entry does not match the verified ABI')
-    minimum=int(os.environ.get('MACRUN_NATIVE_MEMMOVE_MIN_BYTES','1024'))
+    minimum=int(os.environ.get('LUMENWING_NATIVE_MEMMOVE_MIN_BYTES','1024'))
     if not 0<=minimum<=32*1024*1024:raise ValueError('Invalid native memmove minimum size')
     if tcg:return TCGMemmove(machine,entry,minimum)
     return NativeMemmove(machine,path,entry,minimum_bytes=minimum)

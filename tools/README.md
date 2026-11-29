@@ -8,7 +8,7 @@ Windows launchers and the WSL side of a live run.
 
 | Script | What it does |
 |---|---|
-| `start-labelled-native-live.ps1` | Starts one live run: the Windows Metal server and window, then Xcode and the renderer in WSL. Switches pick the CPU backend (`-SourceDynarmic`, `-RenderDynarmic`), presentation (`-DirectWindow`, `-GpuPresentation`, `-AsyncPresent`) and optional fast paths (`-NativeTLV`). Extra `MACRUN_*` flags go in `MACRUN_TEST_EXTRA`, comma separated. |
+| `start-labelled-native-live.ps1` | Starts one live run: the Windows Metal server and window, then Xcode and the renderer in WSL. Switches pick the CPU backend (`-SourceDynarmic`, `-RenderDynarmic`), presentation (`-DirectWindow`, `-GpuPresentation`, `-AsyncPresent`) and optional fast paths (`-NativeTLV`). Extra `LUMENWING_*` flags go in `LUMENWING_TEST_EXTRA`, comma separated. |
 | `start-native-metal-server.ps1` | Starts the Windows Metal to Vulkan server for a session. |
 | `launch-labelled-live.py` | WSL side: runs Xcode, the input relay, the renderer and the scripted scroll, and writes the run folder. |
 | `render-native-window-live.py`, `run-render.py`, `launch-native-window-server.py`, `probe-native-endpoint.py` | Renderer runner and endpoint helpers used by the launcher. |

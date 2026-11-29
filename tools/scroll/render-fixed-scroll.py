@@ -17,11 +17,11 @@ while True:
     except (OSError,ValueError):pass
     time.sleep(.5)
 print('Attaching actual Xcode source',header['source_epoch'],flush=True)
-if os.environ.get('MACRUN_FRAME_BIND')=='auto':
-    os.environ['MACRUN_FRAME_BIND']=subprocess.check_output(['hostname','-I'],text=True).split()[0]
+if os.environ.get('LUMENWING_FRAME_BIND')=='auto':
+    os.environ['LUMENWING_FRAME_BIND']=subprocess.check_output(['hostname','-I'],text=True).split()[0]
 command=['python3','-u','/mnt/c/Users/ekfb2/projects/macrun/scripts/probe-quartzcore-metal.py',
          '--scout',str(root/'metal-scout.aLdEY5'),
-         '--bridge-library',os.environ.get('MACRUN_RENDER_BRIDGE',str(root/'metal-scout.aLdEY5/metrics-artifacts/libxnu_m2v.so')),
+         '--bridge-library',os.environ.get('LUMENWING_RENDER_BRIDGE',str(root/'metal-scout.aLdEY5/metrics-artifacts/libxnu_m2v.so')),
          '--source',str(source),'--source-pid',str(header['source_epoch']),
          '--out',str(root/output),
          '--stream-frames','/mnt/c/Users/ekfb2/Documents/Codex/2026-11-26/c/work/'+stream,

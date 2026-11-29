@@ -11,7 +11,7 @@ class Record(c.Structure):
 
 
 def install(bridge):
-    if os.environ.get('MACRUN_TCG_DYLD')!='1': return set()
+    if os.environ.get('LUMENWING_TCG_DYLD')!='1': return set()
     configure=uclib.uc_macrun_set_dyld
     configure.argtypes=[c.c_void_p,c.POINTER(Record),c.c_uint32]
     configure.restype=c.c_int

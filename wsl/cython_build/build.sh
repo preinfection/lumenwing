@@ -1,5 +1,5 @@
 #!/bin/bash
-# Opt-in Cython build of macrun's hot kernel modules (MACRUN_CYTHON_DIR=<out> uses them; arm64_cython.py checks the
+# Opt-in Cython build of macrun's hot kernel modules (LUMENWING_CYTHON_DIR=<out> uses them; arm64_cython.py checks the
 # manifest so a .py edited after the build is never shadowed by a stale compiled copy). Usage: build.sh [out dir]
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)

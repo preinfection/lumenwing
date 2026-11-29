@@ -24,8 +24,8 @@ class Checks(unittest.TestCase):
 
     def test_valid_page_is_cleared_when_the_real_observation_would_be_stale(self):
         with tempfile.TemporaryDirectory() as temporary,patch.dict(os.environ,
-                MACRUN_HOST_VBLANK_PAGE='1',MACRUN_HOST_VBLANK_DESCRIPTOR_BASE=str(Path(temporary)/'clock.json'),
-                MACRUN_HOST_VBLANK_BIND='127.0.0.1'):
+                LUMENWING_HOST_VBLANK_PAGE='1',LUMENWING_HOST_VBLANK_DESCRIPTOR_BASE=str(Path(temporary)/'clock.json'),
+                LUMENWING_HOST_VBLANK_BIND='127.0.0.1'):
             page=bytearray(144);server=SimpleNamespace(refresh_timing_memory=17)
             kernel=SimpleNamespace(launchd=SimpleNamespace(windowserver=server),ports={17:{'region':SimpleNamespace(region=page)}},record=lambda event:None)
             poll_refresh_page(kernel,force=True);self.assertEqual(page[136],0)

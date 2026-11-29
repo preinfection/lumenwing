@@ -8,7 +8,7 @@ from unicorn.unicorn_py3.unicorn import uclib
 from arm64_fast_memory import install
 
 u=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
-if os.environ.get('MACRUN_CPU_PAGE_SIZE'):u.ctl_set_page_size(int(os.environ['MACRUN_CPU_PAGE_SIZE']))
+if os.environ.get('LUMENWING_CPU_PAGE_SIZE'):u.ctl_set_page_size(int(os.environ['LUMENWING_CPU_PAGE_SIZE']))
 install(u);observed=[]
 u.mem_map(0x1000,0x2000)
 u.mem_write(0x1000,struct.pack('<4I',0xf9400020,0xd65f03c0,0xf9000020,0xd65f03c0))
@@ -59,7 +59,7 @@ def interrupt(engine,number,user):
     nested_counts.append((before,count(u._uch)))
 hook=u.hook_add(UC_HOOK_INTR,interrupt);execute(0x1020);u.hook_del(hook)
 assert nested_counts and all(a==b for a,b in nested_counts)
-if os.environ.get('MACRUN_FAST_MEMORY')!='1':
+if os.environ.get('LUMENWING_FAST_MEMORY')!='1':
     io=0x600000000;before=count(u._uch);writes=[];storage=bytearray(4096)
     storage[:8]=struct.pack('<Q',0x9876)
     def read_io(engine,offset,size,user):return int.from_bytes(storage[offset:offset+size],'little')
@@ -79,6 +79,6 @@ u.mem_write(addresses[0],struct.pack('<Q',0x555));u.context_restore(snapshot)
 observed.append(('snapshot',bytes(u.mem_read(addresses[0],8)).hex()))
 regions=list(u.mem_regions());observed.append(('regions',regions))
 total=count(u._uch)
-assert (total>1000) if os.environ.get('MACRUN_INCREMENTAL_MAP')=='1' else (total==0)
+assert (total>1000) if os.environ.get('LUMENWING_INCREMENTAL_MAP')=='1' else (total==0)
 print(json.dumps(dict(observations=len(observed),digest=hashlib.sha256(json.dumps(observed).encode()).hexdigest(),
-    deltas=total,cpu_page_size=u.ctl_get_page_size(),fast_memory=os.environ.get('MACRUN_FAST_MEMORY')=='1')))
+    deltas=total,cpu_page_size=u.ctl_get_page_size(),fast_memory=os.environ.get('LUMENWING_FAST_MEMORY')=='1')))

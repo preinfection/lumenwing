@@ -1,5 +1,5 @@
-#ifndef MACRUN_IMAGEIO_ADDITIONS_H
-#define MACRUN_IMAGEIO_ADDITIONS_H
+#ifndef LUMENWING_IMAGEIO_ADDITIONS_H
+#define LUMENWING_IMAGEIO_ADDITIONS_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -325,4 +325,4 @@ extern const CFStringRef kIIOStereoAggressors_Type;
 }
 #endif
 
-#endif /* MACRUN_IMAGEIO_ADDITIONS_H */
+#endif /* LUMENWING_IMAGEIO_ADDITIONS_H */

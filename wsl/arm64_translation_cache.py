@@ -1,6 +1,6 @@
 """Persistent ARM64 -> x86-64 TCG translation cache (Rosetta 2 oahd-style).
 
-Opt-in via MACRUN_TC_CACHE=1. Translated basic blocks produced by Unicorn's TCG
+Opt-in via LUMENWING_TC_CACHE=1. Translated basic blocks produced by Unicorn's TCG
 are persisted per Mach-O / dyld_shared_cache UUID as memory-mapped .mctc files
 under C:\\Users\\ekfb2\\.macrun-tc\\ (/mnt/c/Users/ekfb2/.macrun-tc on WSL).
 
@@ -20,8 +20,8 @@ import threading
 import zlib
 from pathlib import Path
 
-ENV_FLAG = 'MACRUN_TC_CACHE'
-ENV_DIR = 'MACRUN_TC_DIR'
+ENV_FLAG = 'LUMENWING_TC_CACHE'
+ENV_DIR = 'LUMENWING_TC_DIR'
 DEFAULT_WINDOWS_DIR = r'C:\Users\ekfb2\.macrun-tc'
 DEFAULT_WSL_DIR = '/mnt/c/Users/ekfb2/.macrun-tc'
 ISOLATED_UNICORN_LIB = '/var/tmp/macrun-unicorn-tc/lib'
@@ -849,7 +849,7 @@ class TranslationCache:
 
 
 def install(machine, unsigned_pac: bool = False, cache_dir: Path | str | None = None) -> TranslationCache | None:
-    """Attach a TranslationCache to `machine` when MACRUN_TC_CACHE=1 (or when cache_dir is explicitly passed)."""
+    """Attach a TranslationCache to `machine` when LUMENWING_TC_CACHE=1 (or when cache_dir is explicitly passed)."""
     if cache_dir is None and not enabled():
         return None
     from unicorn.arm64_const import UC_CPU_ARM64_MAX

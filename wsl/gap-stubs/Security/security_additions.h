@@ -1,5 +1,5 @@
-#ifndef MACRUN_SECURITY_ADDITIONS_H
-#define MACRUN_SECURITY_ADDITIONS_H
+#ifndef LUMENWING_SECURITY_ADDITIONS_H
+#define LUMENWING_SECURITY_ADDITIONS_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -83,4 +83,4 @@ uint64_t sec_stub_logged_calls(void);
 }
 #endif
 
-#endif /* MACRUN_SECURITY_ADDITIONS_H */
+#endif /* LUMENWING_SECURITY_ADDITIONS_H */

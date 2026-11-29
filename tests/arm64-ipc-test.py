@@ -1,7 +1,7 @@
 """Actual Apple mach_msg/mach_port/pthread functions on the scoped IPC kernel."""
 import importlib.util,os,pathlib,subprocess,sys,tempfile,unittest
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-WSL=pathlib.Path(os.environ.get('MACRUN_IPC_RUNTIME',ROOT/'wsl'));sys.path.insert(0,str(WSL))
+WSL=pathlib.Path(os.environ.get('LUMENWING_IPC_RUNTIME',ROOT/'wsl'));sys.path.insert(0,str(WSL))
 spec=importlib.util.spec_from_file_location('ipc_experiment',WSL/'arm64-experiment.py')
 runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
 from arm64_ipc import IPCKernel

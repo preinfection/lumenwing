@@ -1,5 +1,5 @@
-#ifndef MACRUN_COMPRESSION_ADDITIONS_H
-#define MACRUN_COMPRESSION_ADDITIONS_H
+#ifndef LUMENWING_COMPRESSION_ADDITIONS_H
+#define LUMENWING_COMPRESSION_ADDITIONS_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -82,4 +82,4 @@ size_t zero_coder_decode(uint8_t *dst, size_t dst_size, const uint8_t *src, size
 }
 #endif
 
-#endif /* MACRUN_COMPRESSION_ADDITIONS_H */
+#endif /* LUMENWING_COMPRESSION_ADDITIONS_H */

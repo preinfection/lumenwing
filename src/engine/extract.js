@@ -10,7 +10,7 @@ const { promisify } = require('util');
 const run = promisify(execFile);
 
 const SEVEN_CANDIDATES = [
-  process.env.MACRUN_7Z,
+  process.env.LUMENWING_7Z,
   'C:\\Program Files\\7-Zip\\7z.exe',
   'C:\\Program Files (x86)\\7-Zip\\7z.exe',
   path.join(__dirname, '..', '..', 'vendor', '7z.exe'),

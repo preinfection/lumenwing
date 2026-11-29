@@ -15,9 +15,9 @@
          uc->alloc_hint = 16;
          uc->errnum = UC_ERR_OK;
          uc->arch = arch;
-+    uc->macrun_indexed_dirty = getenv("MACRUN_TLB_DIRTY_INDEX") && strcmp(getenv("MACRUN_TLB_DIRTY_INDEX"), "1") == 0;
-     uc->macrun_hook_cache_enabled = getenv("MACRUN_HOOK_CACHE") &&
-         strcmp(getenv("MACRUN_HOOK_CACHE"), "1") == 0;
++    uc->macrun_indexed_dirty = getenv("LUMENWING_TLB_DIRTY_INDEX") && strcmp(getenv("LUMENWING_TLB_DIRTY_INDEX"), "1") == 0;
+     uc->macrun_hook_cache_enabled = getenv("LUMENWING_HOOK_CACHE") &&
+         strcmp(getenv("LUMENWING_HOOK_CACHE"), "1") == 0;
  
 @@ -3242,3 +3243,10 @@
  {

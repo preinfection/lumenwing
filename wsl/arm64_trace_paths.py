@@ -4,7 +4,7 @@ import os,time
 def capture_scouting(kernel,result):
     """A scouting run's trace says so, whatever else it holds: it proves nothing about a window."""
     import os
-    if os.environ.get('MACRUN_SCOUT'):result['scouting']=dict(note='Scouting run: proves nothing about a window. Only order 1 is sure.',entries=kernel.__dict__.setdefault('scouted_list',[])) # The same entries as the list, filled as they come: this runs before the guest does.
+    if os.environ.get('LUMENWING_SCOUT'):result['scouting']=dict(note='Scouting run: proves nothing about a window. Only order 1 is sure.',entries=kernel.__dict__.setdefault('scouted_list',[])) # The same entries as the list, filled as they come: this runs before the guest does.
 def capture_windowserver_requests(kernel,result):
     """Every WindowServer request id, in first-seen order with counts, whatever the rolling trace drops: this is what says whether 30263 was sent."""
     records=[];by_id={};result['windowServerRequests']=records
@@ -15,7 +15,7 @@ def capture_windowserver_requests(kernel,result):
             if known is None:
                 known=by_id[event['id']]=dict(id=event['id'],count=0);records.append(known)
                 # A live run writes each new request as it comes, so progress shows before any stop: this is how to know a window request was sent, and when to arm capture.
-                folder=os.environ.get('MACRUN_LIVE_DIR')
+                folder=os.environ.get('LUMENWING_LIVE_DIR')
                 if folder:
                     with open(os.path.join(folder,'windowserver.log'),'a') as stream:stream.write(f"{time.strftime('%H:%M:%S')} {event['id']} {len(records)}\n")
             known['count']+=1;result['lastWindowServerRequest']=event['id']

@@ -66,7 +66,7 @@ class LiveCheckpoint(unittest.TestCase):
 
     def test_the_copy_carries_on_with_its_own_memory_after_the_runner_dies(self):
         with tempfile.TemporaryDirectory() as folder:
-            environment = dict(os.environ, MACRUN_LIVE_DIR=folder, MACRUN_CHECKPOINT='1', MACRUN_CHECKPOINT_WALL='120')
+            environment = dict(os.environ, LUMENWING_LIVE_DIR=folder, LUMENWING_CHECKPOINT='1', LUMENWING_CHECKPOINT_WALL='120')
             with open(os.path.join(folder, 'log'), 'wb') as log:
                 process = subprocess.Popen([sys.executable, '-W', 'ignore', __file__, '--guest', folder], env=environment, stdout=log, stderr=subprocess.STDOUT)
             copy = None
@@ -103,8 +103,8 @@ class LiveCheckpoint(unittest.TestCase):
     def test_a_long_run_with_no_stops_still_saves_a_copy_and_the_copy_lists_itself(self):
         import arm64_live
         with tempfile.TemporaryDirectory() as folder:
-            os.environ['MACRUN_CHECKPOINT'] = '1'
-            os.environ['MACRUN_CHECKPOINT_EVERY'] = '0'
+            os.environ['LUMENWING_CHECKPOINT'] = '1'
+            os.environ['LUMENWING_CHECKPOINT_EVERY'] = '0'
             copy = None
             try:
                 session = arm64_live.LiveSession(folder, dict, {})
@@ -117,12 +117,12 @@ class LiveCheckpoint(unittest.TestCase):
                         break
                     time.sleep(0.1)
                 self.assertTrue(os.path.exists(f'/tmp/macrun-checkpoint-keep/{copy}'))         # So a memory guard leaves it.
-                os.environ['MACRUN_CHECKPOINT_EVERY'] = '3600'
+                os.environ['LUMENWING_CHECKPOINT_EVERY'] = '3600'
                 self.assertEqual(session.run(lambda: 43), 43)                                  # Not yet due: the same copy stays.
                 self.assertEqual(json.load(open(os.path.join(folder, 'checkpoint.json')))['pid'], copy)
             finally:
-                os.environ.pop('MACRUN_CHECKPOINT', None)
-                os.environ.pop('MACRUN_CHECKPOINT_EVERY', None)
+                os.environ.pop('LUMENWING_CHECKPOINT', None)
+                os.environ.pop('LUMENWING_CHECKPOINT_EVERY', None)
                 if copy:
                     try:
                         os.kill(copy, signal.SIGKILL)
@@ -137,14 +137,14 @@ class LiveCheckpoint(unittest.TestCase):
     def test_without_the_setting_there_is_no_copy(self):
         import arm64_live
         with tempfile.TemporaryDirectory() as folder:
-            environment = os.environ.pop('MACRUN_CHECKPOINT', None)
+            environment = os.environ.pop('LUMENWING_CHECKPOINT', None)
             try:
                 session = arm64_live.LiveSession(folder, dict, {})
                 session.checkpoint()
                 self.assertFalse(os.path.exists(os.path.join(folder, 'checkpoint.json')))
             finally:
                 if environment:
-                    os.environ['MACRUN_CHECKPOINT'] = environment
+                    os.environ['LUMENWING_CHECKPOINT'] = environment
 
 
 if __name__ == '__main__':

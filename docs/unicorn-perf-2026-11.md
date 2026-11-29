@@ -12,10 +12,10 @@
 
 `/root/macrun-prof` contains four `py-spy` folded-stack flamegraph captures documenting the November 9–10 optimization pass:
 
-1. `prof.raw` (Nov 9 22:28, 12,540 samples @ 200 Hz) — `py-spy --native` (C + Python frames) on `bezel-probe.py` with `MACRUN_FAST_MEMORY=1`, recorded **before** the patched `unicorn-fast/libunicorn.so.2` (`exec.c` `find_ram_offset` + `memory.c` `flatview_insert` binary search / tail insert) was built at 23:35.
+1. `prof.raw` (Nov 9 22:28, 12,540 samples @ 200 Hz) — `py-spy --native` (C + Python frames) on `bezel-probe.py` with `LUMENWING_FAST_MEMORY=1`, recorded **before** the patched `unicorn-fast/libunicorn.so.2` (`exec.c` `find_ram_offset` + `memory.c` `flatview_insert` binary search / tail insert) was built at 23:35.
 2. `spy-toggles.raw` (Nov 9 23:18, 798 samples) — Python-frame `py-spy` on live run `r80` **before** `unicorn-fast`, where `Uc.mem_map_ptr` alone consumed **41.48%** (331/798) of samples.
 3. `map.raw` (Nov 9 23:34, 16,617 samples) — `py-spy --native` on `mapbench2.py` isolating `flatview_insert` `memmove` in `libc.so.6` (**80.38%** across `0x7205de598ea0..0x7205de598eda`) and `phys_page_set_level` (**5.74%**).
-4. **`spy-r81.raw` (Nov 9 23:51, 555 samples)** — Python-frame `py-spy` on live run `r81` **after** both `MACRUN_FAST_MEMORY=1` and `/root/macrun-tools/unicorn-fast/libunicorn.so.2` landed (`Uc.mem_map_ptr` dropped from 41.48% to 1.08%).
+4. **`spy-r81.raw` (Nov 9 23:51, 555 samples)** — Python-frame `py-spy` on live run `r81` **after** both `LUMENWING_FAST_MEMORY=1` and `/root/macrun-tools/unicorn-fast/libunicorn.so.2` landed (`Uc.mem_map_ptr` dropped from 41.48% to 1.08%).
 
 ### Top-5 Hot Functions by Self-Time — Current Post-Patch Live Baseline (`spy-r81.raw`, 555 samples)
 
@@ -65,7 +65,7 @@ Inspection of `wsl/arm64_mach.py` and `wsl/arm64-experiment.py` identified four 
 
 ### Benchmark Harness (`wsl/bench_vm_churn.py`)
 
-`wsl/bench_vm_churn.py` compiles real freestanding ARM64 machine code (`clang-15`) executing `svc #0x80` Darwin syscalls inside Unicorn (`UC_HOOK_INTR`, `MACRUN_FAST_MEMORY=1`, `LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast`). Each churn iteration executes 7 VM/copyout syscalls plus guest loads/stores on newly mapped pages with 2 active TBI tags (`0x01`, `0x02`):
+`wsl/bench_vm_churn.py` compiles real freestanding ARM64 machine code (`clang-15`) executing `svc #0x80` Darwin syscalls inside Unicorn (`UC_HOOK_INTR`, `LUMENWING_FAST_MEMORY=1`, `LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast`). Each churn iteration executes 7 VM/copyout syscalls plus guest loads/stores on newly mapped pages with 2 active TBI tags (`0x01`, `0x02`):
 
 1. `mmap(0, 32 KiB, RW, MAP_PRIVATE|MAP_ANON)` (`#197`) + guest stores to both 16 KiB pages
 2. `mprotect(addr + 16 KiB, 16 KiB, R)` (`#74`, splits the region and updates TBI alias protections)
@@ -77,12 +77,12 @@ Inspection of `wsl/arm64_mach.py` and `wsl/arm64-experiment.py` identified four 
 
 It runs both:
 - **Isolated in-emulation scaling (`R = 506, 1506, 3006`)** with strict post-run verification that `list(machine.mem_regions()) == sorted(machine.fresh_mem_regions())`.
-- **End-to-end `arm64-experiment.py:run_image(..., native_runtime=True)`** against Apple's `dyld_shared_cache_arm64e` (1,500 live background allocations + 200 churn iterations = 3,029 total syscalls) with opt-in `MACRUN_VM_PROFILE=1` telemetry.
+- **End-to-end `arm64-experiment.py:run_image(..., native_runtime=True)`** against Apple's `dyld_shared_cache_arm64e` (1,500 live background allocations + 200 churn iterations = 3,029 total syscalls) with opt-in `LUMENWING_VM_PROFILE=1` telemetry.
 
 Run command (in WSL):
 
 ```bash
-LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast MACRUN_FAST_MEMORY=1 \
+LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast LUMENWING_FAST_MEMORY=1 \
     python3 wsl/bench_vm_churn.py --repeats 3 --iters 200 --scales 500 1500 3000
 ```
 
@@ -90,7 +90,7 @@ LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast MACRUN_FAST_MEMORY=1 \
 
 ## 3. Before / After Measurements
 
-All timings below are medians of 3 consecutive runs in WSL on the same machine (`MACRUN_FAST_MEMORY=1`, `LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast`, 200 churn iterations = 1,400 steady-state VM syscalls per run):
+All timings below are medians of 3 consecutive runs in WSL on the same machine (`LUMENWING_FAST_MEMORY=1`, `LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast`, 200 churn iterations = 1,400 steady-state VM syscalls per run):
 
 ### Isolated In-Emulation Syscall Churn
 
@@ -124,7 +124,7 @@ All timings below are medians of 3 consecutive runs in WSL on the same machine (
 Summary of changes:
 1. **`cache_mem_regions` (`wsl/arm64_mach.py`)**: Maintains the sorted `(begin, end, perms)` list incrementally in `O(log R)` across `mem_map`, `mem_map_ptr`, `mem_unmap`, and `mem_protect` using `bisect` and exact region-splitting semantics matching Unicorn's `split_region` (`uc.c:1566-1700`). Any failed Unicorn call (`except BaseException`) or `mmio_map` invalidates `cached[0] = None` so the next query safely re-syncs from `fresh_mem_regions()`.
 2. **`AllocationMap(dict)` & `_overlapping_regions` (`wsl/arm64_mach.py`)**: Subclasses `dict` to keep a sorted `bases` index for `MachVM.allocations` (`containing` in `O(log A)`, `overlapping` in `O(log A + k)`), and adds `_overlapping_regions` (`O(log R + k)`) for Unicorn regions. Replaces `O(R * A)`, `O(|tags| * R)`, `O(R)`, and `O(A log A)` scans in `bsd_munmap`, `bsd_mmap`, `available`, `tagged_views`, `tagged_fault`, `unmap_owned`, `deallocate`, `protect`, `overwrite_anonymous`, `clip_allocation`, `madvise_zero`, and Mach RPCs `4807`/`4813`/`4816`.
-3. **Cached `reserved_vm()` & opt-in `MACRUN_VM_PROFILE=1` (`wsl/arm64-experiment.py`)**: Caches reserved image/cache ranges keyed on `len(loader.image_pager.ranges)` and exposes `result['vmChurnProfile']` when `MACRUN_VM_PROFILE=1`.
+3. **Cached `reserved_vm()` & opt-in `LUMENWING_VM_PROFILE=1` (`wsl/arm64-experiment.py`)**: Caches reserved image/cache ranges keyed on `len(loader.image_pager.ranges)` and exposes `result['vmChurnProfile']` when `LUMENWING_VM_PROFILE=1`.
 
 ```diff
 diff --git a/wsl/arm64-experiment.py b/wsl/arm64-experiment.py
@@ -153,7 +153,7 @@ index 5addf2e..5594665 100644
              result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
              result['nativeObjCCallbacks']=bridge.native_objc_callbacks
              result['recentHostCalls']=list(bridge.recent)[-64:]
-+        if os.environ.get('MACRUN_VM_PROFILE')=='1':
++        if os.environ.get('LUMENWING_VM_PROFILE')=='1':
 +            result['vmChurnProfile']=dict(
 +                regionCache=dict(getattr(machine,'_region_cache_stats',{})),
 +                liveRegions=len(list(machine.mem_regions())),
@@ -567,7 +567,7 @@ index 136a366..7505af2 100644
 1. **Land `perf/unicorn-vm-churn-2026-11` (`wsl/arm64_mach.py` + `wsl/arm64-experiment.py`):**
    - Pure shim-side patch requiring no rebuild of `/root/macrun-tools/unicorn-fast/libunicorn.so.2`.
    - Eliminates 99.97% of `uc_mem_regions` ctypes rebuilds and replaces quadratic `O(R * A)` / linear `O(R)` region & allocation scans with `O(log R)` / `O(log A)` binary searches, delivering **7.4×–60.8×** speedup on isolated VM churn and **7.13×** wall-clock (**29.53×** host syscall time) speedup in full `native_runtime=True` execution.
-   - Always pair with `LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast` and `MACRUN_FAST_MEMORY=1`; without `LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast`, Unicorn's Python loader defaults to the unpatched `/root/macrun-tools/arm64-deps/unicorn/lib/libunicorn.so.2`.
+   - Always pair with `LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast` and `LUMENWING_FAST_MEMORY=1`; without `LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast`, Unicorn's Python loader defaults to the unpatched `/root/macrun-tools/arm64-deps/unicorn/lib/libunicorn.so.2`.
 2. **Ranked Next Hot Paths (from `prof.raw` and `spy-r81.raw`):**
    - **Cold-start shared-cache slide fixups (`dyld_cache.py:Cache.page`, 6.11% all / 7.39% main in `prof.raw`):** Move the version-5 pointer-chain walk (`while True: struct.unpack_from('<Q', ...)` / `struct.pack_into('<Q', ...)`) into a tiny C helper `.so` alongside `arm64_tlb_fill.c`.
    - **Per-syscall register marshaling (`UcAArch64._select_reg_class` + `ctypes`, 3.09% all / 3.74% main in `prof.raw`):** Bypass `Uc.reg_read` / `Uc.reg_write` wrapper allocations on 64-bit integer registers (`X0..X7`, `X16`, `PC`, `NZCV`) using `uc_reg_read_batch` or pre-allocated `c_uint64` slots via `uclib`.

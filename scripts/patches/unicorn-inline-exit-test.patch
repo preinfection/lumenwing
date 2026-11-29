@@ -17,8 +17,8 @@
 +#if TCG_TARGET_REG_BITS == 64
 +    if (s->uc->arch == UC_ARCH_ARM64 &&
 +        dest == (tcg_insn_unit *)HELPER(check_exit_request) &&
-+        getenv("MACRUN_INLINE_EXIT_TEST") &&
-+        strcmp(getenv("MACRUN_INLINE_EXIT_TEST"), "1") == 0) {
++        getenv("LUMENWING_INLINE_EXIT_TEST") &&
++        strcmp(getenv("LUMENWING_INLINE_EXIT_TEST"), "1") == 0) {
 +        /* Keep normal TCG call liveness and the precise exceptional helper.
 +         * Only avoid entering C when the same exit-request word is clear.
 +         * RAX and flags are caller-clobbered by this no-result helper. */

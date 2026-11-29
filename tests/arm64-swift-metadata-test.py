@@ -357,7 +357,7 @@ struct cls *EagerInit(struct cls *cls, void *arg){ return cls; }
 int main(void){ return 42; }''','Swift class Eager with a metadata initializer is not allowed to be non-lazy')
 
 CACHE=Path('/root/macrun-tools/runtime-assets/dyld-cache/dyld_shared_cache_arm64e')
-PROBE=Path(os.environ.get('MACRUN_SWIFT_PROBE','/mnt/c/Users/ekfb2/Documents/Codex/2026-11-03/do/work/claude-3/real_init_probe.py'))
+PROBE=Path(os.environ.get('LUMENWING_SWIFT_PROBE','/mnt/c/Users/ekfb2/Documents/Codex/2026-11-03/do/work/claude-3/real_init_probe.py'))
 @unittest.skipUnless(CACHE.exists() and PROBE.exists(),'macOS 27.2 cache or real-initializer probe is unavailable')
 class RealCacheTests(unittest.TestCase):
     def test_real_appintents_and_appkit_initializers_realize_through_libswiftcore(self):

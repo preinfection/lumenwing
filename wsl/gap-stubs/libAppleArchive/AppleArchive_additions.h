@@ -1,5 +1,5 @@
-#ifndef MACRUN_APPLE_ARCHIVE_ADDITIONS_H
-#define MACRUN_APPLE_ARCHIVE_ADDITIONS_H
+#ifndef LUMENWING_APPLE_ARCHIVE_ADDITIONS_H
+#define LUMENWING_APPLE_ARCHIVE_ADDITIONS_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -230,4 +230,4 @@ int          AAEntryIndexGetEntry(AAEntryIndex idx, uint32_t i, char *path_buf, 
 }
 #endif
 
-#endif /* MACRUN_APPLE_ARCHIVE_ADDITIONS_H */
+#endif /* LUMENWING_APPLE_ARCHIVE_ADDITIONS_H */

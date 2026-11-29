@@ -6,13 +6,13 @@ prof=Path('/root/macrun-prof')
 lock=(prof/'labelled-live-launch.lock').open('a')
 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 env=dict(os.environ,PYTHONPATH='/root/macrun-tools/arm64-deps',LIBUNICORN_PATH='/root/macrun-tools/unicorn-src/unicorn-2.1.4/build-cold-exit',
-    MACRUN_COLD_EXIT_TEST='1',MACRUN_INLINE_EXIT_TEST='1',MACRUN_NATIVE_THREAD_CONTEXT='1',MACRUN_FAST_REGISTERS='1',MACRUN_PAC_LIBRARY='/root/macrun-tools/unicorn-fast/libmacrun_pac_service.so',MACRUN_NATIVE_PAC_INTERRUPT='1',MACRUN_NATIVE_CLOCK='1',MACRUN_FAST_MEMORY='1',MACRUN_CACHE_MAP_WHOLE='1',PYTHONDONTWRITEBYTECODE='1',
-    VK_DRIVER_FILES='/root/macrun-prof/dozen-86x44cze/dzn.json',LD_LIBRARY_PATH='/root/macrun-prof/dozen-86x44cze/sdk/usr/lib/x86_64-linux-gnu:/usr/lib/wsl/lib',MACRUN_METAL_WORKER='1',MACRUN_METAL_SAMPLE_CACHE='1',MACRUN_METAL_NATIVE_SETTERS='/root/macrun-tools/unicorn-fast/libmacrun_metal_batch_abi4.so',MACRUN_NATIVE_MEMMOVE='/root/macrun-tools/unicorn-fast/libmacrun_memmove_abi2.so',MACRUN_DEADLINE_PREEMPT='1',
-    MACRUN_SCROLL_WARMUP='45',MACRUN_SCROLL_EVENTS='1800',MACRUN_SCROLL_RATE='60',MACRUN_SCROLL_TRACE='0',MACRUN_SCROLL_SETTLE='90',MACRUN_FRAME_BIND='auto',MACRUN_RENDER_BRIDGE='/root/macrun-prof/metal-scout.aLdEY5/gpu-time-artifacts/libxnu_m2v.so',
-    MACRUN_SLICE_NS=os.environ.get('MACRUN_SLICE_NS','2000000'))
-env.pop('MACRUN_HOOK_CACHE',None)
-env['LIBUNICORN_PATH']=os.environ.get('MACRUN_TEST_UNICORN',env['LIBUNICORN_PATH'])
-env['MACRUN_METAL_NATIVE_SETTERS']=os.environ.get('MACRUN_TEST_SETTERS',env['MACRUN_METAL_NATIVE_SETTERS'])
+    LUMENWING_COLD_EXIT_TEST='1',LUMENWING_INLINE_EXIT_TEST='1',LUMENWING_NATIVE_THREAD_CONTEXT='1',LUMENWING_FAST_REGISTERS='1',LUMENWING_PAC_LIBRARY='/root/macrun-tools/unicorn-fast/libmacrun_pac_service.so',LUMENWING_NATIVE_PAC_INTERRUPT='1',LUMENWING_NATIVE_CLOCK='1',LUMENWING_FAST_MEMORY='1',LUMENWING_CACHE_MAP_WHOLE='1',PYTHONDONTWRITEBYTECODE='1',
+    VK_DRIVER_FILES='/root/macrun-prof/dozen-86x44cze/dzn.json',LD_LIBRARY_PATH='/root/macrun-prof/dozen-86x44cze/sdk/usr/lib/x86_64-linux-gnu:/usr/lib/wsl/lib',LUMENWING_METAL_WORKER='1',LUMENWING_METAL_SAMPLE_CACHE='1',LUMENWING_METAL_NATIVE_SETTERS='/root/macrun-tools/unicorn-fast/libmacrun_metal_batch_abi4.so',LUMENWING_NATIVE_MEMMOVE='/root/macrun-tools/unicorn-fast/libmacrun_memmove_abi2.so',LUMENWING_DEADLINE_PREEMPT='1',
+    LUMENWING_SCROLL_WARMUP='45',LUMENWING_SCROLL_EVENTS='1800',LUMENWING_SCROLL_RATE='60',LUMENWING_SCROLL_TRACE='0',LUMENWING_SCROLL_SETTLE='90',LUMENWING_FRAME_BIND='auto',LUMENWING_RENDER_BRIDGE='/root/macrun-prof/metal-scout.aLdEY5/gpu-time-artifacts/libxnu_m2v.so',
+    LUMENWING_SLICE_NS=os.environ.get('LUMENWING_SLICE_NS','2000000'))
+env.pop('LUMENWING_HOOK_CACHE',None)
+env['LIBUNICORN_PATH']=os.environ.get('LUMENWING_TEST_UNICORN',env['LIBUNICORN_PATH'])
+env['LUMENWING_METAL_NATIVE_SETTERS']=os.environ.get('LUMENWING_TEST_SETTERS',env['LUMENWING_METAL_NATIVE_SETTERS'])
 out=prof/(sys.argv[1] if len(sys.argv)>1 else 'xcode-labelled-buffered-live-1')
 stream=sys.argv[2] if len(sys.argv)>2 else 'labelled-buffered-stream.json'
 if out.exists():raise FileExistsError(out)
@@ -21,45 +21,45 @@ def interrupted(signum,frame):raise KeyboardInterrupt()
 signal.signal(signal.SIGTERM,interrupted)
 try:
     source_env=dict(env)
-    if env.get('MACRUN_TEST_SOURCE_UNICORN'):source_env['LIBUNICORN_PATH']=env['MACRUN_TEST_SOURCE_UNICORN']
-    if env.get('MACRUN_TEST_SOURCE_TB_VICTIM_CACHE')=='1':source_env['MACRUN_TB_VICTIM_CACHE']='1'
-    if env.get('MACRUN_TEST_SOURCE_DYNARMIC')=='1':
+    if env.get('LUMENWING_TEST_SOURCE_UNICORN'):source_env['LIBUNICORN_PATH']=env['LUMENWING_TEST_SOURCE_UNICORN']
+    if env.get('LUMENWING_TEST_SOURCE_TB_VICTIM_CACHE')=='1':source_env['LUMENWING_TB_VICTIM_CACHE']='1'
+    if env.get('LUMENWING_TEST_SOURCE_DYNARMIC')=='1':
         # Xcode's process on the Dynarmic-backed libunicorn; Unicorn-internal options stay with the renderer only.
-        for key in [k for k in source_env if k.startswith(('MACRUN_TCG_PACGA','MACRUN_TCG_MEMMOVE','MACRUN_NATIVE_MEMMOVE','MACRUN_TB_',
-                    'MACRUN_INCREMENTAL_MAP','MACRUN_RAM_HOST_CACHE','MACRUN_TLB_DIRTY_INDEX','MACRUN_HOOK_CACHE','MACRUN_COLD_EXIT_TEST','MACRUN_INLINE_EXIT_TEST','MACRUN_LAZY_FILL','MACRUN_BTI_','MACRUN_KEEP_JMP'))]:
+        for key in [k for k in source_env if k.startswith(('LUMENWING_TCG_PACGA','LUMENWING_TCG_MEMMOVE','LUMENWING_NATIVE_MEMMOVE','LUMENWING_TB_',
+                    'LUMENWING_INCREMENTAL_MAP','LUMENWING_RAM_HOST_CACHE','LUMENWING_TLB_DIRTY_INDEX','LUMENWING_HOOK_CACHE','LUMENWING_COLD_EXIT_TEST','LUMENWING_INLINE_EXIT_TEST','LUMENWING_LAZY_FILL','LUMENWING_BTI_','LUMENWING_KEEP_JMP'))]:
             source_env.pop(key)
-        source_env.pop('MACRUN_NATIVE_QUANTUM',None)
-        source_env.update(LIBUNICORN_PATH='/root/macrun-tools/dynarmic-unicorn',MACRUN_TCG_DYLD='1',MACRUN_NATIVE_SELECTOR='1',
-                          MACRUN_PAC_LIBRARY='/root/macrun-tools/unicorn-fast/libmacrun_pac_service_poll.so',MACRUN_NATIVE_PAC_INTERRUPT='1',MACRUN_NATIVE_CLOCK='1')
-    if env.get('MACRUN_TEST_SOURCE_BRANCH_CACHE')=='1':source_env.update(MACRUN_LAZY_FILL_RESTORE='1',MACRUN_BTI_FLAGLESS='1',MACRUN_KEEP_JMP_ON_MAP='1')
-    if env.get('MACRUN_TEST_SOURCE_QUANTUM'):source_env['MACRUN_NATIVE_QUANTUM']=env['MACRUN_TEST_SOURCE_QUANTUM']
-    source=subprocess.Popen([sys.executable,'-u',os.environ.get('MACRUN_TEST_SOURCE_HARNESS',str(old/'capture-xcode-scroll.py'))],env=source_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,start_new_session=True)
+        source_env.pop('LUMENWING_NATIVE_QUANTUM',None)
+        source_env.update(LIBUNICORN_PATH='/root/macrun-tools/dynarmic-unicorn',LUMENWING_TCG_DYLD='1',LUMENWING_NATIVE_SELECTOR='1',
+                          LUMENWING_PAC_LIBRARY='/root/macrun-tools/unicorn-fast/libmacrun_pac_service_poll.so',LUMENWING_NATIVE_PAC_INTERRUPT='1',LUMENWING_NATIVE_CLOCK='1')
+    if env.get('LUMENWING_TEST_SOURCE_BRANCH_CACHE')=='1':source_env.update(LUMENWING_LAZY_FILL_RESTORE='1',LUMENWING_BTI_FLAGLESS='1',LUMENWING_KEEP_JMP_ON_MAP='1')
+    if env.get('LUMENWING_TEST_SOURCE_QUANTUM'):source_env['LUMENWING_NATIVE_QUANTUM']=env['LUMENWING_TEST_SOURCE_QUANTUM']
+    source=subprocess.Popen([sys.executable,'-u',os.environ.get('LUMENWING_TEST_SOURCE_HARNESS',str(old/'capture-xcode-scroll.py'))],env=source_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,start_new_session=True)
     processes.append(source)
     source_path=Path(source.stdout.readline().strip())
     if source_path.parent!=prof or not source_path.name.startswith('macrun-xcode-scroll-trace-'):raise RuntimeError(str(source_path))
     receipt=dict(source=str(source_path),output=str(out),launcher_pid=os.getpid(),source_harness_pid=source.pid,stream=str(old/stream))
     (work/'labelled-live-processes.json').write_text(json.dumps(receipt,indent=2))
     print(json.dumps(receipt),flush=True)
-    if env.get('MACRUN_INPUT_STREAM_DESCRIPTOR'):
+    if env.get('LUMENWING_INPUT_STREAM_DESCRIPTOR'):
         relay=subprocess.Popen([sys.executable,'-u','/mnt/c/Users/ekfb2/projects/macrun/wsl/arm64_input_stream.py',
-            '--source',str(source_path),'--descriptor',env['MACRUN_INPUT_STREAM_DESCRIPTOR'],
-            '--host',env['MACRUN_HOST_VBLANK_BIND'],'--startup-seconds','660'],env=env,start_new_session=True)
+            '--source',str(source_path),'--descriptor',env['LUMENWING_INPUT_STREAM_DESCRIPTOR'],
+            '--host',env['LUMENWING_HOST_VBLANK_BIND'],'--startup-seconds','660'],env=env,start_new_session=True)
         processes.append(relay)
     render_env=dict(env)
-    if env.get('MACRUN_TEST_RENDER_DYNARMIC')=='1':
+    if env.get('LUMENWING_TEST_RENDER_DYNARMIC')=='1':
         # The renderer on the Dynarmic-backed libunicorn: Unicorn-internal options off; the native interrupt service stays
         # (the Metal setters run under it), plus dirty-page buffer mirrors through the ABI 6 setter library.
-        for key in [k for k in render_env if k.startswith(('MACRUN_TCG_PACGA','MACRUN_TCG_MEMMOVE','MACRUN_NATIVE_MEMMOVE','MACRUN_TB_',
-                    'MACRUN_INCREMENTAL_MAP','MACRUN_RAM_HOST_CACHE','MACRUN_TLB_DIRTY_INDEX','MACRUN_HOOK_CACHE','MACRUN_COLD_EXIT_TEST',
-                    'MACRUN_INLINE_EXIT_TEST','MACRUN_NATIVE_QUANTUM','MACRUN_DEADLINE_PREEMPT','MACRUN_LAZY_FILL','MACRUN_BTI_','MACRUN_KEEP_JMP'))]:
+        for key in [k for k in render_env if k.startswith(('LUMENWING_TCG_PACGA','LUMENWING_TCG_MEMMOVE','LUMENWING_NATIVE_MEMMOVE','LUMENWING_TB_',
+                    'LUMENWING_INCREMENTAL_MAP','LUMENWING_RAM_HOST_CACHE','LUMENWING_TLB_DIRTY_INDEX','LUMENWING_HOOK_CACHE','LUMENWING_COLD_EXIT_TEST',
+                    'LUMENWING_INLINE_EXIT_TEST','LUMENWING_NATIVE_QUANTUM','LUMENWING_DEADLINE_PREEMPT','LUMENWING_LAZY_FILL','LUMENWING_BTI_','LUMENWING_KEEP_JMP'))]:
             render_env.pop(key)
-        render_env.update(LIBUNICORN_PATH='/root/macrun-tools/dynarmic-unicorn',MACRUN_TEST_UNICORN='/root/macrun-tools/dynarmic-unicorn',
-                          MACRUN_TCG_DYLD='1',MACRUN_NATIVE_SELECTOR='1',MACRUN_METAL_MIRROR_DIRTY='1',
-                          MACRUN_TEST_SETTERS='/root/macrun-tools/unicorn-fast/libmacrun_metal_batch_abi6_dirty.so',
-                          MACRUN_METAL_NATIVE_SETTERS='/root/macrun-tools/unicorn-fast/libmacrun_metal_batch_abi6_dirty.so')
-    renderer=subprocess.Popen([sys.executable,'-u',os.environ.get('MACRUN_TEST_RENDER_HARNESS',str(old/'render-fixed-scroll.py')),source_path.name,out.name,stream],env=render_env,start_new_session=True)
+        render_env.update(LIBUNICORN_PATH='/root/macrun-tools/dynarmic-unicorn',LUMENWING_TEST_UNICORN='/root/macrun-tools/dynarmic-unicorn',
+                          LUMENWING_TCG_DYLD='1',LUMENWING_NATIVE_SELECTOR='1',LUMENWING_METAL_MIRROR_DIRTY='1',
+                          LUMENWING_TEST_SETTERS='/root/macrun-tools/unicorn-fast/libmacrun_metal_batch_abi6_dirty.so',
+                          LUMENWING_METAL_NATIVE_SETTERS='/root/macrun-tools/unicorn-fast/libmacrun_metal_batch_abi6_dirty.so')
+    renderer=subprocess.Popen([sys.executable,'-u',os.environ.get('LUMENWING_TEST_RENDER_HARNESS',str(old/'render-fixed-scroll.py')),source_path.name,out.name,stream],env=render_env,start_new_session=True)
     processes.append(renderer)
-    resume_env=dict(env,MACRUN_RESUME_WAIT='1')
+    resume_env=dict(env,LUMENWING_RESUME_WAIT='1')
     resume=subprocess.Popen([sys.executable,'-u',str(old/'resume-scroll.py'),source_path.name],env=resume_env,start_new_session=True)
     processes.append(resume)
     for line in source.stdout: print('source:',line.strip(),flush=True)

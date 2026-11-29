@@ -41,12 +41,12 @@ DEFAULT_PLATFORM_ID = "com.apple.platform.iphoneos"
 
 def is_coredevice_enabled() -> bool:
     """Return True when CoreDevice stubbing is enabled via env or `stub_flags`."""
-    env = os.environ.get("MACRUN_COREDEVICE_STUB")
+    env = os.environ.get("LUMENWING_COREDEVICE_STUB")
     if env is not None:
         return env.strip().lower() not in ("0", "false", "no", "off", "")
     try:
         import stub_flags
-        return bool(getattr(stub_flags, "MACRUN_COREDEVICE_STUB", 0))
+        return bool(getattr(stub_flags, "LUMENWING_COREDEVICE_STUB", 0))
     except ImportError:
         return True
 
@@ -946,7 +946,7 @@ _REGISTERED = False
 
 def register_coredevice_thunks() -> bool:
     """Idempotently activate the CoreDevice shim and attach XPC `launchd` hooks
-    when `MACRUN_COREDEVICE_STUB` is enabled.
+    when `LUMENWING_COREDEVICE_STUB` is enabled.
     """
     global _REGISTERED
     if _REGISTERED:

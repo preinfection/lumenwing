@@ -4,7 +4,7 @@
 
 `/usr/lib/libSystem.B.dylib` is Darwin's umbrella C runtime library—referenced by **all 231 / 231** transitive Mach-O binaries in Xcode 27.2 (`56` seed binaries in `Contents/MacOS` and `Contents/Frameworks`). In `c8`'s gap audit (`docs/darling-gap-audit-data.json`), Darling implements `6,145 / 9,149` (`67.2%`) declared symbols and `1,116 / 1,202` (`92.8%`) Xcode-imported symbols, leaving **86 missing symbols** (`81` strong, `5` weak).
 
-This branch implements **100% (`86 / 86`)** of Xcode 27.2's missing `libSystem.B.dylib` imports plus **147 additional modern Darwin `dyld_shared_cache` symbols & helpers** (**`233` total Mach-O exports**) across 7 modular C subsystem files under `wsl/gap-stubs/libSystem/`, verified both natively on host x86-64 (`25/25` tests) and compiled to `arm64-apple-macos11` Mach-O executed end-to-end inside `macrun` (`arm64_dyld.Loader` + Unicorn `Runner`, `25/25` tests, exit code `0`).
+This branch implements **100% (`86 / 86`)** of Xcode 27.2's missing `libSystem.B.dylib` imports plus **147 additional modern Darwin `dyld_shared_cache` symbols & helpers** (**`233` total Mach-O exports**) across 7 modular C subsystem files under `wsl/gap-stubs/libSystem/`, verified both natively on host x86-64 (`25/25` tests) and compiled to `arm64-apple-macos11` Mach-O executed end-to-end inside `Lumenwing` (`arm64_dyld.Loader` + Unicorn `Runner`, `25/25` tests, exit code `0`).
 
 ---
 
@@ -130,7 +130,7 @@ Extracted by cross-referencing undefined two-level namespace imports `(from libS
    - `libsystem_voucher.c` integrates directly with XPC arrays/strings passed to `container_query_set_identifiers`, resolves deterministic container paths, and signs `sandbox_extension_issue_file*` tokens with 64-bit FNV-1a so tampered tokens and double-releases are rejected.
 4. **Dual-Target Execution (`SL_STANDALONE_MACHO`)**:
    - On hosted Linux/Darwin, primitives delegate to glibc/pthreads, Linux `SYS_futex` (`FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`), `pipe2`/`dup3`, and `sendmsg`/`recvmsg`.
-   - When compiled with `-DSL_STANDALONE_MACHO` (`clang-15 -target arm64-apple-macos11 -ffreestanding -nostdlib`), a self-contained 4 MiB 16-byte-aligned free-list arena and in-memory channel descriptor table allow `/usr/lib/libSystem.B.dylib` to load and execute standalone inside `macrun`.
+   - When compiled with `-DSL_STANDALONE_MACHO` (`clang-15 -target arm64-apple-macos11 -ffreestanding -nostdlib`), a self-contained 4 MiB 16-byte-aligned free-list arena and in-memory channel descriptor table allow `/usr/lib/libSystem.B.dylib` to load and execute standalone inside `Lumenwing`.
 
 ---
 
@@ -147,6 +147,6 @@ make -C wsl/gap-stubs/libSystem test
 1. **Host x86-64 Shared Library (`build/libSystem_additions.so` + `build/test_additions`)**:
    - Compiles with `0` warnings under `clang -O2 -Wall -Wextra`.
    - Passes **`35 / 35`** test cases across all subsystems (`exit code 0`).
-2. **ARM64 Mach-O `macrun` End-to-End Execution (`verify_macrun_macho.py`)**:
+2. **ARM64 Mach-O `Lumenwing` End-to-End Execution (`verify_macrun_macho.py`)**:
    - `llvm-nm -gU build/macho_root/usr/lib/libSystem.B.dylib`: **`86 / 86` core + `29 / 29` plugin/XPC/CLI = `115 / 115` Xcode-wide missing symbols verified present** (`297` total exported Mach-O symbols).
    - `arm64_dyld.Loader` + `arm64_fast_memory.FastMemory` + `arm64_runner.Runner` executing `build/macho_root/test_macho_arm64`: **`35 / 35` tests passed inside ARM64 Unicorn (`exit_code = 0`)**.

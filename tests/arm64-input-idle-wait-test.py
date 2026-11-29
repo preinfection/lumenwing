@@ -29,7 +29,7 @@ class Checks(unittest.TestCase):
         timer=SimpleNamespace(next_deadline=lambda:deadline,expire=lambda:self.fail('timer expired early'))
         kernel=SimpleNamespace(threads={},timers=timer,idle_budget_end=None)
         calls=[]
-        with patch.dict(os.environ,MACRUN_INPUT_DIR='/owned/input'), \
+        with patch.dict(os.environ,LUMENWING_INPUT_DIR='/owned/input'), \
              patch('arm64_window_input.poll_input',return_value=0), \
              patch('arm64_window_input_fast.wait_for_input',side_effect=lambda k,s:calls.append(s)):
             arm64_ipc.IPCKernel.expire_earliest_deadline(kernel)

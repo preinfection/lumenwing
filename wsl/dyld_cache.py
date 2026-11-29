@@ -491,16 +491,16 @@ class CachedImage:
 class Pager:
     def __init__(self,cache,machine,max_bytes=64*1024*1024,unsigned_auth=False):
         from unicorn import UC_HOOK_MEM_UNMAPPED
-        self.map_chunk=int(os.environ.get('MACRUN_CACHE_MAP_CHUNK','65536'),0)
+        self.map_chunk=int(os.environ.get('LUMENWING_CACHE_MAP_CHUNK','65536'),0)
         if self.map_chunk<65536 or self.map_chunk>1048576 or self.map_chunk&(self.map_chunk-1):
-            raise ValueError('MACRUN_CACHE_MAP_CHUNK must be a power of two from 65536 through 1048576')
+            raise ValueError('LUMENWING_CACHE_MAP_CHUNK must be a power of two from 65536 through 1048576')
         self.cache=cache; self.machine=machine; self.max_bytes=max_bytes; self.unsigned_auth=unsigned_auth
         from arm64_memory import Budget
         self.budget=Budget(max_bytes); self.fallback=None
         self.pages={}; self.mapped_bytes=0; self.last_fault=None; self.error=None; self.pointer_aliases={}
         self.hook=machine.hook_add(UC_HOOK_MEM_UNMAPPED,self.fault)
         self.whole_views=[]
-        if os.environ.get('MACRUN_CACHE_MAP_WHOLE'):self.map_whole()
+        if os.environ.get('LUMENWING_CACHE_MAP_WHOLE'):self.map_whole()
     def map_whole(self):
         """Opt-in. A mapping with no slide info holds exactly the file's bytes, so map it once, whole, from the file: one region and no faults, with the host paging it in lazily. Measured on r70: 85.9% of its time was mem_map under these faults. Copy-on-write, so nothing reaches the file; a slid mapping still decodes page by page."""
         import ctypes,mmap

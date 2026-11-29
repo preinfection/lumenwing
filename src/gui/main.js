@@ -26,17 +26,17 @@ function create() {
   win.removeMenu();
   win.loadFile(path.join(__dirname, 'index.html'));
   win.once('ready-to-show', () => {
-    if (process.env.MACRUN_SNAP) { win.setPosition(-4000, 0); win.showInactive(); } else win.show();
+    if (process.env.LUMENWING_SNAP) { win.setPosition(-4000, 0); win.showInactive(); } else win.show();
   });
 }
 
-// Test hook: MACRUN_SNAP=<png> captures the window once it settles, then quits.
+// Test hook: LUMENWING_SNAP=<png> captures the window once it settles, then quits.
 ipcMain.handle('snap', async (e, tag) => {
-  if (!process.env.MACRUN_SNAP) return;
+  if (!process.env.LUMENWING_SNAP) return;
   await new Promise((r) => setTimeout(r, 900));
   const img = await win.webContents.capturePage();
-  fs.writeFileSync(process.env.MACRUN_SNAP.replace(/\.png$/i, `-${tag}.png`), img.toPNG());
-  if (tag === process.env.MACRUN_SNAP_LAST) app.quit();
+  fs.writeFileSync(process.env.LUMENWING_SNAP.replace(/\.png$/i, `-${tag}.png`), img.toPNG());
+  if (tag === process.env.LUMENWING_SNAP_LAST) app.quit();
 });
 
 function iconData(file) {
@@ -49,7 +49,7 @@ function iconData(file) {
 ipcMain.handle('convert', async (e, file) => {
   const send = (msg, extra = {}) => win.webContents.send('log', { msg, ...extra });
   try {
-    const shortcuts = process.env.MACRUN_SNAP ? null : { desktop: true, start: true };
+    const shortcuts = process.env.LUMENWING_SNAP ? null : { desktop: true, start: true };
     const { report, result } = await engine.convert(file, { onLog: send, shortcuts });
     last = result;
     return {
@@ -119,7 +119,7 @@ ipcMain.handle('argFile', () => argFile || null);
 
 // One window: opening another file (right-click > Run on Windows) while macrun
 // is open sends it to the existing window.
-if (!process.env.MACRUN_SNAP && !app.requestSingleInstanceLock()) app.quit();
+if (!process.env.LUMENWING_SNAP && !app.requestSingleInstanceLock()) app.quit();
 app.on('second-instance', (e, argv) => {
   const f = argv.slice(1).find((a) => !a.startsWith('-') && fs.existsSync(a) && path.resolve(a) !== path.resolve(app.getAppPath()));
   if (win) { if (win.isMinimized()) win.restore(); win.focus(); if (f) win.webContents.send('openFile', f); }

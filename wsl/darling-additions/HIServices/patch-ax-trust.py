@@ -5,7 +5,7 @@ AXIsProcessTrusted / AXIsProcessTrustedWithOptions / AXAPIEnabled were stubs
 returning NULL, i.e. "not trusted". Under Darling there is no accessibility
 permission to grant, so apps that gate on it (clipboard managers, window
 tools) show a "tick this app in Accessibility" alert forever. Report trusted
-and never prompt; MACRUN_AX_TRUSTED=0 reports untrusted (for testing).
+and never prompt; LUMENWING_AX_TRUSTED=0 reports untrusted (for testing).
 
 usage: patch-ax-trust.py <HIServices/src/HIServices.c>
 """
@@ -21,10 +21,10 @@ def body(name):
     return ('void* %s(void)\n{\n    if (verbose) puts("STUB: %s called");\n    return NULL;\n}' % (name, name))
 
 helper = '''/* macrun: accessibility trust. No permission gate exists under Darling:
-   report trusted (and never prompt); MACRUN_AX_TRUSTED=0 reports untrusted. */
+   report trusted (and never prompt); LUMENWING_AX_TRUSTED=0 reports untrusted. */
 static Boolean macrun_ax_trusted(void)
 {
-    const char* v = getenv("MACRUN_AX_TRUSTED");
+    const char* v = getenv("LUMENWING_AX_TRUSTED");
     return !(v && v[0] == '0');
 }
 

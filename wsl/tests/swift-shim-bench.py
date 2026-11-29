@@ -11,7 +11,7 @@ Measures emulated ARM64 execution vs native x86-64 C thunking over:
      - `dynamic_cast_upcast`        (100k swift_dynamicCast + 100k swift_release = 200k calls)
 
 Usage (inside WSL):
-  LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast MACRUN_FAST_MEMORY=1 \
+  LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast LUMENWING_FAST_MEMORY=1 \
       python3 wsl/tests/swift-shim-bench.py [--iters 100000] [--repeats 3] [--json]
 """
 from __future__ import annotations
@@ -636,10 +636,10 @@ int main(void) {{
 
         timings_arc = {'emulated': [], 'thunked': []}
         timings_meta = {'emulated': [], 'thunked': []}
-        old_env = os.environ.get('MACRUN_SWIFT_SHIM')
+        old_env = os.environ.get('LUMENWING_SWIFT_SHIM')
         try:
             for label, flag in (('emulated', '0'), ('thunked', '1')):
-                os.environ['MACRUN_SWIFT_SHIM'] = flag
+                os.environ['LUMENWING_SWIFT_SHIM'] = flag
                 for _ in range(repeats):
                     res = experiment.run_image(
                         root / 'main',
@@ -659,9 +659,9 @@ int main(void) {{
                     timings_meta[label].append(lines[1])
         finally:
             if old_env is None:
-                os.environ.pop('MACRUN_SWIFT_SHIM', None)
+                os.environ.pop('LUMENWING_SWIFT_SHIM', None)
             else:
-                os.environ['MACRUN_SWIFT_SHIM'] = old_env
+                os.environ['LUMENWING_SWIFT_SHIM'] = old_env
 
     rows = []
     for title, tdict in (

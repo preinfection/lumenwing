@@ -10,7 +10,7 @@ from unicorn import arm64_const as regs
 
 
 def install(machine):
-    if os.environ.get('MACRUN_FAST_REGISTERS')!='1':return False
+    if os.environ.get('LUMENWING_FAST_REGISTERS')!='1':return False
     if getattr(machine,'macrun_fast_registers',False):return True
     scalar=frozenset([getattr(regs,f'UC_ARM64_REG_X{i}') for i in range(31)] +
                      [getattr(regs,f'UC_ARM64_REG_{kind}{i}') for kind in ('W','S','D') for i in range(31 if kind=='W' else 32)] +

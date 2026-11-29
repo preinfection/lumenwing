@@ -65,16 +65,16 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     args=p.parse_args(argv)
     if native_presentation and (args.stream_frames or args.frames_dir or not args.source_pid or not changed_frames_only):
         p.error('Direct native presentation requires a live source, changed-frame checks and no pixel stream/directory')
-    coalesce=int(os.environ.get('MACRUN_CA_COALESCE_COMMITS','1'))
-    clear_target=os.environ.get('MACRUN_CA_CLEAR_TARGET')=='1'
-    event_wait=os.environ.get('MACRUN_CA_EVENT_WAIT')=='1'
-    native_damage=os.environ.get('MACRUN_CA_NATIVE_DAMAGE')=='1'
+    coalesce=int(os.environ.get('LUMENWING_CA_COALESCE_COMMITS','1'))
+    clear_target=os.environ.get('LUMENWING_CA_CLEAR_TARGET')=='1'
+    event_wait=os.environ.get('LUMENWING_CA_EVENT_WAIT')=='1'
+    native_damage=os.environ.get('LUMENWING_CA_NATIVE_DAMAGE')=='1'
     if native_damage and not args.damage_only:p.error('Native damage-region query requires damage-only rendering')
-    partial_clear=os.environ.get('MACRUN_CA_PARTIAL_CLEAR')=='1'
+    partial_clear=os.environ.get('LUMENWING_CA_PARTIAL_CLEAR')=='1'
     if partial_clear and (not native_damage or not clear_target):p.error('Partial clear requires original native damage and transparent target clearing')
-    replay_frame_time=os.environ.get('MACRUN_CA_REPLAY_FRAME_TIME')=='1'
+    replay_frame_time=os.environ.get('LUMENWING_CA_REPLAY_FRAME_TIME')=='1'
     if replay_frame_time and (args.source_pid or not args.apply_future_commits_now):p.error('Recorded render times are for saved replay diagnostics only')
-    render_seed_mode=int(os.environ.get('MACRUN_CA_RENDER_SEED_MODE','0'))
+    render_seed_mode=int(os.environ.get('LUMENWING_CA_RENDER_SEED_MODE','0'))
     if render_seed_mode not in (0,1,2):p.error('Render seed mode must be 0 (original), 1 (track completion), or 2 (observe)')
     if clear_target and prepare_driver is None:p.error('Native transparent target initialization requires the Metal companion')
     if not 1<=coalesce<=8:p.error('coalesced transaction bound must be 1–8')
@@ -87,8 +87,8 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     if args.out.is_relative_to(args.source.resolve()):p.error('--out must be outside the source capture directory')
     # This process owns its runtime/debug/output state. Inherited source-run
     # capture, home, checkpoint or input options must never target that source.
-    isolated=('MACRUN_INPUT_DIR','MACRUN_LIVE_DIR','MACRUN_NATIVE_CAPTURE_REQUEST','MACRUN_CA_VIEW_DIR',
-              'MACRUN_CA_CAPTURE_DIR','MACRUN_WRITABLE_ROOT','MACRUN_CHECKPOINT','MACRUN_PROGRESS')
+    isolated=('LUMENWING_INPUT_DIR','LUMENWING_LIVE_DIR','LUMENWING_NATIVE_CAPTURE_REQUEST','LUMENWING_CA_VIEW_DIR',
+              'LUMENWING_CA_CAPTURE_DIR','LUMENWING_WRITABLE_ROOT','LUMENWING_CHECKPOINT','LUMENWING_PROGRESS')
     cleared=[name for name in isolated if name in os.environ]
     for name in isolated:os.environ.pop(name,None)
     import fcntl
@@ -128,7 +128,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                apply_future_commits_now=args.apply_future_commits_now,retimed_commits=0,
                coalesce_commit_limit=coalesce,coalesced_commits=0,
                native_transparent_target_clear=clear_target,native_damage_region=native_damage,native_partial_clear=partial_clear,
-               replay_recorded_render_time=replay_frame_time,native_batched_clear=os.environ.get('MACRUN_CA_BATCH_CLEAR')=='1',
+               replay_recorded_render_time=replay_frame_time,native_batched_clear=os.environ.get('LUMENWING_CA_BATCH_CLEAR')=='1',
                source_label=args.source_label,
                source_design_note=args.source_design_note,
                wall_limit_seconds=args.wall_seconds,emulation_budget_seconds=min(args.wall_seconds,172800),isolated_environment_options=cleared,
@@ -157,8 +157,8 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     if render_address is None:raise ValueError('Original QuartzCore CARenderOGLRender export is unavailable')
     source=driver.replace('WIDTH',str(args.width)).replace('HEIGHT',str(args.height))
     # Low latency for active commits; the C driver backs off while idle.
-    active_poll=int(os.environ.get('MACRUN_CA_POLL_PACKET_US','4000'))
-    seed_poll=int(os.environ.get('MACRUN_CA_POLL_SEED_US','1000'))
+    active_poll=int(os.environ.get('LUMENWING_CA_POLL_PACKET_US','4000'))
+    seed_poll=int(os.environ.get('LUMENWING_CA_POLL_SEED_US','1000'))
     if not 1<=active_poll<=200000 or not 1<=seed_poll<=50000:
         p.error('commit and seed polling intervals out of bounds')
     defines+=f'#define POLL_PACKET_US {active_poll}\n#define POLL_IDLE_US 200000\n#define POLL_SEED_US {seed_poll}\n'
@@ -169,8 +169,8 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     defines+=f'#define CLEAR_NATIVE_TARGET {int(clear_target)}\n'
     defines+=f'#define EVENT_SOURCE_WAIT {int(event_wait)}\n'
     defines+=f'#define NATIVE_DAMAGE_REGION {int(native_damage)}\n'
-    skip_idle=os.environ.get('MACRUN_CA_SKIP_IDLE')=='1'
-    if skip_idle and not (native_damage and args.damage_only):p.error('MACRUN_CA_SKIP_IDLE requires the native damage region')
+    skip_idle=os.environ.get('LUMENWING_CA_SKIP_IDLE')=='1'
+    if skip_idle and not (native_damage and args.damage_only):p.error('LUMENWING_CA_SKIP_IDLE requires the native damage region')
     defines+=f'#define SKIP_IDLE_RENDERS {int(skip_idle)}\n'
     defines+=f'#define PARTIAL_NATIVE_CLEAR {int(partial_clear)}\n'
     defines+=f'#define REPLAY_RECORDED_FRAME_TIME {int(replay_frame_time)}\n'
@@ -217,7 +217,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
         applied_ns=None;render_start_ns=None;previous_publish_ns=None;previous_sha256=None;commit_retimed=False
         render_thread_cpu=None
         coalesced_indices=[]
-        cpu_timing_enabled=os.environ.get('MACRUN_RENDER_CPU_TIMES')=='1'
+        cpu_timing_enabled=os.environ.get('LUMENWING_RENDER_CPU_TIMES')=='1'
         def native_metadata():
             current=feed.inflight
             if current is None:raise ValueError('Native Windows frame has no applied source transaction')

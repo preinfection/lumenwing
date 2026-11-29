@@ -5,7 +5,7 @@ Receipt is not render completion. Keep exact bytes until decoded and rendered;
 never acknowledge completion, create pixels, or advertise a GPU here.
 
 A commit can carry shared memory entries: QuartzCore's real backing stores. Their bytes are read as they are at receipt and, with
-MACRUN_CA_CAPTURE_DIR set, or a file ca-capture-on in a live run's folder (then into its ca-commits/), saved for inspection, each distinct content once. Which layer each one belongs to is not decoded here yet.
+LUMENWING_CA_CAPTURE_DIR set, or a file ca-capture-on in a live run's folder (then into its ca-commits/), saved for inspection, each distinct content once. Which layer each one belongs to is not decoded here yet.
 
 40003 (r49, real Xcode, from -[NSApplication runModalForWindow:]) is the same one-way commit too large to go inline: chosen with 40002 in CA::Render::Encoder::send_message (0x18e006060..70). Its body is empty and
 its bytes are out of line. Inferred from that: the first out-of-line block is the stream 40002 carries inline, and the others are attachments, kept whole and unread.
@@ -31,9 +31,9 @@ class Manager:
         self.kernel=kernel;self.pending=[];self.pending_bytes=0
 
     def capture_folder(self):
-        folder=os.environ.get('MACRUN_CA_CAPTURE_DIR')
+        folder=os.environ.get('LUMENWING_CA_CAPTURE_DIR')
         if folder:return folder
-        live=os.environ.get('MACRUN_LIVE_DIR')
+        live=os.environ.get('LUMENWING_LIVE_DIR')
         return os.path.join(live,'ca-commits') if live and os.path.exists(os.path.join(live,'ca-capture-on')) else None
 
     def save(self,label,data,digest):
@@ -109,7 +109,7 @@ class Manager:
 
     def publish_valid_count(self,folder):
         path=Path(folder)/'capture-format.json'
-        if os.environ.get('MACRUN_CA_LEAN_CAPTURE')=='1':  # this process owns the header: keep it instead of re-reading it
+        if os.environ.get('LUMENWING_CA_LEAN_CAPTURE')=='1':  # this process owns the header: keep it instead of re-reading it
             header=self.__dict__.get('lean_header')
             if header is None or header.get('source_epoch')!=os.getpid():header=self.lean_header=json.loads(path.read_text())
         else:header=json.loads(path.read_text())
@@ -122,7 +122,7 @@ class Manager:
         manifest=dict(version=1,index=len(self.pending),message=message['id'],context=context['id'],parts=[],capture_skipped=True,
                       source_epoch=os.getpid(),source_received_ns=received_ns)
         data=json.dumps(manifest,separators=(',',':')).encode()
-        if os.environ.get('MACRUN_CA_DEFER_STUBS')=='1':  # written with the next drawn commit, which publishes the count
+        if os.environ.get('LUMENWING_CA_DEFER_STUBS')=='1':  # written with the next drawn commit, which publishes the count
             self.__dict__.setdefault('held_stubs',[]).append((len(self.pending),data));return
         self.atomic_capture(Path(folder)/f'{len(self.pending)}-commit.json',data)
         self.publish_valid_count(folder)
@@ -140,7 +140,7 @@ class Manager:
         captured=self.save(f'{name:x}',data,info['sha256'])
         if captured is not None:info['capture_file']=captured
         self.__dict__.setdefault('memory_bytes',{})[name]=data # For the live view only; dropped after this commit.
-        if os.environ.get('MACRUN_TRACK_SHARED_CA')=='1' and size>=4096:
+        if os.environ.get('LUMENWING_TRACK_SHARED_CA')=='1' and size>=4096:
             self.__dict__.setdefault('tracked_memory',{})[name]=(address,size,info['sha256'])
         return info
 
@@ -150,7 +150,7 @@ class Manager:
         The guest can mutate a mapped store after its first send. Keep exact snapshots
         with the real receipt; only capture when explicitly requested for profiling.
         """
-        if os.environ.get('MACRUN_TRACK_SHARED_CA')!='1':return []
+        if os.environ.get('LUMENWING_TRACK_SHARED_CA')!='1':return []
         tracked=self.__dict__.get('tracked_memory',{})
         updates=[]
         for name,(address,size,previous) in tuple(tracked.items()):
@@ -199,10 +199,10 @@ class Manager:
         return info
 
     def live_view(self,context,message,body):
-        """Opt-in (MACRUN_CA_VIEW_DIR): decode this commit by QuartzCore's own rules (arm64_ca_decode), keep the context's objects
+        """Opt-in (LUMENWING_CA_VIEW_DIR): decode this commit by QuartzCore's own rules (arm64_ca_decode), keep the context's objects
         across commits, composite real rasters by the real layer tree (arm64_ca_composite) and publish a viewer frame. Read only:
         nothing here answers the guest or changes its state. A decode or composite stop is recorded, never raised."""
-        folder=os.environ.get('MACRUN_CA_VIEW_DIR')
+        folder=os.environ.get('LUMENWING_CA_VIEW_DIR')
         if not folder:return
         import json,arm64_ca_decode,arm64_ca_composite
         memory=self.__dict__.pop('memory_bytes',{})
@@ -224,7 +224,7 @@ class Manager:
                 elif c['op']==1:state['objects'].pop(c['id'],None)
             commands=[dict(op=7,layer_id=state['root'])]+[dict(op=2,id=i,object=o) for i,o in state['objects'].items()]
             frame,width,height,report=arm64_ca_composite.composite(dict(commands=commands),lambda a:a['data'],
-                int(os.environ.get('MACRUN_CA_VIEW_WIDTH','0')) or None,int(os.environ.get('MACRUN_CA_VIEW_HEIGHT','0')) or None)
+                int(os.environ.get('LUMENWING_CA_VIEW_WIDTH','0')) or None,int(os.environ.get('LUMENWING_CA_VIEW_HEIGHT','0')) or None)
             state['frames']+=1;Path(folder).mkdir(parents=True,exist_ok=True)
             name=f"frame-ca-{context['id']}-{state['frames']}.bgra";(Path(folder)/name).write_bytes(frame) # The viewer reads only frame-*.bgra.
             server=getattr(getattr(self.kernel,'launchd',None),'windowserver',None) # The WindowServer window showing this context, so viewer clicks reach it.
@@ -249,7 +249,7 @@ class Manager:
         if context is None:raise ValueError('QuartzCore rendering submission addressed an unknown layer context')
         # Lean capture of a context the live renderer never draws: its shared memory and IOSurfaces are neither read,
         # hashed nor saved (whole window stores, every commit). Only its sync requests matter: they are answered below.
-        lean_target=os.environ.get('MACRUN_CA_CAPTURE_CONTEXT') if os.environ.get('MACRUN_CA_LEAN_CAPTURE')=='1' else None
+        lean_target=os.environ.get('LUMENWING_CA_CAPTURE_CONTEXT') if os.environ.get('LUMENWING_CA_LEAN_CAPTURE')=='1' else None
         undrawn=bool(lean_target and self.capture_folder() is not None and context['id']!=int(lean_target))
         if undrawn:
             memory=[]
@@ -274,8 +274,8 @@ class Manager:
         else:entry.update(body=body,attachments=attachments)
         # Lean capture (opt-in): commits of contexts the live renderer never draws get a minimal manifest only, and the
         # capture skips its legacy order file and per-commit header re-read. The rendered context is captured in full.
-        lean=os.environ.get('MACRUN_CA_LEAN_CAPTURE')=='1'
-        target=os.environ.get('MACRUN_CA_CAPTURE_CONTEXT')
+        lean=os.environ.get('LUMENWING_CA_LEAN_CAPTURE')=='1'
+        target=os.environ.get('LUMENWING_CA_CAPTURE_CONTEXT')
         skipped=bool(lean and captured and target and context['id']!=int(target))
         if skipped:block_files=[];inline_file=None
         else:

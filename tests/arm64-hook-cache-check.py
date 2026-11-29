@@ -1,7 +1,7 @@
 """Differential checks for the isolated bounded Unicorn hook-dispatch cache.
 
 Run with --baseline and --candidate pointing to separate libunicorn directories.
-The cache stays off unless MACRUN_HOOK_CACHE=1 is explicitly selected.
+The cache stays off unless LUMENWING_HOOK_CACHE=1 is explicitly selected.
 """
 import argparse
 import ctypes
@@ -92,7 +92,7 @@ def main():
         observe(); return
     observations = []
     for library, enabled in [(args.baseline, '0'), (args.candidate, '0'), (args.candidate, '1')]:
-        env = dict(os.environ, LIBUNICORN_PATH=library, MACRUN_HOOK_CACHE=enabled)
+        env = dict(os.environ, LIBUNICORN_PATH=library, LUMENWING_HOOK_CACHE=enabled)
         process = subprocess.run([sys.executable, __file__, '--child'], env=env,
                                  capture_output=True, text=True, timeout=30)
         if process.returncode:

@@ -16,11 +16,11 @@ diff --git a/uc.c b/uc.c
          uc->alloc_hint = 16;
          uc->errnum = UC_ERR_OK;
          uc->arch = arch;
-+        const char *jump_page_hash = getenv("MACRUN_TB_PAGE_HASH");
++        const char *jump_page_hash = getenv("LUMENWING_TB_PAGE_HASH");
 +        uc->macrun_jump_page_hash = arch == UC_ARCH_ARM64 && jump_page_hash && !strcmp(jump_page_hash, "1");
-         const char *host_cache = getenv("MACRUN_RAM_HOST_CACHE");
+         const char *host_cache = getenv("LUMENWING_RAM_HOST_CACHE");
          uc->ram_list.macrun_host_cache = arch == UC_ARCH_ARM64 && host_cache && !strcmp(host_cache, "1");
-         const char *map_delta = getenv("MACRUN_INCREMENTAL_MAP");
+         const char *map_delta = getenv("LUMENWING_INCREMENTAL_MAP");
 diff --git a/qemu/include/exec/tb-hash.h b/qemu/include/exec/tb-hash.h
 --- a/qemu/include/exec/tb-hash.h
 +++ b/qemu/include/exec/tb-hash.h

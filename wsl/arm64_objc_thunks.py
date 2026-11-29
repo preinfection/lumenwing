@@ -44,7 +44,7 @@ import unicorn.unicorn_py3.unicorn as uc_binding
 import arm64_aapcs64 as aapcs64
 
 DARLING_LIBOBJC_PATH = os.environ.get(
-    "MACRUN_DARLING_LIBOBJC",
+    "LUMENWING_DARLING_LIBOBJC",
     "/usr/local/libexec/darling/usr/lib/libobjc.A.dylib",
 )
 
@@ -2111,7 +2111,7 @@ class ThunkContextStruct(ctypes.Structure):
 
 def _compile_helper_library() -> ctypes.CDLL:
     digest = hashlib.sha256(_C_HELPER_SOURCE.encode("utf-8")).hexdigest()[:16]
-    folder = Path(os.environ.get("MACRUN_HELPER_DIR") or (Path.home() / ".cache" / "macrun"))
+    folder = Path(os.environ.get("LUMENWING_HELPER_DIR") or (Path.home() / ".cache" / "macrun"))
     so_path = folder / f"objc-thunks-{digest}.so"
     if not so_path.exists():
         folder.mkdir(parents=True, exist_ok=True)

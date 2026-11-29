@@ -1,10 +1,10 @@
 {
-  "name": "macrun",
+  "name": "lumenwing",
   "version": "0.1.0",
   "description": "Drop a Mac app, run it on Windows.",
   "main": "src/gui/main.js",
   "bin": {
-    "macrun": "src/cli.js"
+    "Lumenwing": "src/cli.js"
   },
   "scripts": {
     "start": "electron .",

@@ -5,7 +5,7 @@ param([Parameter(Mandatory)] [string]$Name, [Parameter(Mandatory)] [string]$Shot
 $d = Join-Path $AppsHome "apps\$Name"
 $exe = Get-ChildItem $d -Filter *.exe | Where-Object { $_.Name -notmatch '^(crashpad|squirrel|chrome_|notification_helper)' } | Select-Object -First 1
 Get-Process | Where-Object { $_.Path -like "$d\*" } | Stop-Process -Force -EA SilentlyContinue
-if ($TrayClick) { $env:MACRUN_TRAY_CLICK = "1" } else { Remove-Item Env:MACRUN_TRAY_CLICK -EA SilentlyContinue }
+if ($TrayClick) { $env:LUMENWING_TRAY_CLICK = "1" } else { Remove-Item Env:LUMENWING_TRAY_CLICK -EA SilentlyContinue }
 $p = Start-Process $exe.FullName -WorkingDirectory $d -RedirectStandardError "$d\run.err" -RedirectStandardOutput "$d\run.out" -PassThru
 Start-Sleep $Wait
 $procs = Get-Process | Where-Object { $_.Path -like "$d\*" }

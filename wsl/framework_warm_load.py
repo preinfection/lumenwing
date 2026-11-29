@@ -1,6 +1,6 @@
 """Eager background framework & Darling-stub symbol warm loader.
 
-On experiment startup (controlled by MACRUN_WARM_FRAMEWORKS=1, default on), spawns a
+On experiment startup (controlled by LUMENWING_WARM_FRAMEWORKS=1, default on), spawns a
 daemon worker thread that walks:
   1. The Darling additions manifest (/root/macrun-darling-additions/manifest.json or
      wsl/darling-additions/**) and installed Darling Mach-O libraries,
@@ -112,8 +112,8 @@ if hasattr(os, 'register_at_fork'):
 
 
 def is_enabled():
-    """True when MACRUN_WARM_FRAMEWORKS is enabled (default '1')."""
-    value = os.environ.get('MACRUN_WARM_FRAMEWORKS', '1').strip()
+    """True when LUMENWING_WARM_FRAMEWORKS is enabled (default '1')."""
+    value = os.environ.get('LUMENWING_WARM_FRAMEWORKS', '1').strip()
     return value not in ('0', 'false', 'False', 'no', 'off', '')
 
 
@@ -373,7 +373,7 @@ def _extract_source_stub_symbols(source_dir):
 
 
 def _load_or_scan_darling_manifest():
-    manifest_env = os.environ.get('MACRUN_DARLING_MANIFEST')
+    manifest_env = os.environ.get('LUMENWING_DARLING_MANIFEST')
     candidates = []
     if manifest_env:
         candidates.append(Path(manifest_env))
@@ -389,7 +389,7 @@ def _load_or_scan_darling_manifest():
         except Exception:
             continue
 
-    source_dir = Path(os.environ.get('MACRUN_DARLING_ADDITIONS_DIR', str(DEFAULT_DARLING_SOURCE)))
+    source_dir = Path(os.environ.get('LUMENWING_DARLING_ADDITIONS_DIR', str(DEFAULT_DARLING_SOURCE)))
     sym_map = _extract_source_stub_symbols(source_dir)
     by_comp = {}
     for sym, comps in sym_map.items():
@@ -404,14 +404,14 @@ def _load_or_scan_darling_manifest():
 
 def _configured_framework_dirs():
     fw_dirs = []
-    fw_env = os.environ.get('MACRUN_XCODE_FRAMEWORKS')
+    fw_env = os.environ.get('LUMENWING_XCODE_FRAMEWORKS')
     if fw_env is not None:
         for part in fw_env.split(os.pathsep):
             if part.strip():
                 fw_dirs.append(Path(part.strip()))
     else:
         fw_dirs.append(DEFAULT_XCODE_FRAMEWORKS)
-    extra_env = os.environ.get('MACRUN_WARM_EXTRA_DIRS', '')
+    extra_env = os.environ.get('LUMENWING_WARM_EXTRA_DIRS', '')
     for part in extra_env.split(os.pathsep):
         if part.strip():
             fw_dirs.append(Path(part.strip()))
@@ -529,7 +529,7 @@ def _worker_run():
         manifest_src, manifest = _load_or_scan_darling_manifest()
         fw_dirs = _configured_framework_dirs()
         snap_path = _snapshot_cache_path(manifest_src, fw_dirs)
-        use_snap = os.environ.get('MACRUN_WARM_NO_CACHE') != '1'
+        use_snap = os.environ.get('LUMENWING_WARM_NO_CACHE') != '1'
 
         if use_snap and snap_path.is_file():
             try:
@@ -588,7 +588,7 @@ def _worker_run():
                         total_syms += n
 
         cache_warmed = 0
-        if os.environ.get('MACRUN_WARM_SHARED_CACHE') != '0' and DEFAULT_SHARED_CACHE.is_file() and DEFAULT_XCODE_FRAMEWORKS in fw_dirs:
+        if os.environ.get('LUMENWING_WARM_SHARED_CACHE') != '0' and DEFAULT_SHARED_CACHE.is_file() and DEFAULT_XCODE_FRAMEWORKS in fw_dirs:
             try:
                 import dyld_cache
                 with dyld_cache.Cache(DEFAULT_SHARED_CACHE) as sc:

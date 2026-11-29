@@ -311,7 +311,7 @@ class Checks(unittest.TestCase):
             finally:backend.close();worker.join(3)
             self.assertFalse(worker.is_alive());self.assertFalse(errors)
 
-    @unittest.skipUnless(os.environ.get('MACRUN_METAL_REMOTE_COMMANDS'),'compiled native queue required')
+    @unittest.skipUnless(os.environ.get('LUMENWING_METAL_REMOTE_COMMANDS'),'compiled native queue required')
     def test_native_queue_preserves_order_with_python_calls_and_failure_barrier(self):
         with tempfile.TemporaryDirectory() as temporary:
             backend,native,worker,errors,fn=self.session(temporary)

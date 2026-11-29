@@ -70,9 +70,9 @@ uc.emu_start(0x1000,0x2000)
 assert uc.reg_read(r.UC_ARM64_REG_X0)==9
 # The installer never captures writable header metadata, or enables by default.
 bridge=SimpleNamespace(main_header=lambda:0x2000,read=lambda a,n:struct.pack('<I',0),machine=uc)
-os.environ.pop('MACRUN_TCG_DYLD',None)
+os.environ.pop('LUMENWING_TCG_DYLD',None)
 assert install(bridge)==set()
-os.environ['MACRUN_TCG_DYLD']='1'
+os.environ['LUMENWING_TCG_DYLD']='1'
 assert install(bridge)==set()
 uc.mem_protect(0x2000,0x1000,1)
 bridge.read=lambda address,size:bytes(uc.mem_read(address,size))

@@ -33,4 +33,4 @@ cd wsl/gap-stubs/CoreMedia
 make clean && make test
 ```
 
-Set `MACRUN_CM_LOG=1` (or `STUB_VERBOSE=1`, or call `CMStubSetLoggingEnabled(true)`) to log all stub invocations to `stderr`.
+Set `LUMENWING_CM_LOG=1` (or `STUB_VERBOSE=1`, or call `CMStubSetLoggingEnabled(true)`) to log all stub invocations to `stderr`.

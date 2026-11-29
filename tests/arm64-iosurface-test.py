@@ -93,7 +93,7 @@ class NativeSurfaceTests(unittest.TestCase):
         for y in range(3):
             for x in range(4):self.assertEqual(raw[y*64+x*4:y*64+x*4+4],bytes((9,8,7,255)) if x==y==0 else bytes((x*30,y*50,80,255)))
         with tempfile.TemporaryDirectory() as temporary:
-            folder=os.environ.get('MACRUN_SURFACE_TEST_EXPORT',temporary)
+            folder=os.environ.get('LUMENWING_SURFACE_TEST_EXPORT',temporary)
             manager.publish(1,window_id=1,frame_dir=folder,source='synthetic')
             with self.assertRaisesRegex(ValueError,'Synthetic frame rejected'):Reader(folder).poll()
             reader=Reader(folder,allow_synthetic=True);frame=reader.poll()
@@ -139,9 +139,9 @@ class Refused(unittest.TestCase):
         events=[]
         kernel=types.SimpleNamespace(record=events.append,machine=types.SimpleNamespace(reg_read=lambda r:0))
         with tempfile.TemporaryDirectory() as live:
-            os.environ['MACRUN_LIVE_DIR']=live
+            os.environ['LUMENWING_LIVE_DIR']=live
             try:error,surface=Manager(kernel).create(dict(surfaces={}),dict(IOSurfaceWidth=0,IOSurfaceHeight=0,IOSurfaceBytesPerElement=4,IOSurfacePixelFormat=0x42475241))
-            finally:del os.environ['MACRUN_LIVE_DIR']
+            finally:del os.environ['LUMENWING_LIVE_DIR']
             self.assertEqual((error,surface),(BAD_ARGUMENT,None))
             line=json.loads(open(os.path.join(live,'iosurface-refused.jsonl')).read())
         self.assertEqual((line['action'],line['values']['IOSurfaceWidth']),('refused',0));self.assertEqual(events[0]['error'],hex(BAD_ARGUMENT))

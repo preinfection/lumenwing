@@ -33,7 +33,7 @@ class ImmutableMetadata(unittest.TestCase):
         u=Uc(UC_ARCH_ARM64,UC_MODE_ARM);u.mem_map(0x1000,8192);u.mem_write(0x1000,struct.pack('<2I',0xd28000e0,0xd65f03c0));u.mem_protect(0x2000,4096,1)
         bridge=SimpleNamespace(cache=cache,machine=u,main_header=lambda:0x2000,read=lambda a,n:bytes(u.mem_read(a,n)),
             build_version=lambda h:(1,0x1b0000,0x1b0200),CODE=0x6000000000,CODE_SIZE=65536,calls={0x1000:'__dyld_objc_class_count'})
-        with patch.dict(os.environ,MACRUN_TCG_DYLD='1'):self.assertEqual(install(bridge),{0x1000})
+        with patch.dict(os.environ,LUMENWING_TCG_DYLD='1'):self.assertEqual(install(bridge),{0x1000})
         regs=[getattr(r,'UC_ARM64_REG_X'+str(i)) for i in range(31)]+[r.UC_ARM64_REG_SP,r.UC_ARM64_REG_NZCV]+[getattr(r,'UC_ARM64_REG_Q'+str(i)) for i in range(32)]
         rng=random.Random(647)
         for _ in range(64):

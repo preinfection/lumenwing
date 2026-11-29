@@ -82,8 +82,8 @@ static CGSHotKeyEntry  g_hotkeys[64];
 
 static CGRect cg_default_display_rect(void) {
     CGFloat w = 1920.0, h = 1080.0;
-    const char *ew = getenv("MACRUN_DISPLAY_WIDTH");
-    const char *eh = getenv("MACRUN_DISPLAY_HEIGHT");
+    const char *ew = getenv("LUMENWING_DISPLAY_WIDTH");
+    const char *eh = getenv("LUMENWING_DISPLAY_HEIGHT");
     if (ew && atof(ew) >= 320.0) w = atof(ew);
     if (eh && atof(eh) >= 200.0) h = atof(eh);
     return (CGRect){ { 0.0, 0.0 }, { w, h } };

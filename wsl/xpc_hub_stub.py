@@ -11,7 +11,7 @@ Works in two modes:
   1. Pure-Python in-memory XPC request/reply dictionary & JSON dispatch
      (no Unicorn or Darling runtime required for unit tests).
   2. Live Mach/XPC v5 wire protocol peer listener (`arm64_xpc_peer.XPCPeerListener`),
-     automatically attached to `arm64_launchd.Launchd` when `MACRUN_COREDEVICE_STUB=1`
+     automatically attached to `arm64_launchd.Launchd` when `LUMENWING_COREDEVICE_STUB=1`
      without modifying `wsl/arm64_launchd.py`.
 """
 from __future__ import annotations
@@ -349,7 +349,7 @@ _LAUNCHD_HOOKED = False
 def register_launchd_hooks() -> bool:
     """Non-invasively wrap `arm64_launchd.Launchd.attach` so every guest launchd
     exposes `com.apple.coredevice.deviced` and `com.apple.dt.CoreDeviceService`
-    whenever `MACRUN_COREDEVICE_STUB=1`.
+    whenever `LUMENWING_COREDEVICE_STUB=1`.
     """
     global _LAUNCHD_HOOKED
     if _LAUNCHD_HOOKED:

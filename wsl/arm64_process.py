@@ -47,25 +47,25 @@ class ExecRequest(ValueError):
 def child_environment(pid):
     """The host settings a forked child must not share with its parent. A child of real Xcode would otherwise poll the same input mailbox and take the user's clicks, write the same live and capture folders,
     and fork checkpoints of itself. It keeps its own live folder under the parent's, so its stops and reports can be read."""
-    os.environ['MACRUN_CHILD_TASK']='1'
-    os.environ['MACRUN_WRITABLE_ROOT_SHARED']='1' # One filesystem, as on a real system: what a helper records, its client must see. Only the first task of a run starts a fresh home.
-    for key in ('MACRUN_INPUT_DIR','MACRUN_CHECKPOINT','MACRUN_CA_VIEW_DIR','MACRUN_CA_CAPTURE_DIR','MACRUN_PROGRESS','MACRUN_NATIVE_CAPTURE_REQUEST'):os.environ.pop(key,None)
-    if os.environ.get('MACRUN_CHILD_PROGRESS')=='1':os.environ['MACRUN_PROGRESS']='1'
-    live=os.environ.get('MACRUN_LIVE_DIR')
+    os.environ['LUMENWING_CHILD_TASK']='1'
+    os.environ['LUMENWING_WRITABLE_ROOT_SHARED']='1' # One filesystem, as on a real system: what a helper records, its client must see. Only the first task of a run starts a fresh home.
+    for key in ('LUMENWING_INPUT_DIR','LUMENWING_CHECKPOINT','LUMENWING_CA_VIEW_DIR','LUMENWING_CA_CAPTURE_DIR','LUMENWING_PROGRESS','LUMENWING_NATIVE_CAPTURE_REQUEST'):os.environ.pop(key,None)
+    if os.environ.get('LUMENWING_CHILD_PROGRESS')=='1':os.environ['LUMENWING_PROGRESS']='1'
+    live=os.environ.get('LUMENWING_LIVE_DIR')
     if live:
-        folder=os.path.join(live,f'child-{pid}');os.makedirs(folder,exist_ok=True);os.environ['MACRUN_LIVE_DIR']=folder
+        folder=os.path.join(live,f'child-{pid}');os.makedirs(folder,exist_ok=True);os.environ['LUMENWING_LIVE_DIR']=folder
 
 class ProcessSupport:
     """One virtual process, retaining descriptors/PID across successful execs."""
     spawn_children=False;child_report=None;world=None;parent_link=None
-    FILE_ACTIONS_HEADER=8;FILE_ACTION_SIZE=1040 # Measured from real libSystem: 3 actions are 3128 bytes; dup2 is kind 2, then source, then target. MACRUN_DUMP_FILE_ACTIONS shows the bytes.
+    FILE_ACTIONS_HEADER=8;FILE_ACTION_SIZE=1040 # Measured from real libSystem: 3 actions are 3128 bytes; dup2 is kind 2, then source, then target. LUMENWING_DUMP_FILE_ACTIONS shows the bytes.
     WAIT_POLL_NS=20_000_000
     def __init__(self,spawn_children=False):
         self.kernel=None;self.files={};self.next_descriptor=3;self.signal_mask=0
         self.cloexec=set();self.transitions=[]
         self.spawn_children=spawn_children;self.children={};self.finished_children=[]
         self.file_extensions=None
-        if os.environ.get('MACRUN_FILE_EXTENSIONS')=='1':
+        if os.environ.get('LUMENWING_FILE_EXTENSIONS')=='1':
             from arm64_file_extensions import FileExtensions
             self.file_extensions=FileExtensions()
     def inherit_file_view(self,kernel):
@@ -152,7 +152,7 @@ class ProcessSupport:
     def file_actions(self,size,pointer):
         """posix_spawn_file_actions_t as real libSystem builds it, read at the __posix_spawn boundary. Its layout is measured in tests/arm64-spawn-test.py. Kinds not measured stop by name."""
         k=self.kernel;raw=bytes(k.read(pointer,size))
-        if os.environ.get('MACRUN_DUMP_FILE_ACTIONS'):raise ValueError(f'file actions, {size} bytes: {raw[:200].hex()}')
+        if os.environ.get('LUMENWING_DUMP_FILE_ACTIONS'):raise ValueError(f'file actions, {size} bytes: {raw[:200].hex()}')
         alloc,count=struct.unpack_from('<ii',raw)
         if count<0 or size<self.FILE_ACTIONS_HEADER+count*self.FILE_ACTION_SIZE:raise ValueError(f'posix_spawn file actions of {size} bytes for {count} actions differ from the measured layout')
         actions=[]
@@ -389,8 +389,8 @@ class ProcessSupport:
         data=json.dumps(dict(exitCode=exit_code,error=error,stdout=result.get('stdout',''),stderr=result.get('stderr',''))).encode()
         full=json.dumps(dict(exitCode=exit_code,error=error,stdout=result.get('stdout',''),stderr=result.get('stderr',''),pc=result.get('pc'),blockedContext=result.get('blockedContext'),
                              serviceLookups=result.get('serviceLookups'),missingFiles=(result.get('missingFiles') or [])[-30:],recent=(result.get('machTraps') or [])[-120:],guestThreads=result.get('guestThreads'),guestThreadStacks=result.get('guestThreadStacks')),default=str).encode()
-        # A child's end stays readable while its parent runs on, and after a parent's own stop has dropped its pipes: its live folder, and MACRUN_CHILD_LOG for a run with no live folder.
-        live=os.environ.get('MACRUN_LIVE_DIR');log=os.environ.get('MACRUN_CHILD_LOG')
+        # A child's end stays readable while its parent runs on, and after a parent's own stop has dropped its pipes: its live folder, and LUMENWING_CHILD_LOG for a run with no live folder.
+        live=os.environ.get('LUMENWING_LIVE_DIR');log=os.environ.get('LUMENWING_CHILD_LOG')
         for path,mode,text in ((os.path.join(live,'child-report.json') if live else None,'wb',full),(log,'ab',full+b'\n')):
             if path:
                 try:
@@ -415,7 +415,7 @@ class ProcessSupport:
         # A host-side rule, not macOS behavior: a guest process left running past its parent's run would hold memory nobody is watching.
         # Diagnostic runs can let owned children write their terminal traces
         # before the same bounded host cleanup. This is not a guest exit code.
-        graceful=os.environ.get('MACRUN_CHILD_REPORT_ON_CLOSE')=='1'
+        graceful=os.environ.get('LUMENWING_CHILD_REPORT_ON_CLOSE')=='1'
         deadline=time.monotonic()+1 if graceful else 0
         if graceful:
             for pid in self.__dict__.get('children',{}):
@@ -439,7 +439,7 @@ def run_exec_chain(run_one,path,process=None,max_execs=16,**options):
     Owner integration wraps run_image and adds two internal hooks. Only the cause
     ExecRequest is consumed; all other stops/errors propagate unchanged.
     """
-    process=process or ProcessSupport(spawn_children=bool(os.environ.get('MACRUN_SPAWN_CHILDREN')));history=[];stdout='';stderr=''
+    process=process or ProcessSupport(spawn_children=bool(os.environ.get('LUMENWING_SPAWN_CHILDREN')));history=[];stdout='';stderr=''
     try:
         while True:
             try:

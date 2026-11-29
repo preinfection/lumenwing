@@ -39,7 +39,7 @@ parser.add_argument("--split-render-begin", action="store_true",
 parser.add_argument("--record-metal-calls", type=Path,
                     help="private diagnostic: record relocatable bridge calls and exact guest payloads")
 parser.add_argument("--metal-remote-descriptor",type=Path,
-                    default=os.environ.get('MACRUN_METAL_REMOTE_DESCRIPTOR'),
+                    default=os.environ.get('LUMENWING_METAL_REMOTE_DESCRIPTOR'),
                     help="execute real Metal bridge work in an authenticated native Windows session")
 parser.add_argument("--portal-evidence", type=Path)
 parser.add_argument("--relocate-portals",action=argparse.BooleanOptionalAction,default=True,
@@ -50,7 +50,7 @@ if not (1 <= args.width <= 4096 and 1 <= args.height <= 4096):
 repo = (args.repo / "wsl").resolve()
 sys.path.insert(0, str(repo))
 import arm64_cython  # noqa: E402
-arm64_cython.activate()  # opt-in compiled kernel modules (MACRUN_CYTHON_DIR)
+arm64_cython.activate()  # opt-in compiled kernel modules (LUMENWING_CYTHON_DIR)
 import arm64_ca_companion  # noqa: E402
 import arm64_ipc  # noqa: E402
 from unicorn import arm64_const as r  # noqa: E402
@@ -106,7 +106,7 @@ buffer_length = signature("buffer_length", u64, ptr)
 buffer_contents = signature("buffer_contents", ptr, ptr)
 linear_texture = signature("buffer_new_linear_texture", ptr, ptr, ptr, u64, u64, u64)
 texture_release = signature("texture_release", None, ptr)
-use_sample_cache = os.environ.get("MACRUN_METAL_SAMPLE_CACHE") == "1"
+use_sample_cache = os.environ.get("LUMENWING_METAL_SAMPLE_CACHE") == "1"
 sample_cache = None
 sample_upload = signature("texture_replace_region", c.c_bool, ptr, *[u64]*8, ptr, u64, u64)
 if use_sample_cache:
@@ -121,8 +121,8 @@ resources = Resources()
 native_setters = None
 native_memmove = None
 gpu_times = []
-gpu_timing_enabled = os.environ.get('MACRUN_METAL_GPU_TIMES') == '1' and args.metal_remote_descriptor is None
-cpu_timing_enabled = os.environ.get('MACRUN_RENDER_CPU_TIMES') == '1'
+gpu_timing_enabled = os.environ.get('LUMENWING_METAL_GPU_TIMES') == '1' and args.metal_remote_descriptor is None
+cpu_timing_enabled = os.environ.get('LUMENWING_RENDER_CPU_TIMES') == '1'
 if gpu_timing_enabled and not hasattr(native,'xm2v_command_buffer_times'):
     raise ValueError('GPU timing requires the isolated command-buffer-times bridge')
 linear_descriptors = deque(maxlen=4096)
@@ -170,7 +170,7 @@ run.mkdir(parents=True, exist_ok=False)
 row_size = args.width * 4
 frame_size = row_size * args.height
 readback = c.create_string_buffer(frame_size)
-partial_clear_zero = c.create_string_buffer(frame_size) if os.environ.get('MACRUN_CA_PARTIAL_CLEAR')=='1' else None
+partial_clear_zero = c.create_string_buffer(frame_size) if os.environ.get('LUMENWING_CA_PARTIAL_CLEAR')=='1' else None
 partial_clear_stats = dict(calls=0,pixels=0,full_target_pixels=0)
 download = signature("texture_get_bytes", c.c_bool, ptr, ptr, *[u64] * 10)
 durations = defaultdict(lambda: [0, 0, 0])
@@ -240,7 +240,7 @@ def instrument(kernel, *a, **kw):
     kernel.BSD_SYSCALLS = kernel.BSD_SYSCALLS | {32752, 32753, 32754}
     original = kernel.bsd_trap
     mirrors = {}
-    batch_registers = os.environ.get("MACRUN_METAL_BATCH_REGISTERS") == "1"
+    batch_registers = os.environ.get("LUMENWING_METAL_BATCH_REGISTERS") == "1"
     if batch_registers:
         from arm64_register_batch import IntegerBatch
         argument_registers = IntegerBatch(kernel.machine, [getattr(r, f"UC_ARM64_REG_X{i}") for i in range(4)])
@@ -292,10 +292,10 @@ def instrument(kernel, *a, **kw):
             return original(number, pc)
         m = kernel.machine
         if number == 32754:
-            if os.environ.get('MACRUN_CA_CLEAR_TARGET')!='1':raise ValueError('Native compositor clear was not enabled')
+            if os.environ.get('LUMENWING_CA_CLEAR_TARGET')!='1':raise ValueError('Native compositor clear was not enabled')
             token=m.reg_read(r.UC_ARM64_REG_X0);target,drop=resources[token]
             if drop is not texture_release:raise ValueError('Native compositor clear requires its Metal target')
-            if os.environ.get('MACRUN_CA_BATCH_CLEAR')=='1':
+            if os.environ.get('LUMENWING_CA_BATCH_CLEAR')=='1':
                 if partial_clear_zero is not None:raise ValueError('Batched full clear cannot use partial clear')
                 if batched_clear_target is not None or batched_clear_command is not None:
                     raise ValueError('Previous native clear was not submitted')
@@ -337,7 +337,7 @@ def instrument(kernel, *a, **kw):
             metal_result(0,pc)
             return
         if number == 32753:
-            if os.environ.get('MACRUN_CA_BATCH_CLEAR')=='1':
+            if os.environ.get('LUMENWING_CA_BATCH_CLEAR')=='1':
                 if batched_clear_target is not None or batched_clear_command is not None:
                     raise ValueError('Native frame readback preceded its clear submission')
                 batched_clear_stats['readbacks']+=1
@@ -350,7 +350,7 @@ def instrument(kernel, *a, **kw):
                 raise ValueError("QuartzCore readback requires a Metal texture")
             if args.native_window:
                 if args.metal_remote_descriptor is None:raise ValueError('Direct native window requires the Windows graphics backend')
-                if os.environ.get('MACRUN_NATIVE_ASYNC_READBACK')=='1':
+                if os.environ.get('LUMENWING_NATIVE_ASYNC_READBACK')=='1':
                     # Pipelined presentation: publish the previous frame (its outcome numbers this one), then send this
                     # frame's readback without waiting; Windows renders and presents it while the guest continues.
                     flush_previous=getattr(kernel,'native_flush_deferred',None)
@@ -460,7 +460,7 @@ def instrument(kernel, *a, **kw):
                 from arm64_metal_sample_cache import SampleCache
                 sample_cache = SampleCache(dev, buffer_clone, buffer_contents, buffer_length,
                     constructors["_xm2v_texture_new"][0], sample_upload, texture_release, buffer_release)
-            setters_path=os.environ.get('MACRUN_METAL_NATIVE_SETTERS')
+            setters_path=os.environ.get('LUMENWING_METAL_NATIVE_SETTERS')
             remote_queue=getattr(native,'command_queue',None) if args.metal_remote_descriptor is not None else None
             if setters_path and recording is None and (args.metal_remote_descriptor is None or remote_queue is not None):
                 from arm64_metal_interrupt import NativeSetters
@@ -917,7 +917,7 @@ arm64_ipc.IPCKernel.__init__ = instrument
 
 
 def prepare_driver(text):
-    if os.environ.get('MACRUN_CA_CLEAR_TARGET')=='1':
+    if os.environ.get('LUMENWING_CA_CLEAR_TARGET')=='1':
         # Initialize compositor storage on the GPU. QuartzCore still performs
         # every layer/filter draw; no UI or frame pixels are supplied by Python.
         text=text.replace('render(renderer,u);',r'''{
@@ -1060,7 +1060,7 @@ finally:
         sample_cache.close()
     (run / "metal-call-timings.json").write_text(json.dumps(durations, indent=2) + "\n")
     if partial_clear_zero is not None:(run/'native-partial-clear.json').write_text(json.dumps(partial_clear_stats,indent=2))
-    if os.environ.get('MACRUN_CA_BATCH_CLEAR')=='1':(run/'native-batched-clear.json').write_text(json.dumps(batched_clear_stats,indent=2))
+    if os.environ.get('LUMENWING_CA_BATCH_CLEAR')=='1':(run/'native-batched-clear.json').write_text(json.dumps(batched_clear_stats,indent=2))
     (run / "metal-frame-timings.json").write_text(
         json.dumps(frame_profiles, indent=2) + "\n"
     )

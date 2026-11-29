@@ -29,9 +29,9 @@
 
 enum { kAttrAppearance = 7, kAttrScale = 12, kAttrIdentifier = 17 };
 
-/* diagnostics: MACRUN_NIB_LOG=1 -> /tmp/macrun-nib.log */
+/* diagnostics: LUMENWING_NIB_LOG=1 -> /tmp/macrun-nib.log */
 static void carLog(NSString *format, ...) {
-    if (getenv("MACRUN_NIB_LOG") == NULL)
+    if (getenv("LUMENWING_NIB_LOG") == NULL)
         return;
     va_list ap;
     va_start(ap, format);
@@ -448,7 +448,7 @@ static NSBitmapImageRep *macrunRep(NSData *pixels, uint32_t fmt, uint32_t w, uin
             if (afmt != 'ARGB' && afmt != 'GA8 ')
                 return nil;
             NSData *pixels = [self pixelsOfCSI: a length: atlas->csiLength width: aw height: ah bytesPerPixel: abpp];
-            if (getenv("MACRUN_ASSET_DUMP") != NULL)
+            if (getenv("LUMENWING_ASSET_DUMP") != NULL)
                 [pixels writeToFile: [NSString stringWithFormat: @"/Volumes/SystemRoot/root/macrun-tools/atlas-%ux%u-%u.raw", aw, ah, abpp] atomically: YES];
             carLog(@"  atlas %ux%u decoded %lu bytes (decoder %p)", aw, ah, (unsigned long) [pixels length], macrunDecoder());
             return pixels ? macrunRep(pixels, afmt, aw, ah, rect, scale) : nil;

@@ -192,7 +192,7 @@ mk "$SRC/frameworks/CloudKit/src/CloudKit.m" <<'EOF'
 /* orig CloudKit.m */
 EOF
 
-export MACRUN_DARLING_SRC="$SRC" MACRUN_DARLING_BUILD="$BUILD" MACRUN_DARLING_INST="$INST" MACRUN_DARLING_ADD="$ADD" MACRUN_DARLING_WIN="$WIN"
+export LUMENWING_DARLING_SRC="$SRC" LUMENWING_DARLING_BUILD="$BUILD" LUMENWING_DARLING_INST="$INST" LUMENWING_DARLING_ADD="$ADD" LUMENWING_DARLING_WIN="$WIN"
 OUT1=$(bash "$REPO/wsl/apply-darling-additions.sh" --no-build)
 grep -q '^patched: AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit$' <<<"$OUT1"
 ! grep -q $'\r' "$ADD/CloudKit/macrun-constants.m"
@@ -307,9 +307,9 @@ int main(void) {
     assert(xar_get_safe_path("/.././..") == NULL);
     assert(xar_get_safe_path(NULL) == NULL);
 
-    unsetenv("MACRUN_AX_TRUSTED");
+    unsetenv("LUMENWING_AX_TRUSTED");
     assert(AXIsProcessTrusted() == 1 && AXAPIEnabled() == 1 && AXIsProcessTrustedWithOptions(NULL) == 1);
-    setenv("MACRUN_AX_TRUSTED", "0", 1);
+    setenv("LUMENWING_AX_TRUSTED", "0", 1);
     assert(AXIsProcessTrusted() == 0 && AXAPIEnabled() == 0 && AXIsProcessTrustedWithOptions(NULL) == 0);
 
     assert(ccDRBGGetRngState() == &g_rng && ccDRBGGetRngState()->tag == 77);
@@ -351,10 +351,10 @@ EOF
 SENTINEL="$INST/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 mkdir -p "$(dirname "$SENTINEL")"
 printf 'existing Darling framework' > "$SENTINEL"
-MACRUN_GAP_STUBS="$TMP/gaps" bash "$REPO/wsl/apply-darling-additions.sh" --no-build gap:CoreFoundation
+LUMENWING_GAP_STUBS="$TMP/gaps" bash "$REPO/wsl/apply-darling-additions.sh" --no-build gap:CoreFoundation
 [ ! -f "$GAP/libcf_additions.so" ]
 [ "$(cat "$SENTINEL")" = 'existing Darling framework' ]
-MACRUN_GAP_STUBS="$TMP/gaps" bash "$REPO/wsl/apply-darling-additions.sh" gap:CoreFoundation
+LUMENWING_GAP_STUBS="$TMP/gaps" bash "$REPO/wsl/apply-darling-additions.sh" gap:CoreFoundation
 [ "$(cat "$ADD/gap-stubs/CoreFoundation/libcf_additions.so")" = 'standalone fixture' ]
 [ "$(cat "$SENTINEL")" = 'existing Darling framework' ]
 echo "STEP5_OK"

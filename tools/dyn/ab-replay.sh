@@ -6,9 +6,9 @@ root=/root/macrun-prof; repo=/mnt/c/Users/ekfb2/projects/macrun
 out=$root/xcode-dyn-$label
 rm -rf "$out" "$out.log"
 env PYTHONPATH=/root/macrun-tools/arm64-deps PYTHONDONTWRITEBYTECODE=1 LIBUNICORN_PATH="$lib" \
-    MACRUN_FAST_MEMORY=1 MACRUN_CACHE_MAP_WHOLE=1 MACRUN_FAST_REGISTERS=1 MACRUN_NATIVE_THREAD_CONTEXT=1 \
+    LUMENWING_FAST_MEMORY=1 LUMENWING_CACHE_MAP_WHOLE=1 LUMENWING_FAST_REGISTERS=1 LUMENWING_NATIVE_THREAD_CONTEXT=1 \
     VK_DRIVER_FILES=$root/dozen-86x44cze/dzn.json LD_LIBRARY_PATH=$root/dozen-86x44cze/sdk/usr/lib/x86_64-linux-gnu:/usr/lib/wsl/lib \
-    MACRUN_METAL_SAMPLE_CACHE=1 MACRUN_METAL_WORKER=1 MACRUN_RENDER_CPU_TIMES=1 "$@" \
+    LUMENWING_METAL_SAMPLE_CACHE=1 LUMENWING_METAL_WORKER=1 LUMENWING_RENDER_CPU_TIMES=1 "$@" \
     timeout -s KILL 900 python3 -u $repo/scripts/probe-quartzcore-metal.py --scout $root/metal-scout.aLdEY5 \
     --bridge-library $root/metal-scout.aLdEY5/gpu-time-artifacts/libxnu_m2v.so \
     --source ${SRC:-$root/macrun-xcode-scroll-trace-1pymnzik/capture} --out "$out" --width 480 --height 632 \

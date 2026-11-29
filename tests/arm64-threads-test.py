@@ -66,7 +66,7 @@ def calls(result, number):
 
 @unittest.skipUnless(CACHE.exists(), 'Apple cache not provisioned')
 class RealPthread(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get('MACRUN_NATIVE_QUANTUM'), 'Native checkpoint is opt-in')
+    @unittest.skipUnless(os.environ.get('LUMENWING_NATIVE_QUANTUM'), 'Native checkpoint is opt-in')
     def test_compute_only_thread_gives_way_without_a_guest_system_call(self):
         result=guest(r'''
 static volatile int started=0,done=0;
@@ -143,7 +143,7 @@ int main(void){
 }''', MUTEX + ['_pthread_cond_init', '_pthread_cond_timedwait_relative_np', '_mach_absolute_time'])
         self.assertEqual(result['exitCode'], 42)
     def test_deadline_preemption_does_not_wait_for_a_compute_slice(self):
-        with mock.patch.dict('os.environ',{'MACRUN_DEADLINE_PREEMPT':'1'}):
+        with mock.patch.dict('os.environ',{'LUMENWING_DEADLINE_PREEMPT':'1'}):
             result = guest(r'''
 static long mutex[8] __attribute__((aligned(16))), cond[6] __attribute__((aligned(16)));
 struct State { volatile int armed, seen; volatile u64 elapsed; };

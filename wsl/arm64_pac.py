@@ -15,7 +15,7 @@ PACGA_KEY=globals().get('PACGA_KEY') or os.urandom(16) # One per run: real CF si
 def is_pacga(instruction): return instruction&0xffe0fc00==0x9ac03000
 def native_pacga():
     """Explicit opt-in, with the Python path retained for every other run."""
-    path=os.environ.get('MACRUN_PAC_LIBRARY')
+    path=os.environ.get('LUMENWING_PAC_LIBRARY')
     if not path:return None
     import ctypes
     from unicorn.unicorn_py3.unicorn import uclib
@@ -32,8 +32,8 @@ def native_pacga():
 _native_pacga=native_pacga()
 def install_native_interrupt(machine,callback):
     """Opt-in native dispatch, retaining the guarded Python syscall/fault path."""
-    if os.environ.get('MACRUN_TCG_PACGA')=='1':
-        if os.environ.get('MACRUN_NATIVE_PAC_INTERRUPT')!='1':
+    if os.environ.get('LUMENWING_TCG_PACGA')=='1':
+        if os.environ.get('LUMENWING_NATIVE_PAC_INTERRUPT')!='1':
             raise ValueError('TCG PACGA requires the native interrupt checkpoint path')
         import ctypes
         from unicorn.unicorn_py3.unicorn import uclib
@@ -44,18 +44,18 @@ def install_native_interrupt(machine,callback):
         status=configure(machine._uch,key,16)
         if status:raise ValueError(f'Cannot configure TCG PACGA: Unicorn error {status}')
         machine.macrun_tcg_pacga=True
-    if os.environ.get('MACRUN_NATIVE_PAC_INTERRUPT')!='1':return False
+    if os.environ.get('LUMENWING_NATIVE_PAC_INTERRUPT')!='1':return False
     import ctypes
     from unicorn import UC_HOOK_INTR
     from unicorn.unicorn_py3.unicorn import uclib,uccallback
-    library=ctypes.CDLL(os.environ['MACRUN_PAC_LIBRARY'])
+    library=ctypes.CDLL(os.environ['LUMENWING_PAC_LIBRARY'])
     class State(ctypes.Structure):
         _fields_=[('read_reg',ctypes.c_void_p),('write_reg',ctypes.c_void_p),('read_mem',ctypes.c_void_p),('fallback',ctypes.c_void_p),
                   ('registers',ctypes.c_int*31),('sp',ctypes.c_int),('pc',ctypes.c_int),('key',ctypes.c_ubyte*16),('calls',ctypes.c_uint64),('error',ctypes.c_int),
                   ('native_clock',ctypes.c_int),('clock_deadline',ctypes.c_uint64),('clock_calls',ctypes.c_uint64),
                   ('service',ctypes.c_void_p),('service_state',ctypes.c_void_p)]
     state=State()
-    if os.environ.get('MACRUN_NATIVE_CLOCK')=='1':
+    if os.environ.get('LUMENWING_NATIVE_CLOCK')=='1':
         if library.macrun_interrupt_abi() not in (2,3):raise ValueError('Native clock requires interrupt ABI 2 or 3')
         state.native_clock=1
     kind=ctypes.CFUNCTYPE(None,ctypes.c_void_p,ctypes.c_uint32,ctypes.c_void_p)

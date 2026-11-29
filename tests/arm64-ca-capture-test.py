@@ -12,7 +12,7 @@ class CaptureTests(unittest.TestCase):
             def read(self,address,size):return b'TEST MEMORY DATA'
             def record(self,event):pass
         self.kernel=Kernel();self.manager=Manager(self.kernel);self.contexts={1:dict(id=1,port=9)}
-        self.env=patch.dict(os.environ,dict(MACRUN_CA_CAPTURE_DIR=str(self.folder),MACRUN_CA_VIEW_DIR=''))
+        self.env=patch.dict(os.environ,dict(LUMENWING_CA_CAPTURE_DIR=str(self.folder),LUMENWING_CA_VIEW_DIR=''))
         self.env.start()
     def tearDown(self):self.env.stop();self.temp.cleanup()
     def enqueue(self,body,descriptors=(),message=40002):
@@ -29,7 +29,7 @@ class CaptureTests(unittest.TestCase):
         self.enqueue(struct.pack('<4I',0,1,1,0));self.enqueue(struct.pack('<4I',0,1,2,0))
         with self.assertRaisesRegex(ValueError,'implementation budget'):self.enqueue(struct.pack('<4I',0,1,3,0))
     def test_a_run_that_does_not_capture_keeps_the_exact_bytes_and_the_original_budget(self):
-        with patch.dict(os.environ,dict(MACRUN_CA_CAPTURE_DIR='',MACRUN_LIVE_DIR='')):
+        with patch.dict(os.environ,dict(LUMENWING_CA_CAPTURE_DIR='',LUMENWING_LIVE_DIR='')):
             for index in range(64):self.enqueue(struct.pack('<4I',0,1,index,0))
             self.assertEqual(self.manager.pending[63]['body'],struct.pack('<4I',0,1,63,0))
             with self.assertRaisesRegex(ValueError,'implementation budget'):self.enqueue(struct.pack('<4I',0,1,64,0))
@@ -84,7 +84,7 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'does not exist'):manager.shared_memory(dict(kind='port',name=10,disposition=17))
         with self.assertRaisesRegex(ValueError,'not a shared memory entry'):manager.shared_memory(dict(kind='port',name=11,disposition=17))
     def test_capture_can_start_on_a_live_manager_without_manifest_state(self):
-        with patch.dict(os.environ,dict(MACRUN_CA_CAPTURE_DIR='',MACRUN_LIVE_DIR='')):
+        with patch.dict(os.environ,dict(LUMENWING_CA_CAPTURE_DIR='',LUMENWING_LIVE_DIR='')):
             self.enqueue(struct.pack('<3I',0,0,1))
         self.enqueue(struct.pack('<3I',0,0,1))
         self.assertEqual(json.loads((self.folder/'capture-format.json').read_text())['first_manifest_index'],1)

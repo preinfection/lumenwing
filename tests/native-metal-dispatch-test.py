@@ -16,7 +16,7 @@ class Checks(unittest.TestCase):
             functions.append(fn);setattr(native,'xm2v_render_encoder_'+name,fn)
         native.xm2v_buffer_length=c.CFUNCTYPE(c.c_uint64,c.c_void_p)(lambda p:len(buffer))
         native.xm2v_buffer_contents=c.CFUNCTYPE(c.c_void_p,c.c_void_p)(lambda p:c.addressof(buffer))
-        dispatch=NativeDispatch(os.environ['MACRUN_NATIVE_DISPATCH_TEST'],native)
+        dispatch=NativeDispatch(os.environ['LUMENWING_NATIVE_DISPATCH_TEST'],native)
         kinds=[('render_encoder',101),('buffer',102),('render_pipeline',103),('texture',104),('sampler',105),('depth_stencil',106)]
         for identity,(kind,pointer) in enumerate(kinds,1):dispatch.add(identity,pointer,kind)
         def command(op,args):return struct.pack('<10Q',op,*args,*([0]*(9-len(args))))

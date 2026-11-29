@@ -3,9 +3,9 @@
 const path = require('path');
 const fs = require('fs');
 const cp = require('child_process');
-const homes = [process.env.MACRUN_HOME, path.join(__dirname, '..', '.test-home'), path.join(process.env.LOCALAPPDATA, 'macrun')].filter(Boolean);
+const homes = [process.env.LUMENWING_HOME, path.join(__dirname, '..', '.test-home'), path.join(process.env.LOCALAPPDATA, 'macrun')].filter(Boolean);
 const tool = (name, pkg) => homes.map((h) => path.join(h, 'work', 'tools', name, 'node_modules', pkg, 'win32-x64', `${name}.exe`)).find((p) => fs.existsSync(p));
-process.env.MACRUN_FFMPEG = process.env.MACRUN_FFMPEG || tool('ffmpeg', '@ffmpeg-installer');
+process.env.LUMENWING_FFMPEG = process.env.LUMENWING_FFMPEG || tool('ffmpeg', '@ffmpeg-installer');
 const ffprobe = tool('ffprobe', '@ffprobe-installer');
 const aperture = require('../src/engine/shim/aperture-windows.js');
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));

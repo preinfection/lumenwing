@@ -1,4 +1,4 @@
-"""Opt-in compiled kernel modules: MACRUN_CYTHON_DIR names a folder from cython_build/build.sh. An import hook maps exactly
+"""Opt-in compiled kernel modules: LUMENWING_CYTHON_DIR names a folder from cython_build/build.sh. An import hook maps exactly
 the manifest's modules to their compiled copies, whatever sys.path says, but only when every module's source still
 matches the hash it was compiled from; otherwise nothing changes (and a note goes to stderr), so a stale build can
 never stand in for edited code. Call activate() before the kernel modules are imported (arm64-experiment.py does;
@@ -21,11 +21,11 @@ class _CompiledFinder:
 
 
 def activate():
-    folder = os.environ.get('MACRUN_CYTHON_DIR')
+    folder = os.environ.get('LUMENWING_CYTHON_DIR')
     if not folder or any(isinstance(f, _CompiledFinder) for f in sys.meta_path): return False
     try: manifest = json.load(open(os.path.join(folder, 'manifest.json')))
     except (OSError, ValueError) as error:
-        print(f'macrun: MACRUN_CYTHON_DIR unusable ({error}); running plain Python', file=sys.stderr); return False
+        print(f'macrun: LUMENWING_CYTHON_DIR unusable ({error}); running plain Python', file=sys.stderr); return False
     stale = [m for m, digest in manifest.items()
              if hashlib.sha256(open(os.path.join(HERE, m + '.py'), 'rb').read()).hexdigest() != digest]
     if stale:  # only the edited modules fall back to their source; the rest stay compiled

@@ -10,7 +10,7 @@ const run = promisify(execFile);
 const { dirs, slug } = require('../store');
 const { toWsl } = require('./engines');
 
-const DISTRO = process.env.MACRUN_WSL || 'Ubuntu-24.04';
+const DISTRO = process.env.LUMENWING_WSL || 'Ubuntu-24.04';
 
 async function wsl(args, opts = {}) {
   // Darling is installed system-wide and its Mac prefix lives under root.
@@ -223,7 +223,7 @@ async function launchNative(result) {
   await installScripts(nativeApp.distro || DISTRO);
   let stdout = '';
   try {
-    ({ stdout } = await run('wsl.exe', ['-d', nativeApp.distro || DISTRO, '-u', 'root', '--', 'env', `MACRUN_CRASHLOG=${nativeApp.crashlog ? '1' : ''}`, 'python3', '/root/native-launch.py', nativeApp.name], { encoding: 'utf8', windowsHide: true, timeout: 150000, maxBuffer: 1024 * 1024 }));
+    ({ stdout } = await run('wsl.exe', ['-d', nativeApp.distro || DISTRO, '-u', 'root', '--', 'env', `LUMENWING_CRASHLOG=${nativeApp.crashlog ? '1' : ''}`, 'python3', '/root/native-launch.py', nativeApp.name], { encoding: 'utf8', windowsHide: true, timeout: 150000, maxBuffer: 1024 * 1024 }));
   } catch (e) { stdout = e.stdout || ''; }
   const events = stdout.split(/\r?\n/).filter((s) => s.startsWith('{')).map((s) => { try { return JSON.parse(s); } catch { return null; } }).filter(Boolean);
   const last = events[events.length - 1];

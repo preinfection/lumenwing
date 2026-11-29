@@ -1,4 +1,4 @@
-# macrun implementation plan
+# Lumenwing implementation plan
 
 Updated: November 3, 2026. Source: C:\Users\ekfb2\projects\macrun.
 
@@ -75,7 +75,7 @@ SwiftUI, Combine, AppIntents and modern Swift Foundation require separate feasib
 - Test windows/processes cleaned up with darling-reset.sh. The installed Windows launcher executable has not been rebuilt during this work; targeted Darling libraries are installed.
 
 ### Next investigation
-KeepingYouAwake: reproduce with MACRUN_CRASHLOG=1 MACRUN_STATUS_OPEN_MENU=1 MACRUN_STATUS_DEBUG_RIGHT=1. Inspect the activationDurations array/object lifetime and enumeration, and add a minimal reproducer before changing Foundation. Latest crash log and status trace are in the outputs folder. Do not bypass the app's menu validation to claim compatibility.
+KeepingYouAwake: reproduce with LUMENWING_CRASHLOG=1 LUMENWING_STATUS_OPEN_MENU=1 LUMENWING_STATUS_DEBUG_RIGHT=1. Inspect the activationDurations array/object lifetime and enumeration, and add a minimal reproducer before changing Foundation. Latest crash log and status trace are in the outputs folder. Do not bypass the app's menu validation to claim compatibility.
 
 ## Scope change and newer checkpoint
 The user changed the active focus to the latest Xcode on November 3. Earlier historical notes about KeepingYouAwake are superseded: its menu now opens after implementing duration formatting; padded atlas rows and explicit bitmap byte order were corrected. Native lifecycle integration was exercised with a disposable copy: visible readiness, log copying, refusal to uninstall while active, and complete removal after closing, with the original app preserved. Storyboard loading was added but is not yet fully validated. Other earlier roadmap items remain incomplete. No changes were reverted when switching focus. See xcode-roadmap.md for the active work.

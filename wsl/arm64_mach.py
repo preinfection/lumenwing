@@ -540,7 +540,7 @@ class MachVM:
     WRITABLE_PREFIXES=('/private/var/root','/private/tmp','/private/var/tmp','/private/var/folders','/Library/Preferences','/Library/Caches') # Preferences: real DVTLicenseAgreement atomic save. Caches: original iconservicesd's store, redirected into this run's own writable home.
     DARWIN_ERRNO={39:66,40:62,36:63} # Linux ENOTEMPTY, ELOOP and ENAMETOOLONG; the others used here have the same numbers.
     def writable_host(self,path):
-        """The host path of a guest path inside the opt-in writable home (MACRUN_WRITABLE_ROOT), else None. /var and /tmp are links on a Mac, so they count; .. cannot climb out."""
+        """The host path of a guest path inside the opt-in writable home (LUMENWING_WRITABLE_ROOT), else None. /var and /tmp are links on a Mac, so they count; .. cannot climb out."""
         root=self.__dict__.get('writable_root')
         if root is None or not path.startswith('/'):return None
         guest=os.path.normpath('/'+path.lstrip('/'))
@@ -929,7 +929,7 @@ class MachVM:
             event.update(returnValue=47);self.bsd_finish(pc,47,True);return # EAFNOSUPPORT
         if number==381: # __mac_syscall(policy,call,arg): this kernel has no MAC policies.
             policy=self.c_string(args[0]);call=args[1]&0xffffffff
-            if policy=='Sandbox' and os.environ.get('MACRUN_FILE_EXTENSIONS')=='1':
+            if policy=='Sandbox' and os.environ.get('LUMENWING_FILE_EXTENSIONS')=='1':
                 from arm64_file_extensions import syscall
                 result=syscall(self,call,args[2],event)
                 if result is not None:
@@ -937,19 +937,19 @@ class MachVM:
                     self.bsd_finish(pc,error or value,bool(error));return
             # A real daemon enters its real sandbox at start, and real trustd exits if it cannot (measured: "Failed to enter trustd sandbox"). Real libsandbox compiled its real profile first. This kernel ACCEPTS that one call in a
             # launched child and DOES NOT ENFORCE the profile: entering a sandbox only ever takes rights away, so nothing is granted, but the daemon runs with more access than on a real Mac. Stated in the trace.
-            if policy=='Sandbox' and call==0 and os.environ.get('MACRUN_CHILD_TASK'):
+            if policy=='Sandbox' and call==0 and os.environ.get('LUMENWING_CHILD_TASK'):
                 event.update(policy=policy,call=call,returnValue=0,note='sandbox profile accepted, not enforced')
                 self.bsd_finish(pc,0,False);return
-            # Opt-in, MACRUN_SANDBOX_UNSANDBOXED: as on a Mac where the Sandbox is loaded and this process has no profile, a sandbox_check (call 2) passes. ENOPOLICY otherwise; nothing here enforces a sandbox either way.
-            if policy=='Sandbox' and call==2 and os.environ.get('MACRUN_SANDBOX_UNSANDBOXED'):
+            # Opt-in, LUMENWING_SANDBOX_UNSANDBOXED: as on a Mac where the Sandbox is loaded and this process has no profile, a sandbox_check (call 2) passes. ENOPOLICY otherwise; nothing here enforces a sandbox either way.
+            if policy=='Sandbox' and call==2 and os.environ.get('LUMENWING_SANDBOX_UNSANDBOXED'):
                 event.update(policy=policy,call=call,returnValue=0,note='sandbox check passes: no profile')
                 self.bsd_finish(pc,0,False);return
             # A launched child asking for its own quarantine: it has none, ENOATTR, as libquarantine expects of an unquarantined process. Measured: real iconservicesagent's main takes ENOATTR to mean "start a new one" and exits on anything else, as it did on ENOPOLICY.
-            if policy=='Quarantine' and call==84 and os.environ.get('MACRUN_CHILD_TASK'):
+            if policy=='Quarantine' and call==84 and os.environ.get('LUMENWING_CHILD_TASK'):
                 event.update(policy=policy,call=call,returnValue=93,note='this process has no quarantine')
                 self.bsd_finish(pc,93,True);return # ENOATTR
             # And applying a new one to itself, call 87, is accepted and NOT ENFORCED: on a real Mac it marks files this process creates. Nothing here reads quarantine marks. Stated in the trace.
-            if policy=='Quarantine' and call==87 and os.environ.get('MACRUN_CHILD_TASK'):
+            if policy=='Quarantine' and call==87 and os.environ.get('LUMENWING_CHILD_TASK'):
                 event.update(policy=policy,call=call,returnValue=0,note='quarantine accepted, not enforced')
                 self.bsd_finish(pc,0,False);return
             event.update(policy=policy,call=call,returnValue=103)
@@ -1562,7 +1562,7 @@ class MachVM:
             if parent is None:return 0,2 # ENOENT
             if not os.path.isdir(parent):return 0,20 # ENOTDIR
             target=self.writable_host(path)
-            if target is None:return 0,30 # EROFS. A real Mac's home is writable; set MACRUN_WRITABLE_ROOT for that.
+            if target is None:return 0,30 # EROFS. A real Mac's home is writable; set LUMENWING_WRITABLE_ROOT for that.
             mode=(args[1] if number==136 else (args[3] if number==292 else args[2]))&0o7777
             try:
                 os.mkdir(target,mode)
@@ -1895,17 +1895,17 @@ class MachVM:
         """Poll actual host events outside CPU execution, without changing guest registers."""
         if value is None:value=time.monotonic_ns()
         self.clock_poll_deadline=value+1_000_000
-        profile=self.__dict__.get('syscall_profile') if os.environ.get('MACRUN_POLL_PROFILE')=='1' else None
-        def timed(label,started):  # MACRUN_POLL_PROFILE=1: time each host poll by part, in the syscall profile
+        profile=self.__dict__.get('syscall_profile') if os.environ.get('LUMENWING_POLL_PROFILE')=='1' else None
+        def timed(label,started):  # LUMENWING_POLL_PROFILE=1: time each host poll by part, in the syscall profile
             if profile is not None:
                 row=profile.setdefault('poll:'+label,[0,0]);row[0]+=1;row[1]+=time.monotonic_ns()-started
-        if os.environ.get('MACRUN_HOST_VBLANK_PAGE')=='1':
+        if os.environ.get('LUMENWING_HOST_VBLANK_PAGE')=='1':
             from arm64_display_timing import poll_refresh_page
             started=time.monotonic_ns();poll_refresh_page(self);timed('vblank-page',started)
-        if os.environ.get('MACRUN_INPUT_DIR'):
+        if os.environ.get('LUMENWING_INPUT_DIR'):
             from arm64_window_input import poll_input
             started=time.monotonic_ns();poll_input(self);timed('input',started)
-        if os.environ.get('MACRUN_NATIVE_CAPTURE_REQUEST') or os.environ.get('MACRUN_LIVE_DIR'):
+        if os.environ.get('LUMENWING_NATIVE_CAPTURE_REQUEST') or os.environ.get('LUMENWING_LIVE_DIR'):
             # Explicit route C developer request only. All rendering remains in
             # Apple AppKit/CoreGraphics; no Apple instruction bytes are changed.
             from arm64_window_capture import poll_capture_request

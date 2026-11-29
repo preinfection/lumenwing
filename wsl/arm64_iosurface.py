@@ -131,7 +131,7 @@ class Manager:
             frame=previous
         event=dict(kind='iosurface',action='refused',error=hex(error),values=dict(sorted((str(k),v if isinstance(v,(int,str,bool)) else repr(v)[:120]) for k,v in values.items())),callers=callers)
         self.kernel.record(event)
-        live=os.environ.get('MACRUN_LIVE_DIR')
+        live=os.environ.get('LUMENWING_LIVE_DIR')
         if live:
             with open(os.path.join(live,'iosurface-refused.jsonl'),'a') as stream:stream.write(json.dumps(event)+'\n')
 

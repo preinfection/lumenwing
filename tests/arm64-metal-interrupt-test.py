@@ -19,14 +19,14 @@ class NativeMetalInterrupt(unittest.TestCase):
         import os
         from arm64_metal_remote_queue import NativeQueue
         from arm64_metal_rpc import Backing
-        if not os.environ.get('MACRUN_METAL_REMOTE_COMMANDS'):self.skipTest('Native remote queue required')
-        queue=NativeQueue(os.environ['MACRUN_METAL_REMOTE_COMMANDS']);helper=None
+        if not os.environ.get('LUMENWING_METAL_REMOTE_COMMANDS'):self.skipTest('Native remote queue required')
+        queue=NativeQueue(os.environ['LUMENWING_METAL_REMOTE_COMMANDS']);helper=None
         try:
             if queue.stage_buffer is None:self.skipTest('Sparse source queue required')
             machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM);machine.mem_map(0x1000,4096)
             machine.mem_write(0x1000,struct.pack('<I',0xd4001001));fallback=[]
             self.assertTrue(arm64_pac.install_native_interrupt(machine,lambda *args:fallback.append(args[1])))
-            helper=NativeSetters(machine,os.environ['MACRUN_METAL_NATIVE_SETTERS'],SimpleNamespace(),
+            helper=NativeSetters(machine,os.environ['LUMENWING_METAL_NATIVE_SETTERS'],SimpleNamespace(),
                 ['_xm2v_render_encoder_set_vertex_buffer'],remote_queue=queue)
             if helper.abi<5:self.skipTest('Sparse native interrupt ABI required')
             if not helper.state.stage_buffer:self.skipTest('Sparse source staging is not enabled')
@@ -61,12 +61,12 @@ class NativeMetalInterrupt(unittest.TestCase):
         import os
         machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
         symbols=['_xm2v_render_encoder_set_scissor']
-        with patch.dict(os.environ,MACRUN_METAL_NATIVE_OPERATIONS=''):
-            helper=NativeSetters(machine,os.environ['MACRUN_METAL_NATIVE_SETTERS'],SimpleNamespace(),symbols)
+        with patch.dict(os.environ,LUMENWING_METAL_NATIVE_OPERATIONS=''):
+            helper=NativeSetters(machine,os.environ['LUMENWING_METAL_NATIVE_SETTERS'],SimpleNamespace(),symbols)
             self.assertEqual(helper.operations[0].operation,0)
-        with patch.dict(os.environ,MACRUN_METAL_NATIVE_OPERATIONS='unrecognized'):
+        with patch.dict(os.environ,LUMENWING_METAL_NATIVE_OPERATIONS='unrecognized'):
             with self.assertRaisesRegex(ValueError,'Unknown native Metal operations'):
-                NativeSetters(machine,os.environ['MACRUN_METAL_NATIVE_SETTERS'],SimpleNamespace(),symbols)
+                NativeSetters(machine,os.environ['LUMENWING_METAL_NATIVE_SETTERS'],SimpleNamespace(),symbols)
 
     def test_actual_guest_setter_calls_preserve_abi_and_fallback(self):
         import os
@@ -93,7 +93,7 @@ class NativeMetalInterrupt(unittest.TestCase):
             prefix='xm2v_render_encoder_'+('' if index in (11,12) else 'set_')
             functions[prefix+name]=kind(capture)
             symbols[str(index)]='_'+prefix+name
-        native=NativeSetters(machine,os.environ['MACRUN_METAL_NATIVE_SETTERS'],SimpleNamespace(**functions),symbols)
+        native=NativeSetters(machine,os.environ['LUMENWING_METAL_NATIVE_SETTERS'],SimpleNamespace(**functions),symbols)
         native.set(4096,0x7770,1);native.set(4097,0x8880,2);native.set(4098,0x9990,3)
         source=c.create_string_buffer(bytes(range(128)))
         destination=c.create_string_buffer(128)

@@ -2,7 +2,7 @@
 const { app, BrowserWindow, systemPreferences } = require('electron');
 const fs = require('fs');
 const path = require('path');
-const out = process.env.MACRUN_TEST_OUT || path.join(require('os').tmpdir(), 'macrun-electron-test.json');
+const out = process.env.LUMENWING_TEST_OUT || path.join(require('os').tmpdir(), 'macrun-electron-test.json');
 app.whenReady().then(async () => {
   const r = { platform: process.platform, version: app.getVersion(), name: app.getName(), appPath: app.getAppPath() };
   try {

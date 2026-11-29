@@ -2,7 +2,7 @@
   "agent": "c6",
   "ready_for_run": true,
   "branch": "feat/coredevice-shim-2026-11",
-  "env_flags": ["MACRUN_COREDEVICE_STUB=1"],
+  "env_flags": ["LUMENWING_COREDEVICE_STUB=1"],
   "xpc_services": [
     "com.apple.coredevice.deviced",
     "com.apple.dt.CoreDeviceService",

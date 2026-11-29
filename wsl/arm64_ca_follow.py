@@ -20,7 +20,7 @@ def active_sources(root,proc=Path('/proc')):
             if not any(Path(arg.decode()).name==f'xcode-{folder.name}.json' for arg in command if arg):continue
             try:environment=(proc/str(pid)/'environ').read_bytes().split(b'\0')
             except FileNotFoundError:environment=[]
-            extra=next((item for item in environment if item.startswith(b'MACRUN_EXTRA_ROOT=')),b'')
+            extra=next((item for item in environment if item.startswith(b'LUMENWING_EXTRA_ROOT=')),b'')
             design='Classic UI requested via original Apple feature flags; source-owner opt-in, older style' if b'/classic-design-root' in extra else ''
             result.append(dict(folder=str(folder.resolve()),pid=pid,run=folder.name,source_pause=source_pause(folder),design_note=design))
         except (FileNotFoundError,ProcessLookupError,json.JSONDecodeError,KeyError,UnicodeDecodeError):continue
@@ -78,7 +78,7 @@ def active_peer_clients(path,proc=Path('/proc')):
 
 def main():
     # Measured, render-ab, r71's real commits: one pass 1.26 s against two passes 2.69 s a commit, with every frame the same but the spinner's animation cell; whole mapping 1.18 s and a first big commit of 5.3 s against 8.3 s. The tree dump made no difference.
-    os.environ.setdefault('MACRUN_CACHE_MAP_WHOLE','1')
+    os.environ.setdefault('LUMENWING_CACHE_MAP_WHOLE','1')
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--live-root',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
     p.add_argument('--frames-dir',type=Path);p.add_argument('--wall-seconds',type=int,default=28800);p.add_argument('--poll-seconds',type=float,default=3)
     p.add_argument('--context',type=int,default=1);p.add_argument('--width',type=int,default=480);p.add_argument('--height',type=int,default=628)

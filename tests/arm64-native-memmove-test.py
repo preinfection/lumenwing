@@ -15,7 +15,7 @@ class Memmove(unittest.TestCase):
         machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
         machine.mmio_map(0x10000,0x1000,lambda *args:0,None,None,None)
         with self.assertRaisesRegex(ValueError,'RAM-only'):
-            NativeMemmove(machine,os.environ['MACRUN_NATIVE_MEMMOVE'],0x1000)
+            NativeMemmove(machine,os.environ['LUMENWING_NATIVE_MEMMOVE'],0x1000)
 
     def test_overlaps_page_edges_and_guarded_fallback(self):
         machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
@@ -23,7 +23,7 @@ class Memmove(unittest.TestCase):
         machine.mem_write(0x1000,struct.pack('<II',0xd2800029,0xd65f03c0)) # mov x9,#1; ret
         machine.mem_protect(0x1000,0x1000,5)
         machine.mem_map(0x4000,0x8000,3)
-        helper=NativeMemmove(machine,os.environ['MACRUN_NATIVE_MEMMOVE'],0x1000,minimum_bytes=0)
+        helper=NativeMemmove(machine,os.environ['LUMENWING_NATIVE_MEMMOVE'],0x1000,minimum_bytes=0)
         rng=random.Random(923)
         def invoke(dst,src,length):
             for reg,value in [(r.UC_ARM64_REG_X0,dst),(r.UC_ARM64_REG_X1,src),(r.UC_ARM64_REG_X2,length),

@@ -10,30 +10,30 @@ from pathlib import Path
 repo = Path("/mnt/c/Users/ekfb2/projects/macrun")
 tools = Path("/root/macrun-tools")
 run = Path(tempfile.mkdtemp(prefix="macrun-xcode-scroll-trace-", dir="/root/macrun-prof"))
-warmup = int(os.environ.get("MACRUN_SCROLL_WARMUP", "0"))
-drag = os.environ.get("MACRUN_SCROLL_DRAG") == "1"
-legacy = os.environ.get("MACRUN_SCROLL_LEGACY") == "1"
-positive = os.environ.get("MACRUN_SCROLL_POSITIVE") == "1"
-trace_input = os.environ.get("MACRUN_SCROLL_TRACE", "1") != "0"
-input_rate = float(os.environ.get("MACRUN_SCROLL_RATE", "12.5"))
-event_count = int(os.environ.get("MACRUN_SCROLL_EVENTS", "120"))
+warmup = int(os.environ.get("LUMENWING_SCROLL_WARMUP", "0"))
+drag = os.environ.get("LUMENWING_SCROLL_DRAG") == "1"
+legacy = os.environ.get("LUMENWING_SCROLL_LEGACY") == "1"
+positive = os.environ.get("LUMENWING_SCROLL_POSITIVE") == "1"
+trace_input = os.environ.get("LUMENWING_SCROLL_TRACE", "1") != "0"
+input_rate = float(os.environ.get("LUMENWING_SCROLL_RATE", "12.5"))
+event_count = int(os.environ.get("LUMENWING_SCROLL_EVENTS", "120"))
 print(run, flush=True)
 for name in ("input", "live"):
     (run / name).mkdir()
 env = dict(os.environ)
-for key in ("MACRUN_EXTRA_ROOT", "MACRUN_CHECKPOINT", "MACRUN_WRITABLE_ROOT_SHARED",
-            "MACRUN_SCOUT", "MACRUN_GUEST_ARGS"):
+for key in ("LUMENWING_EXTRA_ROOT", "LUMENWING_CHECKPOINT", "LUMENWING_WRITABLE_ROOT_SHARED",
+            "LUMENWING_SCOUT", "LUMENWING_GUEST_ARGS"):
     env.pop(key, None)
-env.update(MACRUN_WRITABLE_ROOT=str(run / "home"), MACRUN_CA_CAPTURE_DIR=str(run / "capture"),
-           MACRUN_LIVE_DIR=str(run / "live"), MACRUN_PROGRESS="1", MACRUN_INPUT_DIR=str(run / "input"))
-if os.environ.get("MACRUN_TRACK_SHARED_CA") == "1":
-    env["MACRUN_TRACK_SHARED_CA"] = "1"
-if os.environ.get("MACRUN_SLICE_NS"):
-    env["MACRUN_SLICE_NS"] = os.environ["MACRUN_SLICE_NS"]
+env.update(LUMENWING_WRITABLE_ROOT=str(run / "home"), LUMENWING_CA_CAPTURE_DIR=str(run / "capture"),
+           LUMENWING_LIVE_DIR=str(run / "live"), LUMENWING_PROGRESS="1", LUMENWING_INPUT_DIR=str(run / "input"))
+if os.environ.get("LUMENWING_TRACK_SHARED_CA") == "1":
+    env["LUMENWING_TRACK_SHARED_CA"] = "1"
+if os.environ.get("LUMENWING_SLICE_NS"):
+    env["LUMENWING_SLICE_NS"] = os.environ["LUMENWING_SLICE_NS"]
 if legacy:
-    env["MACRUN_GUEST_ARGS"] = "-NSScrollViewUseLegacyScrolling YES"
-if os.environ.get("MACRUN_SCROLL_IMMEDIATE") == "1":
-    env["MACRUN_GUEST_ARGS"] = env.get("MACRUN_GUEST_ARGS", "") + " -NSScrollAnimationEnabled NO"
+    env["LUMENWING_GUEST_ARGS"] = "-NSScrollViewUseLegacyScrolling YES"
+if os.environ.get("LUMENWING_SCROLL_IMMEDIATE") == "1":
+    env["LUMENWING_GUEST_ARGS"] = env.get("LUMENWING_GUEST_ARGS", "") + " -NSScrollAnimationEnabled NO"
 command = [sys.executable, "-u", str(repo / "wsl/arm64-experiment.py"),
            "/root/macrun-apps/Xcode27_2/Xcode.app/Contents/MacOS/Xcode", "--native-runtime",
            "--host-bridge", "--unsigned-pac", "--memory-mb", "4096", "--wall-seconds", "660",
@@ -106,7 +106,7 @@ with (run / "launch.log").open("w") as log:
         for i in range(36 if positive else event_count):
             send("scroll-wheel", 205, 295, lines=3 if positive else (-3 if i % 48 < 24 else 3))
         (run / "threads-dump-request").touch()
-        time.sleep(float(os.environ.get("MACRUN_SCROLL_SETTLE", "90")))
+        time.sleep(float(os.environ.get("LUMENWING_SCROLL_SETTLE", "90")))
         print("Commits after input", json.loads(header.read_text())["valid_count"], flush=True)
     finally:
         if proc.poll() is None:

@@ -3,7 +3,7 @@
 Replaces main-thread Path.stat / os.path.exists / os.listdir polling in arm64_window_input.py
 with an inotify watcher (pyinotify when installed, otherwise raw libc inotify via ctypes)
 covering:
-  - <MACRUN_INPUT_DIR>/*.json and trace-on
+  - <LUMENWING_INPUT_DIR>/*.json and trace-on
   - <live>/guest-watch.txt and request files (threads-dump-request, watch-on, messages-on,
     watch-at.json, calls-on)
   - <live>/ca-commits/*-commit.json and capture-format.json
@@ -128,9 +128,9 @@ def _load_libc():
 def is_inotify_available():
     """True when Linux inotify (via pyinotify or libc ctypes) is usable and not disabled."""
     if _ENV_DATA is not None:
-        if _ENV_DATA.get(b'MACRUN_DISABLE_INOTIFY') == b'1':
+        if _ENV_DATA.get(b'LUMENWING_DISABLE_INOTIFY') == b'1':
             return False
-    elif os.environ.get('MACRUN_DISABLE_INOTIFY') == '1':
+    elif os.environ.get('LUMENWING_DISABLE_INOTIFY') == '1':
         return False
     if _LIBC_READY is True:
         return True
@@ -393,7 +393,7 @@ class InotifyInputWatcher:
         return self._apply_v9fs_snapshot_locked(snapshot, input_req)
 
     def _v9fs_relay_loop(self):
-        interval = float(os.environ.get('MACRUN_V9FS_SCAN_SECONDS', '0.006'))
+        interval = float(os.environ.get('LUMENWING_V9FS_SCAN_SECONDS', '0.006'))
         tick = 0
         while not self._closed:
             time.sleep(interval)
@@ -644,15 +644,15 @@ atexit.register(close_all_watchers)
 def poll_input_fast(kernel, deliver_paths, handle_requests):
     """Event-driven replacement for arm64_window_input.poll_input's filesystem polling loop."""
     if _ENV_DATA is not None:
-        raw_folder = _ENV_DATA.get(b'MACRUN_INPUT_DIR')
+        raw_folder = _ENV_DATA.get(b'LUMENWING_INPUT_DIR')
         if not raw_folder:
             return 0
-        raw_commits = _ENV_DATA.get(b'MACRUN_COMMITS_DIR')
+        raw_commits = _ENV_DATA.get(b'LUMENWING_COMMITS_DIR')
     else:
-        raw_folder = os.environ.get('MACRUN_INPUT_DIR')
+        raw_folder = os.environ.get('LUMENWING_INPUT_DIR')
         if not raw_folder:
             return 0
-        raw_commits = os.environ.get('MACRUN_COMMITS_DIR')
+        raw_commits = os.environ.get('LUMENWING_COMMITS_DIR')
 
     kdict = getattr(kernel, '__dict__', None)
     binding = kdict.get('_input_watcher_binding') if kdict is not None else getattr(kernel, '_input_watcher_binding', None)

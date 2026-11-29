@@ -96,7 +96,7 @@ if (!only || only === 'java') {
   fs.writeFileSync(path.join(src, 'demo', 'Hello.java'), `package demo;
 public class Hello {
   public static void main(String[] a) throws Exception {
-    String out = System.getenv("MACRUN_TEST_OUT");
+    String out = System.getenv("LUMENWING_TEST_OUT");
     String s = "{\\"java\\":\\"" + System.getProperty("java.version") + "\\",\\"os\\":\\"" + System.getProperty("os.name") + "\\",\\"opt\\":\\"" + System.getProperty("macrun.opt") + "\\"}";
     java.nio.file.Files.writeString(java.nio.file.Path.of(out), s);
   }
@@ -118,7 +118,7 @@ if (!only || only === 'python') {
   fs.mkdirSync(path.join(R, 'lib', 'python3.11'), { recursive: true });
   fs.mkdirSync(path.join(C, 'MacOS'), { recursive: true });
   fs.writeFileSync(path.join(R, '__boot__.py'), `def _run():\n    global __file__\n    import os, site\n    sys.frozen = 'macosx_app'\n    base = os.environ['RESOURCEPATH']\n    argv0 = os.path.basename(os.environ['ARGVZERO'])\n    script = SCRIPT_MAP.get(argv0, DEFAULT_SCRIPT)\nDEFAULT_SCRIPT='hello.py'\nSCRIPT_MAP={}\n_run()\n`);
-  fs.writeFileSync(path.join(R, 'hello.py'), `import os, sys, json\nimport helperlib\njson.dump({"py": "%d.%d" % sys.version_info[:2], "res": bool(os.environ.get("RESOURCEPATH")), "helper": helperlib.VALUE}, open(os.environ["MACRUN_TEST_OUT"], "w"))\n`);
+  fs.writeFileSync(path.join(R, 'hello.py'), `import os, sys, json\nimport helperlib\njson.dump({"py": "%d.%d" % sys.version_info[:2], "res": bool(os.environ.get("RESOURCEPATH")), "helper": helperlib.VALUE}, open(os.environ["LUMENWING_TEST_OUT"], "w"))\n`);
   const sp = path.join(R, 'lib', 'python3.11', 'site-packages');
   fs.mkdirSync(sp, { recursive: true });
   fs.writeFileSync(path.join(sp, 'helperlib.py'), 'VALUE = 7\n');
@@ -133,7 +133,7 @@ if (!only || only === 'script') {
   const C = path.join(app, 'Contents');
   fs.mkdirSync(path.join(C, 'MacOS'), { recursive: true });
   fs.mkdirSync(path.join(C, 'Resources'), { recursive: true });
-  fs.writeFileSync(path.join(C, 'MacOS', 'Hello Script'), '#!/bin/bash\n# Platypus-style launcher\necho "{\\"shell\\":\\"$(uname -s)\\"}" > "$MACRUN_TEST_OUT_WSL"\n');
+  fs.writeFileSync(path.join(C, 'MacOS', 'Hello Script'), '#!/bin/bash\n# Platypus-style launcher\necho "{\\"shell\\":\\"$(uname -s)\\"}" > "$LUMENWING_TEST_OUT_WSL"\n');
   fs.writeFileSync(path.join(C, 'Info.plist'), plist({ CFBundleName: 'Hello Script', CFBundleExecutable: 'Hello Script', CFBundleIdentifier: 'com.example.helloscript' }));
   zipApp(app, 'hello-script.zip');
 }
@@ -174,7 +174,7 @@ if (!only || only === 'love') {
   fs.mkdirSync(game, { recursive: true });
   fs.writeFileSync(path.join(game, 'main.lua'), `function love.load()
   local major, minor = love.getVersion()
-  local f = io.open(os.getenv("MACRUN_TEST_OUT"), "w")
+  local f = io.open(os.getenv("LUMENWING_TEST_OUT"), "w")
   f:write(string.format('{"love":"%d.%d","os":"%s"}', major, minor, love.system.getOS()))
   f:close()
   love.event.quit()
@@ -199,7 +199,7 @@ if (!only || only === 'nwjs') {
   fs.writeFileSync(path.join(nw, 'package.json'), JSON.stringify({ name: 'hello-nw', main: 'index.html', window: { show: false } }));
   fs.writeFileSync(path.join(nw, 'index.html'), `<!doctype html><title>hello nw</title><script>
 const fs = require('fs');
-fs.writeFileSync(process.env.MACRUN_TEST_OUT, JSON.stringify({ platform: process.platform, nw: process.versions.nw }));
+fs.writeFileSync(process.env.LUMENWING_TEST_OUT, JSON.stringify({ platform: process.platform, nw: process.versions.nw }));
 nw.App.quit();
 </script>`);
   const info = path.join(app, 'Contents', 'Info.plist');

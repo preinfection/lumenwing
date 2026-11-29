@@ -48,7 +48,7 @@ class Image:
             if length>4*1024*1024*1024: raise ValueError(f'Image exceeds file budget: {self.path}')
             self._mapped_file=mmap.mmap(file.fileno(),0,access=mmap.ACCESS_READ)
             self.data=memoryview(self._mapped_file)[base:base+length]
-            self.file_path=str(self.path);self.file_base=base # For the pager's MACRUN_SEGMENT_MAP.
+            self.file_path=str(self.path);self.file_base=base # For the pager's LUMENWING_SEGMENT_MAP.
         if bytes(self.data[:4])!=b'\xcf\xfa\xed\xfe': raise ValueError('Only little-endian ARM64 Mach-O is implemented')
         self.segments=[]; self.sections=[]; self.exports={}; self.named_reexports={}; self.reexport_ordinals=[]; self.export_trie=None
         self.fixups=(0,)*10; self.chains=None; self.routines=0; self.uuid=None; self.uuid_source=None; export_info=None; ordinal=0

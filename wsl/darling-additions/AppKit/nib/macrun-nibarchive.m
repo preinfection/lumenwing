@@ -50,10 +50,10 @@ typedef struct {
 
 static NSString *const kNibEmptyKey = @"UINibEncoderEmptyKey";
 
-/* diagnostics: MACRUN_NIB_LOG=1 -> /tmp/macrun-nib.log (Linux /tmp); NSLog
+/* diagnostics: LUMENWING_NIB_LOG=1 -> /tmp/macrun-nib.log (Linux /tmp); NSLog
    output isn't reliably visible once an app runs under Darling */
 static void nibLog(NSString *format, ...) {
-    if (getenv("MACRUN_NIB_LOG") == NULL)
+    if (getenv("LUMENWING_NIB_LOG") == NULL)
         return;
     va_list ap;
     va_start(ap, format);

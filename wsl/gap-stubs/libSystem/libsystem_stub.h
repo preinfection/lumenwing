@@ -1,5 +1,5 @@
-#ifndef MACRUN_LIBSYSTEM_STUB_H
-#define MACRUN_LIBSYSTEM_STUB_H
+#ifndef LUMENWING_LIBSYSTEM_STUB_H
+#define LUMENWING_LIBSYSTEM_STUB_H
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -166,4 +166,4 @@ typedef struct sl_os_unfair_recursive_lock_s {
 }
 #endif
 
-#endif /* MACRUN_LIBSYSTEM_STUB_H */
+#endif /* LUMENWING_LIBSYSTEM_STUB_H */

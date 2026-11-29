@@ -25,7 +25,7 @@ class NativeQuantum:
                            countdown=1)
         self.handle = c.c_size_t()
         self.configure = None
-        if hasattr(uclib,'uc_macrun_set_quantum') and os.environ.get('MACRUN_QUANTUM_FORCE_HOOK')!='1':
+        if hasattr(uclib,'uc_macrun_set_quantum') and os.environ.get('LUMENWING_QUANTUM_FORCE_HOOK')!='1':
             self.configure = uclib.uc_macrun_set_quantum
             self.configure.argtypes = [c.c_void_p,c.c_void_p,c.c_void_p]
             self.configure.restype = c.c_int

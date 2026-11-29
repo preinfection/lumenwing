@@ -152,21 +152,21 @@ def _run_experiment_subprocess(
     env = dict(os.environ)
     env['PYTHONPATH'] = f'/root/macrun-tools/arm64-deps:{WSL_DIR}'
     if tc_enabled:
-        env['MACRUN_TC_CACHE'] = '1'
+        env['LUMENWING_TC_CACHE'] = '1'
     else:
-        env.pop('MACRUN_TC_CACHE', None)
+        env.pop('LUMENWING_TC_CACHE', None)
     if cache_dir is not None:
-        env['MACRUN_TC_DIR'] = str(cache_dir)
+        env['LUMENWING_TC_DIR'] = str(cache_dir)
     else:
-        env.pop('MACRUN_TC_DIR', None)
+        env.pop('LUMENWING_TC_DIR', None)
     if fast_memory:
-        env['MACRUN_FAST_MEMORY'] = '1'
+        env['LUMENWING_FAST_MEMORY'] = '1'
     else:
-        env.pop('MACRUN_FAST_MEMORY', None)
+        env.pop('LUMENWING_FAST_MEMORY', None)
     if guest_args:
-        env['MACRUN_GUEST_ARGS'] = guest_args
+        env['LUMENWING_GUEST_ARGS'] = guest_args
     else:
-        env.pop('MACRUN_GUEST_ARGS', None)
+        env.pop('LUMENWING_GUEST_ARGS', None)
 
     cmd = [
         sys.executable,
@@ -361,8 +361,8 @@ class TranslationCacheTests(unittest.TestCase):
             cache_dir = Path(tmp)
 
             def run_once(hook_callee: bool = False):
-                old_fm = os.environ.get('MACRUN_FAST_MEMORY')
-                os.environ['MACRUN_FAST_MEMORY'] = '1'
+                old_fm = os.environ.get('LUMENWING_FAST_MEMORY')
+                os.environ['LUMENWING_FAST_MEMORY'] = '1'
                 try:
                     u = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
                     u.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
@@ -410,9 +410,9 @@ class TranslationCacheTests(unittest.TestCase):
                     return x0, fault_pcs, hook_hits, st
                 finally:
                     if old_fm is None:
-                        os.environ.pop('MACRUN_FAST_MEMORY', None)
+                        os.environ.pop('LUMENWING_FAST_MEMORY', None)
                     else:
-                        os.environ['MACRUN_FAST_MEMORY'] = old_fm
+                        os.environ['LUMENWING_FAST_MEMORY'] = old_fm
 
             # 1. Cold run: populates cache
             x0_cold, pcs_cold, _, st_cold = run_once(hook_callee=False)

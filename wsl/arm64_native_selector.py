@@ -1,4 +1,4 @@
-"""Opt-in (MACRUN_NATIVE_SELECTOR=1): _dyld_get_objc_selector answered inside the emulator library.
+"""Opt-in (LUMENWING_NATIVE_SELECTOR=1): _dyld_get_objc_selector answered inside the emulator library.
 
 Only the Dynarmic-backed libunicorn (wsl/dynarmic_unicorn) exports uc_macrun_set_selector; with any other library this
 is a no-op. The library walks the shared cache's own selector perfect-hash table exactly as dyld_cache.objc_selector does
@@ -9,7 +9,7 @@ import struct
 
 
 def install(bridge):
-    if os.environ.get('MACRUN_NATIVE_SELECTOR') != '1': return False
+    if os.environ.get('LUMENWING_NATIVE_SELECTOR') != '1': return False
     from unicorn.unicorn_py3.unicorn import uclib
     configure = getattr(uclib, 'uc_macrun_set_selector', None)
     cache = getattr(bridge, 'cache', None)
@@ -18,7 +18,7 @@ def install(bridge):
     # Every entry the guest may call, cache-image bindings and macrun's own bridge stubs alike: each is a plain
     # function entry with the name in x0 that returns to lr.
     calls = [address for address, name in bridge.calls.items() if name == '__dyld_get_objc_selector']
-    if os.environ.get('MACRUN_NATIVE_SELECTOR_DEBUG'):
+    if os.environ.get('LUMENWING_NATIVE_SELECTOR_DEBUG'):
         import sys; print(f'native selector: table={table} calls={[hex(a) for a in calls]}', file=sys.stderr, flush=True)
     if not table or not calls: return False
     configure.argtypes = [c.c_void_p, c.c_uint64, c.c_uint64, c.c_uint32]; configure.restype = c.c_int

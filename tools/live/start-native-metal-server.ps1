@@ -12,7 +12,7 @@ $taskArgs=@('C:/Users/ekfb2/projects/macrun/windows/native_metal_server.py',
     '--host','172.17.80.1',
     '--dll-directory','C:/Users/ekfb2/.rustup/toolchains/1.98.1-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin',
     '--dll-directory','C:/Users/ekfb2/.rustup/toolchains/1.98.1-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained')
-$env:MACRUN_METAL_WORKER='1'
+$env:LUMENWING_METAL_WORKER='1'
 if($Profile){$taskArgs+=@('--timings',(Join-Path $taskRoot "outputs/$SessionName-native-operation-timings.json"))}
 if($BinaryQueue){$taskArgs+=@('--native-dispatch-library',(Join-Path $PSScriptRoot 'macrun_native_metal_dispatch.dll'))}
 if($GpuPresentation){$taskArgs+='--gpu-presentation'}

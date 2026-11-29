@@ -1292,7 +1292,7 @@ class WindowServer:
             if ident!=self.DISPLAY['id']:raise ValueError(f'Refresh timing requested for unknown display {ident}')
             if not hasattr(self,'refresh_timing_memory'):
                 self.refresh_timing_memory=self.new_memory(144,f'display {ident} refresh timing; no vblank samples',1)
-                if os.environ.get('MACRUN_NOMINAL_REFRESH_PAGE')=='1' and os.environ.get('MACRUN_HOST_VBLANK_PAGE')!='1':
+                if os.environ.get('LUMENWING_NOMINAL_REFRESH_PAGE')=='1' and os.environ.get('LUMENWING_HOST_VBLANK_PAGE')!='1':
                     # Opt-in: the page carries the same nominal fixed-rate timing the 33023 fallback below returns
                     # (phase 0, period from the advertised mode), so QuartzCore reads it from shared memory instead
                     # of asking this server several times a frame. No hardware vblank sample is claimed.
@@ -1301,7 +1301,7 @@ class WindowServer:
                     if region is not None:
                         region.region[:144]=fixed_rate_page(dict(phase=0,period=round(1_000_000_000/self.DISPLAY['refresh'])))
                         self.kernel.record(dict(kind='display',action='nominal-refresh-page',display=ident,period=round(1_000_000_000/self.DISPLAY['refresh'])))
-            if os.environ.get('MACRUN_HOST_VBLANK_PAGE')=='1':
+            if os.environ.get('LUMENWING_HOST_VBLANK_PAGE')=='1':
                 from arm64_display_timing import poll_refresh_page
                 poll_refresh_page(self.kernel,force=True)
             self.kernel.record(dict(kind='display',action='refresh-timing-memory',display=ident,valid=getattr(self,'host_refresh_identity',None) is not None))
@@ -1322,7 +1322,7 @@ class WindowServer:
             refresh=self.DISPLAY['refresh']
             if refresh<=0:raise ValueError('Software display has no nominal refresh interval')
             phase=0;period=round(1_000_000_000/refresh)
-            timing_path=os.environ.get('MACRUN_HOST_VBLANK_FILE')
+            timing_path=os.environ.get('LUMENWING_HOST_VBLANK_FILE')
             if timing_path:
                 from arm64_display_timing import host_timing
                 observed=host_timing(timing_path)

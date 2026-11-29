@@ -40,11 +40,11 @@ class NativeSetters:
         self.state.pc,self.state.nzcv=r.UC_ARM64_REG_PC,r.UC_ARM64_REG_NZCV
         self.state.resources,self.state.operations=self.resources,self.operations
         self.state.resource_count,self.state.operation_count=len(self.resources),len(self.operations)
-        if self.abi>=5 and os.environ.get('MACRUN_METAL_SPARSE_STAGE')=='1' and remote_queue is not None and getattr(remote_queue,'stage_buffer',None) is not None:
+        if self.abi>=5 and os.environ.get('LUMENWING_METAL_SPARSE_STAGE')=='1' and remote_queue is not None and getattr(remote_queue,'stage_buffer',None) is not None:
             self.state.stage_buffer=c.cast(remote_queue.stage_buffer,c.c_void_p).value
-        # ABI 6 + MACRUN_METAL_MIRROR_DIRTY=1 + an emulator exporting it (wsl/dynarmic_unicorn): copy only changed mirror pages.
+        # ABI 6 + LUMENWING_METAL_MIRROR_DIRTY=1 + an emulator exporting it (wsl/dynarmic_unicorn): copy only changed mirror pages.
         self.dirty_mirrors=None
-        if self.abi>=6 and os.environ.get('MACRUN_METAL_MIRROR_DIRTY')=='1' and getattr(uclib,'uc_macrun_mirror_sync',None) is not None:
+        if self.abi>=6 and os.environ.get('LUMENWING_METAL_MIRROR_DIRTY')=='1' and getattr(uclib,'uc_macrun_mirror_sync',None) is not None:
             self.state.mirror_sync=c.cast(uclib.uc_macrun_mirror_sync,c.c_void_p).value
             self.dirty_mirrors=uclib
             uclib.uc_macrun_watch_mirror.argtypes=[c.c_void_p,c.c_uint64,c.c_size_t,c.c_void_p]
@@ -58,7 +58,7 @@ class NativeSetters:
         if remote_queue is not None:
             by_name.update(_xm2v_render_encoder_set_vertex_texture=15,
                            _xm2v_render_encoder_set_fragment_texture=16)
-        selected=os.environ.get('MACRUN_METAL_NATIVE_OPERATIONS')
+        selected=os.environ.get('LUMENWING_METAL_NATIVE_OPERATIONS')
         if selected is not None:
             wanted=set(selected.split(',')) if selected else set()
             unknown=wanted-by_name.keys()

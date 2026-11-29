@@ -41,7 +41,7 @@ str q0,[x9,#16]
 ret
 ''')
     def machine(self,enabled,code=None,seed=0):
-        with patch.dict(os.environ,MACRUN_TCG_FORWARD_TRACE=str(int(enabled))):u=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
+        with patch.dict(os.environ,LUMENWING_TCG_FORWARD_TRACE=str(int(enabled))):u=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
         u.ctl_set_page_size(4096);u.mem_map(0x10000,4096);u.mem_write(0x10000,code or self.code);u.mem_map(0x20000,4096)
         rng=random.Random(seed)
         for reg in REGS:u.reg_write(reg,rng.getrandbits(128) if reg in REGS[-32:] else rng.getrandbits(64))

@@ -21,7 +21,7 @@ class ImagePager:
     LARGE_REGION=1024*1024
     def __init__(self,machine,budget):
         self.machine=machine; self.budget=budget; self.ranges=[]; self.starts=[]; self.pages={}; self.mapped_bytes=0; self.error=None
-        self.whole_segments=os.environ.get('MACRUN_SEGMENT_MAP')=='1'
+        self.whole_segments=os.environ.get('LUMENWING_SEGMENT_MAP')=='1'
         self.hook=machine.hook_add(UC_HOOK_MEM_UNMAPPED,self.fault)
     def register(self,image):
         for vm,size,offset,length,protection in image.segments:
@@ -47,7 +47,7 @@ class ImagePager:
                 self.map_page(region,base)
             current=base+self.PAGE
     def map_segment(self,region):
-        """One region for a whole segment, over a private map of its own file: pages nobody touches cost no memory, and a write stays in this process. Each extra Unicorn region slows every later map. Opt-in, MACRUN_SEGMENT_MAP. True when mapped; False when this image has no file to map, and the chunks below serve it."""
+        """One region for a whole segment, over a private map of its own file: pages nobody touches cost no memory, and a write stays in this process. Each extra Unicorn region slows every later map. Opt-in, LUMENWING_SEGMENT_MAP. True when mapped; False when this image has no file to map, and the chunks below serve it."""
         path=getattr(region.image,'file_path',None)
         if path is None or (getattr(region.image,'file_base',0)+region.offset)%self.PAGE:return False
         import ctypes,mmap,os

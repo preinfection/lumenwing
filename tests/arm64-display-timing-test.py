@@ -61,7 +61,7 @@ class TimingTests(unittest.TestCase):
         kernel=SimpleNamespace(launchd=SimpleNamespace(windowserver=server),
                                ports={99:dict(region=region,protection=1)},record=lambda item:None)
         observed=dict(phase=1234,period=16666667,sequence=20,windows_pid=77)
-        with patch.dict(os.environ,{'MACRUN_HOST_VBLANK_PAGE':'1','MACRUN_HOST_VBLANK_FILE':'observed.json'}):
+        with patch.dict(os.environ,{'LUMENWING_HOST_VBLANK_PAGE':'1','LUMENWING_HOST_VBLANK_FILE':'observed.json'}):
             with patch.object(timing,'host_timing',return_value=observed):
                 timing.poll_refresh_page(kernel,force=True)
                 self.assertEqual(region.region[136],1)

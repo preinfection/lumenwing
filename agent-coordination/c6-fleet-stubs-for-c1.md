@@ -3,7 +3,7 @@
 > Note: Overnight dispatcher routed `030-c1-critical-path.md` to `c6` while `c1` is actively working (`idle=0.2m` in `status.md`). Per `_ownership.md` Rule 1 & Rule 5, `c6` did **not** launch a duplicate `r92` or touch `c1`'s WindowServer/bridge files. Instead, all four `c6` branches relevant to opening the Workspace window (`Assets.xcassets` thumbnails, Toolbar device picker, Signing inspector, and SwiftUI/IDEKit ARC) are verified, clean from `master`, and ready for `c1` to cherry-pick/merge:
 
 1. **`feat/coredevice-shim-2026-11`** (`1,498` LOC — `19/19` tests passing)
-   - Populates the Workspace Toolbar connected-devices picker with a physical **iPhone 16 Pro (iOS 27.0)** and registers `com.apple.coredevice.deviced`, `com.apple.dt.CoreDeviceService`, `com.apple.CoreDevice.CoreDeviceService`, and `com.apple.usbmuxd` on `arm64_launchd.Launchd` via `arm64_xpc_peer.XPCPeerListener` (`MACRUN_COREDEVICE_STUB=1`).
+   - Populates the Workspace Toolbar connected-devices picker with a physical **iPhone 16 Pro (iOS 27.0)** and registers `com.apple.coredevice.deviced`, `com.apple.dt.CoreDeviceService`, `com.apple.CoreDevice.CoreDeviceService`, and `com.apple.usbmuxd` on `arm64_launchd.Launchd` via `arm64_xpc_peer.XPCPeerListener` (`LUMENWING_COREDEVICE_STUB=1`).
    - See `agent-coordination/c6-ready-coredevice.json`.
 
 2. **`feat/gap-imageio-2026-11`** (`3,120` LOC — `181/181` symbols, `make test` `PASS`)

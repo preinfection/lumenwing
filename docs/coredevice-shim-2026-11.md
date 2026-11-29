@@ -6,8 +6,8 @@ Xcode 27.2 queries Apple's CoreDevice subsystem (`CoreDevice.framework`, `DVTCor
 
 This branch implements:
 1. **`wsl/coredevice_shim.py`** — `DeviceToken`, `LocalDevice`, `RemoteDevice`, `DeviceHubClient`, and `DVTCoreDeviceServicesClient` covering **52 Objective-C / DVT selectors** (`OBJC_SELECTOR_MAP`) and exposing a connected, paired, trusted physical **iPhone 16 Pro** running **iOS 27.0 (`24A335`)**.
-2. **`wsl/xpc_hub_stub.py`** — `CoreDeviceXPCService` and `CoreDeviceXPCHub` serving `com.apple.coredevice.deviced`, `com.apple.dt.CoreDeviceService`, `com.apple.CoreDevice.CoreDeviceService`, and `com.apple.usbmuxd` both in pure Python and over `macrun`'s live Mach/XPC v5 binary wire protocol (`arm64_xpc_peer.XPCPeerListener` + `arm64_launchd.Launchd` auto-registration without modifying `wsl/arm64_launchd.py`).
-3. **`wsl/stub_flags.py`** — sets `MACRUN_COREDEVICE_STUB = 1` (overrideable via `MACRUN_COREDEVICE_STUB=0` in the environment).
+2. **`wsl/xpc_hub_stub.py`** — `CoreDeviceXPCService` and `CoreDeviceXPCHub` serving `com.apple.coredevice.deviced`, `com.apple.dt.CoreDeviceService`, `com.apple.CoreDevice.CoreDeviceService`, and `com.apple.usbmuxd` both in pure Python and over `Lumenwing`'s live Mach/XPC v5 binary wire protocol (`arm64_xpc_peer.XPCPeerListener` + `arm64_launchd.Launchd` auto-registration without modifying `wsl/arm64_launchd.py`).
+3. **`wsl/stub_flags.py`** — sets `LUMENWING_COREDEVICE_STUB = 1` (overrideable via `LUMENWING_COREDEVICE_STUB=0` in the environment).
 4. **`wsl/arm64_thunks_init.py`** — one-line auto-registration import (`import coredevice_shim`).
 
 ## Mock Physical Device Fixture

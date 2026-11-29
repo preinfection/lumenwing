@@ -4,7 +4,7 @@ Self-contained C11 implementation providing **100% standalone coverage** (`48/48
 
 ## Implemented Subsystems
 
-- **Diagnostic Call Logger:** Atomic call counter (`ASAdditionsGetLoggedCallCount`) and optional `MACRUN_AS_LOG=1` stderr tracing.
+- **Diagnostic Call Logger:** Atomic call counter (`ASAdditionsGetLoggedCallCount`) and optional `LUMENWING_AS_LOG=1` stderr tracing.
 - **`AXValue` Typed Boxing:** Deep-copied `CGPoint`, `CGSize`, `CGRect`, `CFRange`, and `AXError` value containers with strict `AXValueType` checking.
 - **`AXUIElement` Accessibility Tree, Hit-Testing & Remote Tokens:** System-wide, application, and child elements, multi-attribute & parameterized queries, recursive `AXUIElementCopyHierarchy` snapshots, spatial `_AXUIElementCopyElementAtPositionIncludeIgnored` hit-testing, and `_AXUIElementRemoteTokenCreate` / `_AXUIElementCreateWithRemoteToken` serialization.
 - **`AXObserver` Notification Dispatch & `_AXInterface` Display Preferences:** Thread-safe observer subscriptions, duplicate-registration guards, `AXNotifyElement` live callback delivery, and contrast/motion/transparency/color-differentiation state flags & notification constants.

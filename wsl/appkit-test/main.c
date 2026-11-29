@@ -21,15 +21,15 @@ typedef signed char (*msg_bool)(id, SEL);
 #define SEL_(n) sel_registerName(n)
 
 int main(void) {
-  fprintf(stderr, "MACRUN_APPKIT_START\n"); fflush(stderr);
+  fprintf(stderr, "LUMENWING_APPKIT_START\n"); fflush(stderr);
   if (!dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_NOW)) {
-    fprintf(stderr, "MACRUN_APPKIT_NO_APPKIT %s\n", dlerror()); return 2;
+    fprintf(stderr, "LUMENWING_APPKIT_NO_APPKIT %s\n", dlerror()); return 2;
   }
-  fprintf(stderr, "MACRUN_APPKIT_LOADED\n"); fflush(stderr);
+  fprintf(stderr, "LUMENWING_APPKIT_LOADED\n"); fflush(stderr);
   id pool = ((msg_id)objc_msgSend)(((msg_id)objc_msgSend)(CLS("NSAutoreleasePool"), SEL_("alloc")), SEL_("init"));
   id app = ((msg_id)objc_msgSend)(CLS("NSApplication"), SEL_("sharedApplication"));
   ((msg_id_l)objc_msgSend)(app, SEL_("setActivationPolicy:"), 0);
-  fprintf(stderr, "MACRUN_APPKIT_APP %p\n", (void *)app); fflush(stderr);
+  fprintf(stderr, "LUMENWING_APPKIT_APP %p\n", (void *)app); fflush(stderr);
 
   Rect frame = { 200, 200, 480, 220 };
   id win = ((msg_init_win)objc_msgSend)(((msg_id)objc_msgSend)(CLS("NSWindow"), SEL_("alloc")),
@@ -52,7 +52,7 @@ int main(void) {
 
   ((msg_id_id)objc_msgSend)(win, SEL_("makeKeyAndOrderFront:"), (id)0);
   ((msg_id_b)objc_msgSend)(app, SEL_("activateIgnoringOtherApps:"), 1);
-  fprintf(stderr, "MACRUN_APPKIT_WINDOW_SHOWN visible=%d\n", (int)((msg_bool)objc_msgSend)(win, SEL_("isVisible"))); fflush(stderr);
+  fprintf(stderr, "LUMENWING_APPKIT_WINDOW_SHOWN visible=%d\n", (int)((msg_bool)objc_msgSend)(win, SEL_("isVisible"))); fflush(stderr);
 
   ((msg_id)objc_msgSend)(app, SEL_("run"));
   (void)pool;

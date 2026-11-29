@@ -11,7 +11,7 @@ static _Atomic int g_log_state = -1; /* -1 = uninit, 0 = off, 1 = on */
 bool CGStubIsLoggingEnabled(void) {
     int st = atomic_load_explicit(&g_log_state, memory_order_relaxed);
     if (st < 0) {
-        const char *env = getenv("MACRUN_CG_LOG");
+        const char *env = getenv("LUMENWING_CG_LOG");
         st = (env && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&g_log_state, st, memory_order_relaxed);
     }

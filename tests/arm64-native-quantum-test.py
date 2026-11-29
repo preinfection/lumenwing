@@ -7,9 +7,9 @@ from unicorn import arm64_const as r
 from arm64_runner import Runner
 from arm64_native_quantum import NativeQuantum
 
-library=os.environ['MACRUN_NATIVE_QUANTUM']
-quantum_ns=int(os.environ.get('MACRUN_QUANTUM_TEST_NS','20000'))
-stress_context=os.environ.get('MACRUN_QUANTUM_TEST_CONTEXT','1')=='1'
+library=os.environ['LUMENWING_NATIVE_QUANTUM']
+quantum_ns=int(os.environ.get('LUMENWING_QUANTUM_TEST_NS','20000'))
+stress_context=os.environ.get('LUMENWING_QUANTUM_TEST_CONTEXT','1')=='1'
 code=struct.pack('<7I',0xf9400129,0x8b090000,0xca000021,0x4ee18400,
                  0xf1000442,0x54ffff61,0xd65f03c0)
 registers=[getattr(r,'UC_ARM64_REG_X'+str(i)) for i in range(29)]+[

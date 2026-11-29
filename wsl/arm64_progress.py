@@ -1,7 +1,7 @@
 """Which Mac function a run is in: an opt-in, read-only report for live runs. Outside samples only show Uc.emu_start.
 
-On with MACRUN_PROGRESS=1 or a file <MACRUN_LIVE_DIR>/progress-on, seen when the first report is due. At most once per INTERVAL, at a trap, where emu_start has returned for its own reasons (a guest spinning with no traps shows a stale report; it is never stopped for one),
-arm64_runner calls report(), which writes <MACRUN_LIVE_DIR>/progress.json whole: time, thread, pc, lr, up to FRAMES guest return addresses, the last WindowServer request and
+On with LUMENWING_PROGRESS=1 or a file <LUMENWING_LIVE_DIR>/progress-on, seen when the first report is due. At most once per INTERVAL, at a trap, where emu_start has returned for its own reasons (a guest spinning with no traps shows a stale report; it is never stopped for one),
+arm64_runner calls report(), which writes <LUMENWING_LIVE_DIR>/progress.json whole: time, thread, pc, lr, up to FRAMES guest return addresses, the last WindowServer request and
 the request count. It reads registers and mapped memory only: no guest write, no paging, no event recorded. A failure here never reaches the run; it is written to progress-error.txt.
 
 Names come from each image's own LC_SYMTAB, the same table work/claude-1/cache-symbols.py reads: the nearest symbol at or below the address, among symbols in executable segments.
@@ -143,7 +143,7 @@ class Reporter:
         self.total_ns+=time.monotonic_ns()-started-spent
 
 def enabled(folder):
-    configured=os.environ.get('MACRUN_PROGRESS','').lower()
+    configured=os.environ.get('LUMENWING_PROGRESS','').lower()
     return configured not in ('','0','false','no','off') or os.path.exists(os.path.join(folder,'progress-on'))
 
 def fail(folder,problem):

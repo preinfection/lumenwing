@@ -45,7 +45,7 @@ class NativeTLV:
         if self.state.cache:self.library.macrun_tlv_release(c.byref(self.state))
 
 def install(bridge,intercept):
-    path=os.environ.get('MACRUN_NATIVE_TLV')
+    path=os.environ.get('LUMENWING_NATIVE_TLV')
     if not path:return set()
     entries=[address for address,name in bridge.calls.items() if name=='__tlv_bootstrap']
     if not 1<=len(entries)<=8:raise ValueError('Native TLV requires bounded owned bootstrap entries')

@@ -23,14 +23,14 @@
     [[self.window contentView] addSubview:label];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
-    fprintf(stderr, "MACRUN_APPKIT_WINDOW_SHOWN visible=%d\n", (int)[self.window isVisible]);
+    fprintf(stderr, "LUMENWING_APPKIT_WINDOW_SHOWN visible=%d\n", (int)[self.window isVisible]);
     fflush(stderr);
 }
 @end
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        fprintf(stderr, "MACRUN_APPKIT_START\n");
+        fprintf(stderr, "LUMENWING_APPKIT_START\n");
         fflush(stderr);
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];

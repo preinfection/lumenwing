@@ -18,17 +18,17 @@
 // be as old as Node 5: strict mode, no destructuring, default or rest params.
 //
 // Environment:
-//   MACRUN_APP_NAME          name used as the default notification title
-//   MACRUN_OSASCRIPT_DRYRUN  1 = print the Windows actions instead of doing them
-//   MACRUN_OSASCRIPT_LOG     file to append each action to (for diagnostics)
-//   MACRUN_OSASCRIPT_SHELL   wsl | bash | cmd  (do shell script; default: auto)
+//   LUMENWING_APP_NAME          name used as the default notification title
+//   LUMENWING_OSASCRIPT_DRYRUN  1 = print the Windows actions instead of doing them
+//   LUMENWING_OSASCRIPT_LOG     file to append each action to (for diagnostics)
+//   LUMENWING_OSASCRIPT_SHELL   wsl | bash | cmd  (do shell script; default: auto)
 
 const cp = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const DRY = !!process.env.MACRUN_OSASCRIPT_DRYRUN;
+const DRY = !!process.env.LUMENWING_OSASCRIPT_DRYRUN;
 const bufFrom = (s, enc) => (Buffer.from && Buffer.from !== Uint8Array.from ? Buffer.from(s, enc) : new Buffer(s, enc));
 const has = (arr, x) => arr.indexOf(x) !== -1;
 
@@ -678,7 +678,7 @@ const mkReal = (v) => (Number.isInteger(v) ? new Real(v) : v);
 /* ----------------------------------------------------------- Windows side */
 
 function logAction(line) {
-  if (process.env.MACRUN_OSASCRIPT_LOG) { try { fs.appendFileSync(process.env.MACRUN_OSASCRIPT_LOG, line + '\n'); } catch (_e) {} }
+  if (process.env.LUMENWING_OSASCRIPT_LOG) { try { fs.appendFileSync(process.env.LUMENWING_OSASCRIPT_LOG, line + '\n'); } catch (_e) {} }
   if (DRY) process.stderr.write(`[dry] ${line}\n`);
 }
 
@@ -707,10 +707,10 @@ function Await($op, [Type]$type) { $t = $asTask.MakeGenericMethod($type).Invoke(
 $null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
 $mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
 $s = $null
-foreach ($x in $mgr.GetSessions()) { if ($x.SourceAppUserModelId -match $env:MACRUN_MEDIA_APP) { $s = $x; break } }
+foreach ($x in $mgr.GetSessions()) { if ($x.SourceAppUserModelId -match $env:LUMENWING_MEDIA_APP) { $s = $x; break } }
 if (-not $s) { 'NOSESSION'; exit 0 }
-$v = $env:MACRUN_MEDIA_VALUE
-switch ($env:MACRUN_MEDIA_ACTION) {
+$v = $env:LUMENWING_MEDIA_VALUE
+switch ($env:LUMENWING_MEDIA_ACTION) {
   'playpause' { $ok = Await ($s.TryTogglePlayPauseAsync()) ([bool]) }
   'play'      { $ok = Await ($s.TryPlayAsync()) ([bool]) }
   'pause'     { $ok = Await ($s.TryPauseAsync()) ([bool]) }
@@ -749,7 +749,7 @@ const appInfo = (name) => APPS[String(name).toLowerCase()] || { exe: [String(nam
 let processCache = null;
 function processList() {
   if (processCache) return processCache;
-  if (DRY && process.env.MACRUN_OSASCRIPT_PROCESSES !== undefined) return (processCache = process.env.MACRUN_OSASCRIPT_PROCESSES.split(',').filter(Boolean));
+  if (DRY && process.env.LUMENWING_OSASCRIPT_PROCESSES !== undefined) return (processCache = process.env.LUMENWING_OSASCRIPT_PROCESSES.split(',').filter(Boolean));
   const r = cp.spawnSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
   const names = {};
   String(r.stdout || '').split(/\r?\n/).forEach((l) => { const m = /^"([^"]+)"/.exec(l); if (m) names[m[1].replace(/\.exe$/i, '')] = true; });
@@ -776,7 +776,7 @@ function media(appName, action, value) {
     if (action === 'info') return { status: 'Paused', shuffle: false, repeat: 'None', position: 12.5, duration: 200, title: 'Dry Run Song', artist: 'Dry Run Artist', album: 'Dry Run Album', albumArtist: '', track: 1, app: 'Spotify.exe' };
     return true;
   }
-  const out = powershell(MEDIA_PS, { env: { MACRUN_MEDIA_APP: info.media || appName, MACRUN_MEDIA_ACTION: action, MACRUN_MEDIA_VALUE: value === undefined ? '' : String(value) } });
+  const out = powershell(MEDIA_PS, { env: { LUMENWING_MEDIA_APP: info.media || appName, LUMENWING_MEDIA_ACTION: action, LUMENWING_MEDIA_VALUE: value === undefined ? '' : String(value) } });
   if (out === 'NOSESSION') {
     // The app is open but hasn't registered with Windows media controls yet
     // (nothing played since it started): fall back to the media keys.
@@ -807,8 +807,8 @@ $id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.
 function dialog(opts) {
   logAction(`dialog ${JSON.stringify(opts)}`);
   if (DRY) {
-    const pick = process.env.MACRUN_OSASCRIPT_DRY_BUTTON || opts.defaultButton || opts.buttons[opts.buttons.length - 1];
-    return { button: pick, text: opts.answer === null ? null : (process.env.MACRUN_OSASCRIPT_DRY_ANSWER || opts.answer), gaveUp: false };
+    const pick = process.env.LUMENWING_OSASCRIPT_DRY_BUTTON || opts.defaultButton || opts.buttons[opts.buttons.length - 1];
+    return { button: pick, text: opts.answer === null ? null : (process.env.LUMENWING_OSASCRIPT_DRY_ANSWER || opts.answer), gaveUp: false };
   }
   const out = powershell(String.raw`
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -843,7 +843,7 @@ $null = $f.ShowDialog()
 
 function getClipboard() {
   logAction('clipboard get');
-  if (DRY) return process.env.MACRUN_OSASCRIPT_DRY_CLIPBOARD || '';
+  if (DRY) return process.env.LUMENWING_OSASCRIPT_DRY_CLIPBOARD || '';
   return powershell('$c = Get-Clipboard -Raw; if ($c -ne $null) { [Console]::Out.Write($c) }');
 }
 function setClipboard(text) {
@@ -894,7 +894,7 @@ function sendKeys(keys) {
 
 function shellScript(command, alter) {
   logAction(`shell ${command}`);
-  const mode = process.env.MACRUN_OSASCRIPT_SHELL || 'auto';
+  const mode = process.env.LUMENWING_OSASCRIPT_SHELL || 'auto';
   let r;
   const run = (exe, args) => cp.spawnSync(exe, args, { encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
   const wslOk = () => mode === 'wsl' || (mode === 'auto' && fs.existsSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wsl.exe')));
@@ -1486,7 +1486,7 @@ class Interp {
       }
       case 'display notification': {
         const msg = direct === undefined ? '' : toText(this.resolve(direct));
-        toast(P.title !== undefined ? toText(P.title) : process.env.MACRUN_APP_NAME || 'Script', P.subtitle !== undefined ? toText(P.subtitle) : '', msg);
+        toast(P.title !== undefined ? toText(P.title) : process.env.LUMENWING_APP_NAME || 'Script', P.subtitle !== undefined ? toText(P.subtitle) : '', msg);
         return NOVALUE_RESULT;
       }
       case 'display dialog': case 'display alert': {
@@ -1498,7 +1498,7 @@ class Interp {
         let cancel = pickButton(P['cancel button']);
         if (cancel === undefined && has(buttons, 'Cancel')) cancel = 'Cancel';
         const opts = {
-          title: P.title !== undefined ? toText(P.title) : process.env.MACRUN_APP_NAME || 'Script',
+          title: P.title !== undefined ? toText(P.title) : process.env.LUMENWING_APP_NAME || 'Script',
           heading: alert ? toText(this.resolve(direct)) : '',
           message: alert ? (P.message !== undefined ? toText(P.message) : '') : toText(this.resolve(direct)),
           buttons: buttons, defaultButton: def || null, cancelButton: cancel || null,

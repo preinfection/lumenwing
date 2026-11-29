@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/header.svg" alt="preinfection macrun" width="560">
+  <img src="assets/header.svg" alt="preinfection Lumenwing" width="560">
 </p>
 
 <p align="center">Real macOS ARM64 apps on Windows. The test app is Apple's own Xcode 27.2, drawn by Apple's own QuartzCore, in a native Windows window.</p>
@@ -9,17 +9,17 @@
 >
 > **1. Maintenance:** I built this mainly as a technical challenge. I don't have the time to maintain it fully. Apart from issues that block you completely, I will only review and merge pull requests.
 >
-> **2. Apple software:** macrun does not include Xcode, macOS, or any Apple files. You supply your own copies and you are responsible for following Apple's licence terms.
+> **2. Apple software:** Lumenwing does not include Xcode, macOS, or any Apple files. You supply your own copies and you are responsible for following Apple's licence terms.
 >
 > **3. Experimental:** Expect rough edges. Many macOS services are partial stand-ins, and performance depends heavily on your CPU. Every number in this README was measured on a 4-core laptop.
 >
-> **4. Tested hardware:** I have only tested macrun on one machine: an Intel Core i7-1165G7 (4 cores, 8 threads) with Intel Iris Xe integrated graphics, 16 GB of RAM, and Windows 11 Pro with WSL2 Ubuntu 24.04. Timings, thread counts, memory limits and GPU paths are tuned for that laptop. If your hardware is different, point your own coding agent at this repo and have it adapt the settings and code to your specs.
+> **4. Tested hardware:** I have only tested Lumenwing on one machine: an Intel Core i7-1165G7 (4 cores, 8 threads) with Intel Iris Xe integrated graphics, 16 GB of RAM, and Windows 11 Pro with WSL2 Ubuntu 24.04. Timings, thread counts, memory limits and GPU paths are tuned for that laptop. If your hardware is different, point your own coding agent at this repo and have it adapt the settings and code to your specs.
 
 ## What it is
 
-macrun runs unmodified macOS ARM64 binaries on an x86 Windows PC. There is no Mac, no virtual machine and no macOS kernel involved. Xcode's real executable and Apple's real frameworks run inside an ARM64 emulator in WSL, and a small Python kernel answers the Mach, BSD and XNU calls they make. When AppKit draws, the Core Animation commits are captured, rendered with Apple's own QuartzCore, translated from Metal to Vulkan, and shown in a normal Windows window. Mouse and keyboard input from that window goes back into the emulated app.
+Lumenwing runs unmodified macOS ARM64 binaries on an x86 Windows PC. There is no Mac, no virtual machine and no macOS kernel involved. Xcode's real executable and Apple's real frameworks run inside an ARM64 emulator in WSL, and a small Python kernel answers the Mach, BSD and XNU calls they make. When AppKit draws, the Core Animation commits are captured, rendered with Apple's own QuartzCore, translated from Metal to Vulkan, and shown in a normal Windows window. Mouse and keyboard input from that window goes back into the emulated app.
 
-The repository also holds macrun's earlier app converter, which handles Mac apps built on cross-platform engines (Electron, Java, Python, LÖVE, Godot, NW.js) by swapping in the Windows build of the same engine. The Xcode work grew out of the question of what to do with native apps that have no engine to swap.
+The repository also holds Lumenwing's earlier app converter, which handles Mac apps built on cross-platform engines (Electron, Java, Python, LÖVE, Godot, NW.js) by swapping in the Windows build of the same engine. The Xcode work grew out of the question of what to do with native apps that have no engine to swap.
 
 ## How it works
 
@@ -71,7 +71,8 @@ What does not work yet: a visible editor or an opened project, building or runni
 - Python 3.11 or newer on Windows, Python 3 in WSL
 - clang-15 and ld64.lld in WSL for the test probes, CMake and Ninja for the CPU backends
 - A MinGW-w64 g++ on Windows to build the native viewer and Metal dispatcher DLLs
-- Your own copy of Xcode 27.2 (`.xip`) and the matching macOS 27.2 system files (dyld shared cache, fonts). These are not included and never will be.
+- Xcode 27.2 from Apple: [Xcode_27.2.xip](https://developer.apple.com/services-account/download?path=/Developer_Tools/Xcode_27.2/Xcode_27.2.xip) (needs a free Apple ID sign in)
+- The matching macOS 27.2 system files (dyld shared cache, frameworks, fonts). They come from Apple's own macOS 27.2 restore image and are not included in this repository.
 
 ## Build and run
 
@@ -86,10 +87,10 @@ python3 -m pip install --target /root/macrun-tools/arm64-deps -r wsl/arm64-exper
 **2. CPU backend (WSL, optional but much faster)**
 
 ```bash
-bash wsl/dynarmic_unicorn/build-dynarmic.sh   # macrun's Dynarmic fork
+bash wsl/dynarmic_unicorn/build-dynarmic.sh   # Lumenwing's Dynarmic fork
 bash wsl/dynarmic_unicorn/build.sh            # libunicorn.so.2 on Dynarmic -> /root/macrun-tools/dynarmic-unicorn
 python3 wsl/dynarmic_unicorn/diff_test.py     # compare against Unicorn
-bash wsl/cython_build/build.sh                # optional Cython kernel, used with MACRUN_CYTHON_DIR
+bash wsl/cython_build/build.sh                # optional Cython kernel, used with LUMENWING_CYTHON_DIR
 ```
 
 **3. Your Xcode (WSL)**
@@ -155,8 +156,30 @@ The full record of how this got from "Xcode's code starts, no window" to a scrol
 
 ## Apple software
 
-macrun contains no Apple software. Xcode, macOS, the dyld shared cache, Apple's frameworks and fonts are not in this repository and are not distributed with it. You need your own legally obtained copies, and running them is subject to Apple's licence terms. Screenshots in the archive show the emulated app's own interface; the licence agreement window is left out.
+Lumenwing contains no Apple software. Xcode, macOS, the dyld shared cache, Apple's frameworks and fonts are not in this repository and are not distributed with it. You need your own legally obtained copies, and running them is subject to Apple's licence terms. Screenshots in the archive show the emulated app's own interface; the licence agreement window is left out.
 
 ## License
 
-macrun is released under the [macrun Attribution License](LICENSE). You can use, change and share it, but any copy or derived work has to credit preinfection and the macrun repository in a visible place.
+Lumenwing is released under the [Lumenwing Attribution License](LICENSE). You can use, change and share it, but any copy or derived work has to credit preinfection and the Lumenwing repository in a visible place.
+
+## Credits
+
+Lumenwing is built on a lot of other people's open source work. Thank you to everyone behind these projects.
+
+| Project | What it does for Lumenwing |
+|---|---|
+| [Unicorn Engine](https://github.com/unicorn-engine/unicorn) | The CPU emulator Lumenwing started on. Its API is still the interface every backend speaks, and a patched build is the default backend. |
+| [QEMU](https://www.qemu.org/) | The translator inside Unicorn. |
+| [Dynarmic](https://github.com/azahar-emu/dynarmic) (originally by merryhime) | The faster ARM64 to x86 JIT behind the `dynarmic_unicorn` backend. Lumenwing's fork adds LSE atomics, pointer authentication handling and a page table bug fix. |
+| [fmt](https://github.com/fmtlib/fmt), [mcl](https://github.com/azahar-emu/mcl), [Zydis](https://github.com/zyantific/zydis), [Zycore](https://github.com/zyantific/zycore-c), [Xbyak](https://github.com/herumi/xbyak), [robin-map](https://github.com/Tessil/robin-map) | Libraries Dynarmic is built with. |
+| [metal2vulkan](https://github.com/steelbrain/metal2vulkan) | Translates the renderer's Metal calls to Vulkan, both in WSL and in the Windows Metal server. |
+| [xnulinux](https://github.com/AFK-surf/xnulinux) | Its `xnu-cpu-metal` work is the base of Lumenwing's Metal bridge library and the Metal plugin loaded into the emulated app. |
+| [Mesa](https://www.mesa3d.org/) (Dozen driver, through the [kisak-mesa](https://launchpad.net/~kisak/+archive/ubuntu/kisak-mesa) packages) | Vulkan on top of Direct3D 12 inside WSL, used for offline rendering and screenshots. |
+| [Darling](https://github.com/darlinghq/darling) | The earlier route to running Mac apps. The framework stand-ins in `wsl/gap-stubs` and `wsl/darling-additions` were written for it, and its work shaped how the kernel answers Apple's system calls. |
+| [ipsw](https://github.com/blacktop/ipsw) | Downloads and decrypts the needed parts of Apple's macOS restore image. |
+| [apfs-fuse](https://github.com/sgan81/apfs-fuse) | Reads the Apple disk images those parts come in. |
+| [Cython](https://cython.org/) | Compiles the hottest kernel modules. |
+| [py-spy](https://github.com/benfred/py-spy) | Profiling, which found most of the speedups. |
+| [Electron](https://www.electronjs.org/) and the npm packages in `package.json` | The original app converter and its window. |
+
+These projects keep their own licences. Parts of Lumenwing that are built from GPL code (the patched Unicorn, the Metal bridge from xnulinux and metal2vulkan) stay under those licences.

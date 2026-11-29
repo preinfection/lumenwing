@@ -169,7 +169,7 @@ if (RealTouchBar) {
 }
 // Menu-bar apps live in the tray. Mac menu-bar icons are tiny black "template"
 // images that vanish on a dark Windows taskbar, so they're inverted for a dark
-// taskbar. MACRUN_TRAY_CLICK=1 (tests only) clicks the icon from inside the app
+// taskbar. LUMENWING_TRAY_CLICK=1 (tests only) clicks the icon from inside the app
 // so its window can be captured without touching the real mouse.
 const shimState = { trayMade: false };
 const { Tray, nativeImage } = electron;
@@ -190,7 +190,7 @@ if (Tray) {
       super(img, ...rest);
       shimState.trayMade = true;
       this.__macrunTip = '';
-      if (process.env.MACRUN_TRAY_CLICK) {
+      if (process.env.LUMENWING_TRAY_CLICK) {
         setTimeout(() => {
           const b = typeof this.getBounds === 'function' ? this.getBounds() : { x: 0, y: 0, width: 16, height: 16 };
           this.emit('click', { altKey: false, shiftKey: false, ctrlKey: false, metaKey: false }, b);
@@ -329,7 +329,7 @@ function translate(file, args) {
   const isMacPath = base !== file || file.startsWith('/Applications/');
   // AppleScript: macrun's own osascript (osascript.js beside this shim)
   if (base === 'osascript' && (isMacPath || !which('osascript'))) {
-    return [process.execPath, [path.join(__dirname, 'osascript.js')].concat(args || []), { ELECTRON_RUN_AS_NODE: '1', MACRUN_APP_NAME: String(cfg.name || '') }];
+    return [process.execPath, [path.join(__dirname, 'osascript.js')].concat(args || []), { ELECTRON_RUN_AS_NODE: '1', LUMENWING_APP_NAME: String(cfg.name || '') }];
   }
   if (MAC_COMMANDS[base] && (isMacPath || !which(base))) return MAC_COMMANDS[base](args || []);
   if (!isMacPath) return null;

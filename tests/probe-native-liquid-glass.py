@@ -21,12 +21,12 @@ def main():
     out.mkdir(parents=True)
     tests = Path(__file__).resolve().parent
     fixture = runpy.run_path(str(tests / 'arm64-ca-companion-test.py'))
-    for name in ('MACRUN_LIVE_DIR', 'MACRUN_INPUT_DIR', 'MACRUN_CA_VIEW_DIR',
-                 'MACRUN_NATIVE_CAPTURE_REQUEST', 'MACRUN_CHECKPOINT',
-                 'MACRUN_EXTRA_ROOT', 'MACRUN_WRITABLE_ROOT'):
+    for name in ('LUMENWING_LIVE_DIR', 'LUMENWING_INPUT_DIR', 'LUMENWING_CA_VIEW_DIR',
+                 'LUMENWING_NATIVE_CAPTURE_REQUEST', 'LUMENWING_CHECKPOINT',
+                 'LUMENWING_EXTRA_ROOT', 'LUMENWING_WRITABLE_ROOT'):
         os.environ.pop(name, None)
     captures = out / 'source-commits'
-    os.environ['MACRUN_CA_CAPTURE_DIR'] = str(captures)
+    os.environ['LUMENWING_CA_CAPTURE_DIR'] = str(captures)
     result = fixture['source_guest'](
         fixture['native'].RAW + f'\n#define GLASS_FRAMES {args.frames}\n'
         + (tests / 'native-liquid-glass-fixture.c').read_text(),

@@ -20,7 +20,7 @@ static void iio_log(const char *func, const char *fmt, ...) {
     __atomic_add_fetch(&g_logged_calls, 1, __ATOMIC_RELAXED);
     int mode = __atomic_load_n(&g_log_mode, __ATOMIC_RELAXED);
     if (mode < 0) {
-        const char *env = getenv("MACRUN_IMAGEIO_LOG");
+        const char *env = getenv("LUMENWING_IMAGEIO_LOG");
         mode = (env && strcmp(env, "0") == 0) ? 0 : 1;
         __atomic_store_n(&g_log_mode, mode, __ATOMIC_RELAXED);
     }

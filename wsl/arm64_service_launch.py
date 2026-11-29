@@ -3,7 +3,7 @@
 A real launchd holds a service's receive right before the service runs: a client can look the name up and send at once, and the service
 takes the right, with whatever waits in it, when it checks in. So does this. The executable comes from the service's real bundle, unmodified.
 
-Only names in MACRUN_LAUNCH_SERVICES (comma separated) launch. Each child is another guest of about 800 MB, and real Xcode looks up other embedded services on its way to its window
+Only names in LUMENWING_LAUNCH_SERVICES (comma separated) launch. Each child is another guest of about 800 MB, and real Xcode looks up other embedded services on its way to its window
 (measured on r61: com.apple.ViewBridgeAuxiliary), which it goes on without when they are unavailable. Any other name gets the same unavailable answer as before.
 
 The whole XPCService dictionary goes to the service, so real libxpc in the service enforces _AllowedClients itself, through real code-signing evaluation of its client: measured in the rehearsal, with
@@ -34,7 +34,7 @@ def start(launchd,name,guest,host,argv,environment,xpcservice):
 
 
 def allowed(launchd,name):
-    if name not in os.environ.get('MACRUN_LAUNCH_SERVICES','').split(','):return False
+    if name not in os.environ.get('LUMENWING_LAUNCH_SERVICES','').split(','):return False
     process=_CURRENT_PROCESS.get()
     return process is not None and process.spawn_children
 

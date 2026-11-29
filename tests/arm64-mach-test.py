@@ -1097,11 +1097,11 @@ int main(void){
             (Path(view)/'template.swift').write_bytes(b'import SwiftUI\n')
             root=Path(folder);(root/'main.c').write_text(defines+source)
             subprocess.run(['clang-15','-target','arm64-apple-macos11','-nostdlib','-fuse-ld=lld','-O1','-fno-stack-protector','-Wl,-e,_main',str(root/'main.c'),'-o',str(root/'main')],check=True,capture_output=True,text=True)
-            previous=os.environ.get('MACRUN_WRITABLE_ROOT');os.environ['MACRUN_WRITABLE_ROOT']=home
+            previous=os.environ.get('LUMENWING_WRITABLE_ROOT');os.environ['LUMENWING_WRITABLE_ROOT']=home
             try:result=runtime.run_image(root/'main',library_root=view,host_bridge=True,shared_cache=str(path),unsigned_pac=True,native_runtime=True,instructions=50000000,timeout_us=60000000,memory_mb=128,guest_heap_mb=8)
             finally:
-                if previous is None:os.environ.pop('MACRUN_WRITABLE_ROOT',None)
-                else:os.environ['MACRUN_WRITABLE_ROOT']=previous
+                if previous is None:os.environ.pop('LUMENWING_WRITABLE_ROOT',None)
+                else:os.environ['LUMENWING_WRITABLE_ROOT']=previous
             self.assertEqual(result['exitCode'],42)
             self.assertEqual(len([t for t in result['machTraps'] if t.get('number')==462]),6)
     def test_guarded_open_pwrite_confine_flock_and_close(self):
@@ -1141,10 +1141,10 @@ int main(void){
         with tempfile.TemporaryDirectory() as view,tempfile.TemporaryDirectory() as home,tempfile.TemporaryDirectory() as folder:
             root=Path(folder);(root/'main.c').write_text(defines+source)
             subprocess.run(['clang-15','-target','arm64-apple-macos11','-nostdlib','-fuse-ld=lld','-O1','-fno-stack-protector','-Wl,-e,_main',str(root/'main.c'),'-o',str(root/'main')],check=True,capture_output=True,text=True)
-            previous=os.environ.get('MACRUN_WRITABLE_ROOT');os.environ['MACRUN_WRITABLE_ROOT']=home
+            previous=os.environ.get('LUMENWING_WRITABLE_ROOT');os.environ['LUMENWING_WRITABLE_ROOT']=home
             try:result=runtime.run_image(root/'main',library_root=view,host_bridge=True,shared_cache=str(path),unsigned_pac=True,native_runtime=True,instructions=50000000,timeout_us=60000000,memory_mb=128,guest_heap_mb=8)
             finally:
-                if previous is None:os.environ.pop('MACRUN_WRITABLE_ROOT',None)
-                else:os.environ['MACRUN_WRITABLE_ROOT']=previous
+                if previous is None:os.environ.pop('LUMENWING_WRITABLE_ROOT',None)
+                else:os.environ['LUMENWING_WRITABLE_ROOT']=previous
             self.assertEqual(result['exitCode'],42)
 if __name__=='__main__':unittest.main(verbosity=2)

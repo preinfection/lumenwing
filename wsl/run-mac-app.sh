@@ -19,13 +19,13 @@ export DISPLAY=:0
 # WSLg has no DRI3: Darling's OpenGL window backing renders black unless Mesa uses its software renderer
 export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
 # darling shell doesn't pass the Linux environment on: forward macrun's own
-# switches (MACRUN_*, e.g. MACRUN_AX_TRUSTED, MACRUN_STATUS_OPEN_MENU) explicitly
+# switches (LUMENWING_*, e.g. LUMENWING_AX_TRUSTED, LUMENWING_STATUS_OPEN_MENU) explicitly
 # CFLOG_FORCE_STDERR: keep NSLog/CFLog output in the log after launch (CF
 # otherwise switches it away from stderr, hiding exceptions AppKit catches)
 fwd=(env CFLOG_FORCE_STDERR=1)
-while IFS='=' read -r k v; do fwd+=("$k=$v"); done < <(env | grep '^MACRUN_')
-# MACRUN_CRASHLOG=1: inject wsl/crashlog (signal + backtrace report on a crash)
-[ -n "$MACRUN_CRASHLOG" ] && [ -f /root/macrun-tools/crashlog.dylib ] && \
+while IFS='=' read -r k v; do fwd+=("$k=$v"); done < <(env | grep '^LUMENWING_')
+# LUMENWING_CRASHLOG=1: inject wsl/crashlog (signal + backtrace report on a crash)
+[ -n "$LUMENWING_CRASHLOG" ] && [ -f /root/macrun-tools/crashlog.dylib ] && \
   fwd+=("DYLD_INSERT_LIBRARIES=/Volumes/SystemRoot/root/macrun-tools/crashlog.dylib")
 # setsid + no stdin: without a terminal Darling would be frozen by job control (SIGTTOU)
 if [ "$secs" = "0" ]; then  # real launch from macrun: no time limit

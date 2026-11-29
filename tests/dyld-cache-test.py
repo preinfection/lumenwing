@@ -15,7 +15,7 @@ class CacheTests(unittest.TestCase):
         data.extend(bytes((index//4096)%251 for index in range(len(data),2*1024*1024)))
         struct.pack_into('<Q',data,232,len(data))
         struct.pack_into('<Q',data,632,len(data));path.write_bytes(data)
-        with patch.dict(os.environ,MACRUN_CACHE_MAP_CHUNK='1048576'), Cache(path) as cache:
+        with patch.dict(os.environ,LUMENWING_CACHE_MAP_CHUNK='1048576'), Cache(path) as cache:
             machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
             pager=Pager(cache,machine,max_bytes=2*1024*1024)
             address=self.BASE+1048576-16;pager.ensure(address,64)
@@ -27,14 +27,14 @@ class CacheTests(unittest.TestCase):
         from unicorn import Uc,UC_ARCH_ARM64,UC_MODE_ARM
         path=self.fixture();data=bytearray(path.read_bytes());data.extend(bytes(1048576-len(data)))
         struct.pack_into('<Q',data,232,len(data));struct.pack_into('<Q',data,632,len(data));path.write_bytes(data)
-        with patch.dict(os.environ,MACRUN_CACHE_MAP_CHUNK='1048576'), Cache(path) as cache:
+        with patch.dict(os.environ,LUMENWING_CACHE_MAP_CHUNK='1048576'), Cache(path) as cache:
             machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM);pager=Pager(cache,machine,max_bytes=65536)
             with self.assertRaisesRegex(ValueError,'budget exceeded'):pager.ensure(self.BASE+9000,1)
             self.assertEqual(list(machine.mem_regions()),[])
             self.assertEqual(pager.budget.used,0)
     def test_invalid_cache_group_rejected_before_mapping(self):
         from unicorn import Uc,UC_ARCH_ARM64,UC_MODE_ARM
-        with patch.dict(os.environ,MACRUN_CACHE_MAP_CHUNK='70000'),Cache(self.fixture()) as cache:
+        with patch.dict(os.environ,LUMENWING_CACHE_MAP_CHUNK='70000'),Cache(self.fixture()) as cache:
             machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
             with self.assertRaisesRegex(ValueError,'power of two'):Pager(cache,machine)
             self.assertEqual(list(machine.mem_regions()),[])

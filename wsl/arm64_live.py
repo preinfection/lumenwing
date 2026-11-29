@@ -1,6 +1,6 @@
 """Live development runs: at a retry-safe stop, pause, let the kernel's own Python be fixed, and carry on, instead of repeating many minutes of startup.
 
-Set MACRUN_LIVE_DIR. At a stop the run writes <dir>/stop.json and waits for <dir>/go, then patches changed modules and retries the call.
+Set LUMENWING_LIVE_DIR. At a stop the run writes <dir>/stop.json and waits for <dir>/go, then patches changed modules and retries the call.
 Only this kernel's Python changes. Apple's code and the guest's state are never touched. A trace from such a run says so in liveReloads, and a
 fresh run is what verifies it. Retry-safe means a BSD syscall or a dyld bridge call: a Mach message has consumed its rights before its handler runs,
 so a retry would consume them twice, and those stops end the run as usual.
@@ -11,8 +11,8 @@ When anything changed, every kernel module is run again in dependency order, bec
 Limits, all of them visible: code already bound stays old (a hook's bound method, an instance wrapper made at startup); state an __init__ would have
 set is not created, so new handlers use getattr defaults; and arm64-experiment.py itself is not patched.
 
-Checkpoints: with MACRUN_CHECKPOINT=1, each pause first forks a frozen copy of the whole run, replacing the previous copy, and so does each safe point
-once MACRUN_CHECKPOINT_EVERY seconds (default 600) have passed, because a long run may have no stops to save at. If the run later crashes or is lost,
+Checkpoints: with LUMENWING_CHECKPOINT=1, each pause first forks a frozen copy of the whole run, replacing the previous copy, and so does each safe point
+once LUMENWING_CHECKPOINT_EVERY seconds (default 600) have passed, because a long run may have no stops to save at. If the run later crashes or is lost,
 touching <dir>/restore wakes the copy. A copy from a pause then waits at that same stop for <dir>/go, as a fresh pause does; a copy from a safe point
 carries straight on. A memory guard stops the runner, not the copy: the copy lists itself in /tmp/macrun-checkpoint-keep. An unused copy ends itself an
 hour after its runner is gone. Guest memory is private anonymous
@@ -62,12 +62,12 @@ RANKS={'dyld_cache':0,'arm64_mach':1,'arm64_bridge':1,'arm64_threads':2,'arm64_i
 class LiveSession:
     def __init__(self,folder,snapshot,result,kernel=None):
         self.folder=folder;self.snapshot=snapshot;self.result=result;self.hashes=source_hashes();self.stops=0;self.kernel=kernel
-        os.makedirs(folder,exist_ok=True);self.checkpointing=bool(os.environ.get('MACRUN_CHECKPOINT'))
+        os.makedirs(folder,exist_ok=True);self.checkpointing=bool(os.environ.get('LUMENWING_CHECKPOINT'))
         for name in ('go','stop.json'):
             if os.path.exists(os.path.join(folder,name)):os.remove(os.path.join(folder,name))
         result['liveReloads']=[]
     def run(self,call):
-        if self.checkpointing:self.periodic_checkpoint()  # MACRUN_CHECKPOINT read once: this wraps every retry-safe kernel call
+        if self.checkpointing:self.periodic_checkpoint()  # LUMENWING_CHECKPOINT read once: this wraps every retry-safe kernel call
         while True:
             try:return call()
             except Exception as error:
@@ -75,12 +75,12 @@ class LiveSession:
                 if type(error).__name__=='ExecRequest':raise # Not a stop: a forked child leaving for its new image. Measured on r61: paused here, it wrote stop.json into its parent's live folder.
                 self.pause(error)
     def periodic_checkpoint(self):
-        if not os.environ.get('MACRUN_CHECKPOINT'):return
+        if not os.environ.get('LUMENWING_CHECKPOINT'):return
         now=time.monotonic()
-        if now-getattr(self,'checkpoint_at',self.__dict__.setdefault('started_at',now))<float(os.environ.get('MACRUN_CHECKPOINT_EVERY','600')):return
+        if now-getattr(self,'checkpoint_at',self.__dict__.setdefault('started_at',now))<float(os.environ.get('LUMENWING_CHECKPOINT_EVERY','600')):return
         self.checkpoint()
     def checkpoint(self):
-        if not os.environ.get('MACRUN_CHECKPOINT'):return
+        if not os.environ.get('LUMENWING_CHECKPOINT'):return
         self.checkpoint_at=time.monotonic()
         previous=getattr(self,'checkpoint_pid',None)
         if previous:
@@ -111,7 +111,7 @@ class LiveSession:
         signal.signal(signal.SIGTERM,carried)
         os.remove(restore);os.remove(mark)
         self.checkpoint_pid=None
-        signal.alarm(int(os.environ.get('MACRUN_CHECKPOINT_WALL','5400')))
+        signal.alarm(int(os.environ.get('LUMENWING_CHECKPOINT_WALL','5400')))
         self.result['liveReloads'].append(dict(stop=self.stops,error='Restored from a checkpoint; this run lost what came after it',changed={},failed=[]))
         with open(os.path.join(self.folder,'restored.json'),'w') as stream:json.dump(dict(pid=os.getpid(),stop=self.stops,atUTC=time.strftime('%H:%M:%SZ',time.gmtime())),stream)
     def pause(self,error):

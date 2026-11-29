@@ -11,7 +11,7 @@ static uint64_t g_sec_calls = 0;
 
 static void sec_log(const char *fn, const char *fmt, ...) {
     __atomic_add_fetch(&g_sec_calls, 1, __ATOMIC_RELAXED);
-    const char *quiet = getenv("MACRUN_SECURITY_LOG");
+    const char *quiet = getenv("LUMENWING_SECURITY_LOG");
     if (quiet && strcmp(quiet, "0") == 0) return;
     char buf[384];
     va_list ap;

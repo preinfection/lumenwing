@@ -1,13 +1,13 @@
 // Real-world check: convert + open every Mac app in a folder, report what happened.
 //   node tests/real-apps.mjs <folder> [name-filter]
-// Uses MACRUN_HOME=.test-home so nothing lands on the Desktop.
+// Uses LUMENWING_HOME=.test-home so nothing lands on the Desktop.
 import fs from 'fs';
 import path from 'path';
 import { spawn, execFileSync } from 'child_process';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1'));
-process.env.MACRUN_HOME = process.env.MACRUN_HOME || path.join(HERE, '..', '.test-home');
+process.env.LUMENWING_HOME = process.env.LUMENWING_HOME || path.join(HERE, '..', '.test-home');
 const engine = require('../src/engine/index.js');
 
 const [dir, filter] = process.argv.slice(2);

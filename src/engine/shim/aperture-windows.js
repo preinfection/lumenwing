@@ -15,7 +15,7 @@ const path = require('path');
 const cp = require('child_process');
 
 function findFfmpeg() {
-  const candidates = [process.env.MACRUN_FFMPEG];
+  const candidates = [process.env.LUMENWING_FFMPEG];
   // Next to the app (macrun puts Windows twins of bundled Mac tools there).
   const res = process.resourcesPath || '';
   const walk = (dir, depth) => {

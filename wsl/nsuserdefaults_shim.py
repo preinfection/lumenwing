@@ -29,4 +29,4 @@ class NSUserDefaultsShim:
         return True
 
 # Singleton-like standard user defaults
-standard_defaults = NSUserDefaultsShim(Path(os.environ.get("MACRUN_PREFS_DIR", "wsl/fixtures/preferences")))
+standard_defaults = NSUserDefaultsShim(Path(os.environ.get("LUMENWING_PREFS_DIR", "wsl/fixtures/preferences")))

@@ -1,6 +1,6 @@
 # Dynarmic ARM64 -> x86-64 JIT Spike (`wsl/dynarmic_spike`)
 
-Standalone evaluation spike comparing **Dynarmic** (0BSD C++ ARM64 -> x86-64 JIT with 64 GiB `mmap`/`SIGSEGV` fastmem) against **Stock Unicorn 2.1.4** and **`unicorn-fast`** (`/root/macrun-tools/unicorn-fast` + `MACRUN_FAST_MEMORY=1`).
+Standalone evaluation spike comparing **Dynarmic** (0BSD C++ ARM64 -> x86-64 JIT with 64 GiB `mmap`/`SIGSEGV` fastmem) against **Stock Unicorn 2.1.4** and **`unicorn-fast`** (`/root/macrun-tools/unicorn-fast` + `LUMENWING_FAST_MEMORY=1`).
 
 See [`../../docs/dynarmic-spike-2026-11.md`](../../docs/dynarmic-spike-2026-11.md) for the full benchmark results, architectural gap analysis, effort estimate, and swap verdict.
 

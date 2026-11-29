@@ -25,16 +25,16 @@ def source_guest(source,symbols,**kwargs):
         except native.runtime.ExecutionBlocked as error:return error.result
 class NativeCompanion(unittest.TestCase):
     def test_real_layer_colour_updates_change_native_frame_pixels(self):
-        output=os.environ.get('MACRUN_COMPANION_TEST_OUT')
+        output=os.environ.get('LUMENWING_COMPANION_TEST_OUT')
         temporary=None if output else tempfile.TemporaryDirectory(prefix='native-ca-companion-test-')
         folder=Path(output or temporary.name);folder.mkdir(parents=True,exist_ok=True);commits=folder/'source-commits'
         # Optional integration harness gate: the OWN source may send its next
         # actual native colour update only after another process rendered this
         # commit. No pixels/actions are supplied by this host scheduling gate.
-        gate=os.environ.get('MACRUN_COMPANION_TEST_FRAME_GATE')
-        target_frames=int(os.environ.get('MACRUN_CA_BENCH_FRAMES','3'))
-        width=int(os.environ.get('MACRUN_CA_BENCH_WIDTH','64'))
-        height=int(os.environ.get('MACRUN_CA_BENCH_HEIGHT','48'))
+        gate=os.environ.get('LUMENWING_COMPANION_TEST_FRAME_GATE')
+        target_frames=int(os.environ.get('LUMENWING_CA_BENCH_FRAMES','3'))
+        width=int(os.environ.get('LUMENWING_CA_BENCH_WIDTH','64'))
+        height=int(os.environ.get('LUMENWING_CA_BENCH_HEIGHT','48'))
         if not 3<=target_frames<=2000 or gate and target_frames!=3:
             raise ValueError('Native colour workload needs 3–2000 frames; live gate is for the three-frame fixture')
         if not (1<=width<=1920 and 1<=height<=1080) or gate and (width,height)!=(64,48):
@@ -55,7 +55,7 @@ class NativeCompanion(unittest.TestCase):
                     with (folder/'source-gates.jsonl').open('a') as log:log.write(json.dumps(dict(commit=count,frame_seen_at=time.time(),source_epoch=os.getpid()))+'\n')
                 kernel.record=record
             arm64_ipc.IPCKernel.__init__=observed_init
-        with patch.dict(os.environ,dict(MACRUN_CA_CAPTURE_DIR=str(commits),MACRUN_CA_VIEW_DIR='',MACRUN_INPUT_DIR='',MACRUN_LIVE_DIR='')):
+        with patch.dict(os.environ,dict(LUMENWING_CA_CAPTURE_DIR=str(commits),LUMENWING_CA_VIEW_DIR='',LUMENWING_INPUT_DIR='',LUMENWING_LIVE_DIR='')):
             result=source_guest(native.RAW+f'\n#define FIXTURE_FRAMES {target_frames}\n#define FIXTURE_W {width}\n#define FIXTURE_H {height}\n'+r'''
 typedef void*id;typedef void*SEL;typedef unsigned u32;typedef struct{double x,y,w,h;}Rect;typedef struct{double x,y;}Point;
 static long len(const char*s){long n=0;while(s[n])n++;return n;}
@@ -95,7 +95,7 @@ int main(void){
         tokens={item.get('source_token') for item in manifests};self.assertEqual(len(tokens),1)
         token=next(iter(tokens));self.assertIsInstance(token,str);self.assertEqual(int(token.split(':')[0]),os.getpid())
         self.assertEqual({item['source_epoch'] for item in manifests},{os.getpid()})
-        if os.environ.get('MACRUN_COMPANION_TEST_PRODUCER_ONLY')=='1':return
+        if os.environ.get('LUMENWING_COMPANION_TEST_PRODUCER_ONLY')=='1':return
         gc.collect()
         command=[sys.executable,str(ROOT/'wsl/arm64_ca_companion.py'),'--source',str(commits),'--out',str(folder/'companion'),
                  '--source-pid',str(os.getpid()),'--context',str(context),'--width',str(width),'--height',str(height),'--max-commits',str(count),'--wall-seconds','180',

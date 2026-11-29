@@ -37,7 +37,7 @@ void ATAdditionsLogCall(const char *func, const char *fmt, ...) {
     atomic_fetch_add(&g_at_call_count, 1);
     pthread_mutex_lock(&g_at_log_mutex);
     if (g_at_log_stderr < 0) {
-        const char *env = getenv("MACRUN_AT_LOG");
+        const char *env = getenv("LUMENWING_AT_LOG");
         g_at_log_stderr = (env && *env && strcmp(env, "0") != 0) ? 1 : 0;
     }
     if (func) snprintf(g_at_last_func, sizeof(g_at_last_func), "%s", func);

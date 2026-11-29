@@ -63,7 +63,7 @@ int main(void){
     handle=consume(token);if(handle<0||release(handle))return 96;
     ((void(*)(void*))N_free)(token);return 42;
 }'''
-        with tempfile.TemporaryDirectory() as root,patch.dict(os.environ,{'MACRUN_FILE_EXTENSIONS':'1'}):
+        with tempfile.TemporaryDirectory() as root,patch.dict(os.environ,{'LUMENWING_FILE_EXTENSIONS':'1'}):
             (Path(root)/'file').write_bytes(b'owned native fixture')
             result=native.NativeRuntimeTests().guest(source,['_free','_getpid'],view=root)
         self.assertEqual(result.get('exitCode'),42,result.get('error'))

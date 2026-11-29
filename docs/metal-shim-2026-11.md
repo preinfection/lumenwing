@@ -12,13 +12,13 @@
 
 ## 1. Architectural Rationale
 
-Emulating Apple's proprietary GPU stack from the bottom up (`IOAccelerator` / `IOGraphicsAccelerator2` user clients in `wsl/arm64_iokit.py` + Apple's user-space `AGXMetalG*` driver bundles + AGX machine code) is intractable and couples `macrun` to undocumented per-generation Apple Silicon command-ring formats.
+Emulating Apple's proprietary GPU stack from the bottom up (`IOAccelerator` / `IOGraphicsAccelerator2` user clients in `wsl/arm64_iokit.py` + Apple's user-space `AGXMetalG*` driver bundles + AGX machine code) is intractable and couples `Lumenwing` to undocumented per-generation Apple Silicon command-ring formats.
 
-Instead, `macrun` intercepts at the **public `Metal.framework` + `CAMetalLayer` Objective-C / C ABI boundary** and routes directly to **host Vulkan**:
+Instead, `Lumenwing` intercepts at the **public `Metal.framework` + `CAMetalLayer` Objective-C / C ABI boundary** and routes directly to **host Vulkan**:
 
 1. **Prior art (`steelbrain/reims-vgpu` + `metal2vulkan`):** Proved that sanitized Apple Intermediate Representation (`AIR` bitcode inside `.metallib`) can be lowered via a structured LLVM-IR emitter into Vulkan-compliant `OpCapability Shader` / Logical GLSL450 `SPIR-V` at **97% byte-exact equivalence**, bypassing brittle OpenCL SPIR-V paths.
 2. **Structural alignment:** Metal and Vulkan 1.3 share explicit command buffers, immutable pipeline state objects (`MTLRenderPipelineState` / `MTLComputePipelineState` <-> `VkPipeline`), explicit render-pass load/store actions (`MTLRenderPassDescriptor` <-> Vulkan 1.3 Dynamic Rendering `VkRenderingInfo`), explicit memory heaps (`MTLHeap` <-> `VkDeviceMemory`), and monotonic 64-bit timeline events (`MTLSharedEvent` <-> `VK_SEMAPHORE_TYPE_TIMELINE`).
-3. **WSLg / Host integration:** Inside WSL2, `libvulkan.so.1` exposes Vulkan directly to Python/C on the host side of the Unicorn boundary (via Mesa `dzn` over `/usr/lib/wsl/lib/libd3d12.so` when hardware D3D12 ICDs are installed, native Linux GPU ICDs, or Mesa `llvmpipe` Vulkan 1.4 CPU rasterization out of the box). Presentation routes back into `macrun`'s existing `wsl/arm64_iosurface.py` and `wsl/arm64_windowserver.py` rather than creating a disconnected X11/Wayland window.
+3. **WSLg / Host integration:** Inside WSL2, `libvulkan.so.1` exposes Vulkan directly to Python/C on the host side of the Unicorn boundary (via Mesa `dzn` over `/usr/lib/wsl/lib/libd3d12.so` when hardware D3D12 ICDs are installed, native Linux GPU ICDs, or Mesa `llvmpipe` Vulkan 1.4 CPU rasterization out of the box). Presentation routes back into `Lumenwing`'s existing `wsl/arm64_iosurface.py` and `wsl/arm64_windowserver.py` rather than creating a disconnected X11/Wayland window.
 
 ```text
   ARM64 Guest Mach-O (AppKit / MetalKit / SwiftUI / CoreImage / Xcode)
@@ -101,7 +101,7 @@ Instead, `macrun` intercepts at the **public `Metal.framework` + `CAMetalLayer` 
   - Logs **every** C entry call and Objective-C selector call into `MetalShim.call_log` (`MetalCallLogEntry` with monotonic `seq`, `timestamp_ns`, `category`, `target_type`, `selector`, `receiver`, `args`, `result`, and `vulkan_target`), plus `logging.getLogger('macrun.metal')` and optional `log_sink` callbacks.
   - Allocates 64-byte-aligned 64-bit handles in `0x6100000000+` (standalone) or inside guest memory with valid Objective-C `isa` headers (`attach_to_bridge`).
   - Allocates real writable memory for `MTLBuffer.contents` (both in pure Python via `ctypes.create_string_buffer` and in Unicorn guest RAM via `bridge.alloc`), tracks `MTLDevice.currentAllocatedSize`, propagates `MTLTextureDescriptor` dimensions/formats into `MTLTexture`, advances `MTLCommandBuffer.status` (`NotEnqueued -> Enqueued -> Completed`), and populates `MTLDevice` properties from `VulkanBridge` when attached.
-  - Fails explicitly with `ValueError` on any unknown/unimplemented Objective-C selector (matching `macrun`'s no-silent-invention policy).
+  - Fails explicitly with `ValueError` on any unknown/unimplemented Objective-C selector (matching `Lumenwing`'s no-silent-invention policy).
 
 ### 3.3 `wsl/tests/metal-shim-test.py` (12/12 Passing)
 - `TestShimDummyHarnessLoad`: Verifies clean import in a `-S` isolated subprocess without Unicorn, plus `DummyMetalHarness` symbol/class lookups.

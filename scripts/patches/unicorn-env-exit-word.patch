@@ -4,7 +4,7 @@
          memcpy(saved_temps, s->temps, s->nb_temps * sizeof(TCGTemp));
          memcpy(saved_regs, s->reg_to_temp, sizeof(saved_regs));
  
-+        const char *env_exit = getenv("MACRUN_ENV_EXIT_TEST");
++        const char *env_exit = getenv("LUMENWING_ENV_EXIT_TEST");
 +        if (env_exit && strcmp(env_exit, "1") == 0) {
 +            /* The fixed environment register already addresses this CPU.
 +             * Compare the same exit word without a scratch register or stack

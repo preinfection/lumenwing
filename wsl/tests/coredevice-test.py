@@ -33,19 +33,19 @@ class CoreDeviceShimTests(unittest.TestCase):
         DVTCoreDeviceServicesClient.resetSharedInstance()
 
     def test_01_stub_flags_and_env_toggle(self) -> None:
-        self.assertEqual(stub_flags.MACRUN_COREDEVICE_STUB, 1)
-        old = os.environ.pop("MACRUN_COREDEVICE_STUB", None)
+        self.assertEqual(stub_flags.LUMENWING_COREDEVICE_STUB, 1)
+        old = os.environ.pop("LUMENWING_COREDEVICE_STUB", None)
         try:
             self.assertTrue(is_coredevice_enabled())
-            os.environ["MACRUN_COREDEVICE_STUB"] = "0"
+            os.environ["LUMENWING_COREDEVICE_STUB"] = "0"
             self.assertFalse(is_coredevice_enabled())
-            os.environ["MACRUN_COREDEVICE_STUB"] = "1"
+            os.environ["LUMENWING_COREDEVICE_STUB"] = "1"
             self.assertTrue(is_coredevice_enabled())
         finally:
             if old is not None:
-                os.environ["MACRUN_COREDEVICE_STUB"] = old
+                os.environ["LUMENWING_COREDEVICE_STUB"] = old
             else:
-                os.environ.pop("MACRUN_COREDEVICE_STUB", None)
+                os.environ.pop("LUMENWING_COREDEVICE_STUB", None)
 
     def test_02_device_token_selectors(self) -> None:
         tok = dispatch_objc_selector(DeviceToken, "alloc")

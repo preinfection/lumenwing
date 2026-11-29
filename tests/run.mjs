@@ -1,11 +1,11 @@
 // macrun tests. Unit checks always; end-to-end conversions when tests/fixtures exists
-// (build them with node tests/make-fixtures.mjs). Uses its own MACRUN_HOME.
+// (build them with node tests/make-fixtures.mjs). Uses its own LUMENWING_HOME.
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { createRequire } from 'module';
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1'));
-process.env.MACRUN_HOME = process.env.MACRUN_HOME || path.join(HERE, '..', '.test-home');
+process.env.LUMENWING_HOME = process.env.LUMENWING_HOME || path.join(HERE, '..', '.test-home');
 const require = createRequire(import.meta.url);
 const macho = require('../src/engine/macho.js');
 const plist = require('../src/engine/plist.js');
@@ -88,7 +88,7 @@ const only = process.argv[2];
   // (no music paused, no keys sent, no toasts on the user's screen).
   const OSA = path.join(HERE, '..', 'src', 'engine', 'shim', 'osascript.js');
   const osa = (args, input, extraEnv) => {
-    const r = require('child_process').spawnSync(process.execPath, [OSA].concat(args), { encoding: 'utf8', input, env: Object.assign({}, process.env, { MACRUN_OSASCRIPT_DRYRUN: '1', MACRUN_OSASCRIPT_PROCESSES: 'Spotify,explorer' }, extraEnv || {}) });
+    const r = require('child_process').spawnSync(process.execPath, [OSA].concat(args), { encoding: 'utf8', input, env: Object.assign({}, process.env, { LUMENWING_OSASCRIPT_DRYRUN: '1', LUMENWING_OSASCRIPT_PROCESSES: 'Spotify,explorer' }, extraEnv || {}) });
     return { out: r.stdout, err: r.stderr, code: r.status };
   };
   let r = osa(['-e', 'tell application "Spotify" to playpause']);
@@ -121,17 +121,17 @@ const only = process.argv[2];
   r = osa(['-ss'], 'tell application "Spotify" to previous track');
   check(r.code === 0 && /media previous/.test(r.err), 'osascript: script on stdin (node "applescript" module style)', r.err);
 
-  const rc = osa(['-e', 'set the clipboard to "copied"', '-e', 'the clipboard'], undefined, { MACRUN_OSASCRIPT_DRY_CLIPBOARD: 'copied' });
+  const rc = osa(['-e', 'set the clipboard to "copied"', '-e', 'the clipboard'], undefined, { LUMENWING_OSASCRIPT_DRY_CLIPBOARD: 'copied' });
   const ro = osa(['-e', 'open location "https://example.com/mac"', '-e', 'tell application "Spotify" to activate', '-e', 'tell application "Spotify" to quit']);
   const rp = osa(['-e', 'tell application "System Events" to set p to name of every process', '-e', '{application "Spotify" is running, application "Safari" is running, p}']);
   check(rc.out === 'copied\n' && /clipboard set "copied"/.test(rc.err) && /open https:\/\/example\.com\/mac/.test(ro.err) && /activate Spotify/.test(ro.err) && /quit Spotify/.test(ro.err) && rp.out === 'true, false, Spotify, explorer\n', 'osascript: clipboard, open location, app lifecycle and System Events processes', rc.out + rc.err + ro.err + rp.out);
 
   const rk = osa(['-e', 'tell application "System Events" to key code 36', '-e', 'tell application "System Events" to keystroke "a+b" using {option down, shift down}']);
   const rkb = osa(['-e', 'tell application "System Events" to key code 999']);
-  const rdc = osa(['-e', 'try', '-e', 'display dialog "Confirm?"', '-e', 'on error m number n', '-e', '(n as text) & ": " & m', '-e', 'end try'], undefined, { MACRUN_OSASCRIPT_DRY_BUTTON: 'Cancel' });
+  const rdc = osa(['-e', 'try', '-e', 'display dialog "Confirm?"', '-e', 'on error m number n', '-e', '(n as text) & ": " & m', '-e', 'end try'], undefined, { LUMENWING_OSASCRIPT_DRY_BUTTON: 'Cancel' });
   check(/sendkeys \{ENTER\}/.test(rk.err) && /sendkeys %\+\(a\{\+\}b\)/.test(rk.err) && rkb.code === 1 && /\(-1728\)/.test(rkb.err) && rdc.out === '-128: User canceled.\n', 'osascript: key code mapping, SendKeys escaping and try / Cancel (-128)', rk.err + rkb.err + rdc.out + rdc.err);
 
-  const rsh = osa(['-e', 'set a to do shell script "echo x&echo y"', '-e', 'set b to do shell script "echo x&echo y" without altering line endings', '-e', 'set dp to POSIX path of (path to desktop)', '-e', '{ascii number (character 2 of a), ascii number (character 2 of b), quoted form of "a\'b", dp contains "Desktop", round 2.5, round 3.5}'], undefined, { MACRUN_OSASCRIPT_SHELL: 'cmd' });
+  const rsh = osa(['-e', 'set a to do shell script "echo x&echo y"', '-e', 'set b to do shell script "echo x&echo y" without altering line endings', '-e', 'set dp to POSIX path of (path to desktop)', '-e', '{ascii number (character 2 of a), ascii number (character 2 of b), quoted form of "a\'b", dp contains "Desktop", round 2.5, round 3.5}'], undefined, { LUMENWING_OSASCRIPT_SHELL: 'cmd' });
   check(rsh.code === 0 && rsh.out === "13, 10, 'a'\\''b', true, 2, 4\n", 'osascript: do shell script line endings, POSIX path / quoted form and banker\'s round', rsh.out + rsh.err);
 
   const rjxa = osa(['-l', 'JavaScript', '-e', '1+1']);
@@ -144,7 +144,7 @@ const only = process.argv[2];
   const shimDir = path.join(HERE, '..', 'src', 'engine', 'shim');
   const directRoute = new Function('path', '__dirname', 'cfg', 'which', shimSrc.slice(shimSrc.indexOf('const MAC_DIR'), shimSrc.indexOf('const whereCache')) + '\n' + shimSrc.slice(shimSrc.indexOf('const MAC_COMMANDS'), shimSrc.indexOf('const guard')) + '\n' + shimSrc.slice(shimSrc.indexOf('function shellWords'), shimSrc.indexOf('const origExec')) + '; return directRoute;')(path, shimDir, { name: 'Baritone', redirects: [] }, () => null);
   const dr = directRoute(`osascript -e 'tell application "Spotify" to playpause'`);
-  check(rjxa.code === 1 && /JavaScript for Automation/.test(rjxa.err) && rso.code === 1 && /execution error/.test(rso.out) && rso.err === '' && rscpt.code === 1 && /compiled scripts/.test(rscpt.err) && dr && dr[0] === process.execPath && dr[1][0] === OSA && dr[2].ELECTRON_RUN_AS_NODE === '1' && dr[2].MACRUN_APP_NAME === 'Baritone', 'osascript: -l JavaScript, compiled .scpt rejection and shim redirect env', JSON.stringify({ jxa: rjxa.err, so: rso.out, scpt: rscpt.err, dr }));
+  check(rjxa.code === 1 && /JavaScript for Automation/.test(rjxa.err) && rso.code === 1 && /execution error/.test(rso.out) && rso.err === '' && rscpt.code === 1 && /compiled scripts/.test(rscpt.err) && dr && dr[0] === process.execPath && dr[1][0] === OSA && dr[2].ELECTRON_RUN_AS_NODE === '1' && dr[2].LUMENWING_APP_NAME === 'Baritone', 'osascript: -l JavaScript, compiled .scpt rejection and shim redirect env', JSON.stringify({ jxa: rjxa.err, so: rso.out, scpt: rscpt.err, dr }));
 }
 
 {
@@ -205,8 +205,8 @@ const only = process.argv[2];
       'try:',
       '    inp = tmp / "input"; commits = tmp / "ca-commits"',
       '    inp.mkdir(); commits.mkdir()',
-      '    os.environ["MACRUN_INPUT_DIR"] = str(inp)',
-      '    os.environ.pop("MACRUN_DISABLE_INOTIFY", None)',
+      '    os.environ["LUMENWING_INPUT_DIR"] = str(inp)',
+      '    os.environ.pop("LUMENWING_DISABLE_INOTIFY", None)',
       '    assert wif.is_inotify_available(), "inotify must be available on Linux"',
       '    k = make_kernel()',
       '    assert wi.poll_input(k) == 0',
@@ -244,19 +244,19 @@ const only = process.argv[2];
       '    # 3. One-line fallback when inotify is unavailable + public API preservation',
       '    for attr in ("MOUSE_TYPES", "KEY_TYPES", "MAC_KEYCODES", "STALE_SECONDS", "LOG_NAME", "log_input", "poll_input_trace", "install_input_trace", "dump_threads", "poll_input"):',
       '        assert hasattr(wi, attr), f"missing public API {attr}"',
-      '    os.environ["MACRUN_DISABLE_INOTIFY"] = "1"',
+      '    os.environ["LUMENWING_DISABLE_INOTIFY"] = "1"',
       '    assert not wif.is_inotify_available()',
       '    (inp / "0002.json").write_text(json.dumps(dict(event="key-down", vk=65, chars="a", flags=0, window=7, at=time.time())))',
       '    k2 = make_kernel()',
       '    assert wi.poll_input(k2) == 1 and k2.launchd.windowserver.posted[0][:4] == (3, 10, 0, "a")',
-      '    os.environ.pop("MACRUN_DISABLE_INOTIFY", None)',
-      '    os.environ.pop("MACRUN_INPUT_DIR", None)',
+      '    os.environ.pop("LUMENWING_DISABLE_INOTIFY", None)',
+      '    os.environ.pop("LUMENWING_INPUT_DIR", None)',
       '    wif.close_all_watchers()',
       '    print("UILAT_3_OK")',
       '',
       '    # 4. apply-darling-additions.sh manifest emission',
       '    add_tmp = tmp / "darling-add"; inst_tmp = tmp / "darling-inst"; inst_tmp.mkdir()',
-      '    env_m = dict(os.environ, MACRUN_DARLING_ADD=str(add_tmp), MACRUN_DARLING_INST=str(inst_tmp), MACRUN_DARLING_WIN=str(REPO / "wsl/darling-additions"))',
+      '    env_m = dict(os.environ, LUMENWING_DARLING_ADD=str(add_tmp), LUMENWING_DARLING_INST=str(inst_tmp), LUMENWING_DARLING_WIN=str(REPO / "wsl/darling-additions"))',
       '    subprocess.run(["bash", str(REPO / "wsl/apply-darling-additions.sh"), "--manifest-only"], env=env_m, check=True)',
       '    manifest = json.loads((add_tmp / "manifest.json").read_text())',
       '    comps = {s["component"]: s for s in manifest["stubs"]}',
@@ -273,10 +273,10 @@ const only = process.argv[2];
       '    macho_buf[512:512 + len(trie)] = trie',
       '    fw_bin = fw_dir / "SampleKit"; fw_bin.write_bytes(macho_buf)',
       '    fwl.reset_for_testing()',
-      '    os.environ["MACRUN_WARM_FRAMEWORKS"] = "1"',
-      '    os.environ["MACRUN_WARM_NO_CACHE"] = "1"',
-      '    os.environ["MACRUN_DARLING_MANIFEST"] = str(add_tmp / "manifest.json")',
-      '    os.environ["MACRUN_XCODE_FRAMEWORKS"] = str(tmp / "Frameworks")',
+      '    os.environ["LUMENWING_WARM_FRAMEWORKS"] = "1"',
+      '    os.environ["LUMENWING_WARM_NO_CACHE"] = "1"',
+      '    os.environ["LUMENWING_DARLING_MANIFEST"] = str(add_tmp / "manifest.json")',
+      '    os.environ["LUMENWING_XCODE_FRAMEWORKS"] = str(tmp / "Frameworks")',
       '    st = fwl.wait_until_warm(10.0)',
       '    assert st["completed"] and st["xcode_frameworks_warmed"] == 1 and st["darling_components"] == 17, st',
       '    assert fwl.lookup_warm_path_symbol(fw_bin, "_warm_toolbar_symbol") == (0, 0x200, None)',
@@ -293,12 +293,12 @@ const only = process.argv[2];
       '        pass',
       '    print("UILAT_5_OK")',
       '',
-      '    # 6. arm64-experiment.py MACRUN_WARM_FRAMEWORKS=1 default-on and =0 disable toggle',
+      '    # 6. arm64-experiment.py LUMENWING_WARM_FRAMEWORKS=1 default-on and =0 disable toggle',
       '    exp_path = str(REPO / "wsl/arm64-experiment.py")',
       '    for env_val, expected in ((None, True), ("0", False)):',
-      '        sub_env = dict(os.environ, MACRUN_XCODE_FRAMEWORKS=str(tmp / "Frameworks"), MACRUN_DARLING_MANIFEST=str(add_tmp / "manifest.json"))',
-      '        if env_val is None: sub_env.pop("MACRUN_WARM_FRAMEWORKS", None)',
-      '        else: sub_env["MACRUN_WARM_FRAMEWORKS"] = env_val',
+      '        sub_env = dict(os.environ, LUMENWING_XCODE_FRAMEWORKS=str(tmp / "Frameworks"), LUMENWING_DARLING_MANIFEST=str(add_tmp / "manifest.json"))',
+      '        if env_val is None: sub_env.pop("LUMENWING_WARM_FRAMEWORKS", None)',
+      '        else: sub_env["LUMENWING_WARM_FRAMEWORKS"] = env_val',
       '        out = subprocess.check_output(["python3", "-c", "import importlib.util, sys; s=importlib.util.spec_from_file_location(\'exp\', sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.WARM_FRAMEWORKS)", exp_path], env=sub_env, text=True).strip()',
       '        assert (out == "True") == expected, (env_val, out)',
       '    print("UILAT_6_OK")',
@@ -312,7 +312,7 @@ const only = process.argv[2];
     check(/UILAT_3_OK/.test(uout), 'input-fast: preserves public API and falls back cleanly when inotify is disabled', uout);
     check(/UILAT_4_OK/.test(uout), 'warm-load: apply-darling-additions.sh emits stub manifest with symbols and targets', uout);
     check(/UILAT_5_OK/.test(uout), 'warm-load: worker pre-expands Mach-O export tries for O(1) warm dlsym lookups', uout);
-    check(ur.status === 0 && /UILAT_6_OK/.test(uout), 'warm-load: arm64-experiment.py defaults MACRUN_WARM_FRAMEWORKS=1 and honors =0', uout);
+    check(ur.status === 0 && /UILAT_6_OK/.test(uout), 'warm-load: arm64-experiment.py defaults LUMENWING_WARM_FRAMEWORKS=1 and honors =0', uout);
   }
 }
 
@@ -328,9 +328,9 @@ async function e2e(name, file, verify, { timeout = 120000, env = {}, noRun = fal
     const { report, result } = await engine.convert(zip, { onLog: (m) => logs.push(m) });
     if (verify.convert) { verify.convert(report, result); }
     if (!result.exe || noRun) return;
-    process.env.MACRUN_TEST_OUT = out;
-    process.env.MACRUN_TEST_OUT_WSL = '/mnt/' + out[0].toLowerCase() + out.slice(2).replace(/\\/g, '/');
-    process.env.WSLENV = 'MACRUN_TEST_OUT_WSL';
+    process.env.LUMENWING_TEST_OUT = out;
+    process.env.LUMENWING_TEST_OUT_WSL = '/mnt/' + out[0].toLowerCase() + out.slice(2).replace(/\\/g, '/');
+    process.env.WSLENV = 'LUMENWING_TEST_OUT_WSL';
     Object.assign(process.env, env);
     engine.launch(result);
     const t0 = Date.now();
@@ -345,7 +345,7 @@ async function e2e(name, file, verify, { timeout = 120000, env = {}, noRun = fal
   } finally {
     fs.rmSync(out, { force: true });
     // A converted app that didn't quit (e.g. after a failure) would lock its folder for the next run.
-    try { require('child_process').execFileSync('powershell.exe', ['-NoProfile', '-Command', `Get-Process | Where-Object { $_.Path -like '${process.env.MACRUN_HOME.replace(/'/g, "''")}\\*' } | Stop-Process -Force`], { stdio: 'ignore', windowsHide: true }); } catch {}
+    try { require('child_process').execFileSync('powershell.exe', ['-NoProfile', '-Command', `Get-Process | Where-Object { $_.Path -like '${process.env.LUMENWING_HOME.replace(/'/g, "''")}\\*' } | Stop-Process -Force`], { stdio: 'ignore', windowsHide: true }); } catch {}
   }
 }
 

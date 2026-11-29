@@ -124,7 +124,7 @@ class ThreadedMachVM(MachVM):
         self.ulocks = {}             # address -> dict(opcode, owner thread or None, waiters [threads])
         self.registration = None
         self.switches = 0; self.active_event = None
-        self.deadline_preempt = os.environ.get('MACRUN_DEADLINE_PREEMPT') == '1'
+        self.deadline_preempt = os.environ.get('LUMENWING_DEADLINE_PREEMPT') == '1'
         self.deadline_preemptions = 0
         self.deadline_checked_at = 0
         from arm64_psynch import Psynch
@@ -135,7 +135,7 @@ class ThreadedMachVM(MachVM):
 
     # ----- scheduler -----------------------------------------------------------------------------------
     def save(self, thread):
-        if os.environ.get('MACRUN_NATIVE_THREAD_CONTEXT')=='1':
+        if os.environ.get('LUMENWING_NATIVE_THREAD_CONTEXT')=='1':
             from arm64_native_context import SavedContext
             saved=getattr(thread,'native_saved_context',None)
             if saved is None:
@@ -172,7 +172,7 @@ class ThreadedMachVM(MachVM):
     # Keep the historical slice unless the caller requests a shorter UI
     # quantum. A 500 ms slice can keep a runnable display thread off CPU for
     # many refresh intervals while another guest thread performs work.
-    SLICE_NS = int(os.environ.get('MACRUN_SLICE_NS', '500000000'))
+    SLICE_NS = int(os.environ.get('LUMENWING_SLICE_NS', '500000000'))
     slice_started = 0
     preemptions = 0
 
@@ -191,8 +191,8 @@ class ThreadedMachVM(MachVM):
         now = time.monotonic()
         if not force and now - self.__dict__.get('stderr_at', 0) < 2: return  # checked first: this runs after every kernel call
         self.stderr_at = now
-        folder = os.environ.get('MACRUN_LIVE_DIR')
-        if folder and os.environ.get('MACRUN_THREAD_CPU') == '1':  # per-guest-thread host time, sampled every 2 s
+        folder = os.environ.get('LUMENWING_LIVE_DIR')
+        if folder and os.environ.get('LUMENWING_THREAD_CPU') == '1':  # per-guest-thread host time, sampled every 2 s
             stamp = time.monotonic_ns(); current = self.__dict__.get('current')
             totals = {t.ident: getattr(t, 'cpu_ns', 0) + (stamp - getattr(self, 'slice_started', stamp) if t is current else 0) for t in self.threads.values()}
             with open(os.path.join(folder, 'threads-cpu.jsonl'), 'a') as stream: stream.write(__import__('json').dumps(dict(at=stamp, pid=os.getpid(), cpu=totals, kinds={t.ident: t.kind for t in self.threads.values()}, syscalls=self.__dict__.get('syscall_profile'))) + '\n')

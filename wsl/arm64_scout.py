@@ -1,4 +1,4 @@
-"""Scouting mode, the user's request (messages/CLAUDE-1-scouting-mode.md): see many stops in one run and fix them in a batch. Opt-in: MACRUN_SCOUT=<file>, off by default.
+"""Scouting mode, the user's request (messages/CLAUDE-1-scouting-mode.md): see many stops in one run and fix them in a batch. Opt-in: LUMENWING_SCOUT=<file>, off by default.
 
 At an unimplemented syscall, Mach trap, kernel RPC, WindowServer request or launchd routine it records what was asked, returns the real "not supported" error for that interface, and goes on.
 
@@ -17,11 +17,11 @@ NAMED=('not implemented','Unsupported','needs implementation','no value was synt
 
 
 def enabled():
-    return bool(os.environ.get('MACRUN_SCOUT'))
+    return bool(os.environ.get('LUMENWING_SCOUT'))
 
 
 def require_no_input():
-    if enabled() and os.environ.get('MACRUN_INPUT_DIR'):
+    if enabled() and os.environ.get('LUMENWING_INPUT_DIR'):
         raise ValueError('A scouting run takes no input: it proves nothing about a window, and is never for a click')
 
 
@@ -44,7 +44,7 @@ def note(kernel,kind,what,answer,pc=None):
         kernel.__dict__.setdefault('scouted_list',[]).append(entry)
     entry['count']+=1
     if entry['count']==1:
-        path=os.environ['MACRUN_SCOUT'];temporary=path+'.tmp'
+        path=os.environ['LUMENWING_SCOUT'];temporary=path+'.tmp'
         with open(temporary,'w') as stream:
             json.dump(dict(scouting=True,note='Proves nothing about a window. Only order 1 is sure; the others may be caused by the errors returned before them.',entries=list(entries.values())),stream,indent=1)
         os.replace(temporary,path)

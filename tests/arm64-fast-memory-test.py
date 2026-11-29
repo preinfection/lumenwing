@@ -28,10 +28,10 @@ class FastMemoryTests(unittest.TestCase):
         runner.run(CODE,CODE+4*count,state,1<<40,5_000_000)
     def reg(self,name):return self.machine.reg_read(globals()['UC_ARM64_REG_'+name.upper()])
     def test_off_unless_asked(self):
-        old=os.environ.pop('MACRUN_FAST_MEMORY',None)
+        old=os.environ.pop('LUMENWING_FAST_MEMORY',None)
         try:self.assertIsNone(arm64_fast_memory.install(Uc(UC_ARCH_ARM64,UC_MODE_ARM)))
         finally:
-            if old is not None:os.environ['MACRUN_FAST_MEMORY']=old
+            if old is not None:os.environ['LUMENWING_FAST_MEMORY']=old
     def test_unmapped_load_is_mapped_by_the_handler_and_resumes_at_the_load(self):
         self.machine.hook_add(UC_HOOK_MEM_UNMAPPED,self.mapper)
         self.run_guest(words(0x910004a5,0xf9400022,0x910004a5,0xf9000422,NOP),4,x1=FAR,x5=0) # add x5; ldr x2,[x1]; add x5; str x2,[x1,#8]

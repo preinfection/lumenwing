@@ -24,4 +24,4 @@ cd wsl/gap-stubs/CoreGraphics
 make clean && make test
 ```
 
-Enable runtime diagnostic logging to `stderr` via `MACRUN_CG_LOG=1` or `CGStubSetLoggingEnabled(true)`.
+Enable runtime diagnostic logging to `stderr` via `LUMENWING_CG_LOG=1` or `CGStubSetLoggingEnabled(true)`.

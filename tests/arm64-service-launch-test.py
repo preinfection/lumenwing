@@ -15,7 +15,7 @@ base.PRELUDE+=r"""
 #define XPC_MAIN ((void(*)(void(*)(void*)))N_xpc_main)
 """
 SERVICE='com.macrun.test.embedded'
-os.environ['MACRUN_LAUNCH_SERVICES']=SERVICE
+os.environ['LUMENWING_LAUNCH_SERVICES']=SERVICE
 CLIENT=r"""static void ignore(void*b,void*e){}
 static Block quiet=BLOCK(ignore);
 int main(){void*c=CREATE("SERVICE",0);if(!c)return 60;
@@ -170,7 +170,7 @@ class ServiceLaunch(unittest.TestCase):
             process=types.SimpleNamespace(spawn_children=True,spawn_child=spawn)
             token=launch._CURRENT_PROCESS.set(process)
             try:
-                with mock.patch.dict(os.environ,MACRUN_LAUNCH_SERVICES='com.apple.lsd.mapdb'):
+                with mock.patch.dict(os.environ,LUMENWING_LAUNCH_SERVICES='com.apple.lsd.mapdb'):
                     first=launch.launch_daemon(launchd,'com.apple.lsd.mapdb')
                     second=launch.launch_daemon(launchd,'com.apple.lsd.modifydb')
                     again=launch.launch_daemon(launchd,'com.apple.lsd.mapdb')
@@ -182,7 +182,7 @@ class ServiceLaunch(unittest.TestCase):
             self.assertTrue(launch.job_claims_event(types.SimpleNamespace(kernel=kernel,launched_services=launchd.launched_services),777,'none') is False)
     def test_a_service_not_on_the_list_is_unavailable_and_nothing_starts(self):
         # r61: real Xcode looks up ViewBridgeAuxiliary on its way to its window, and goes on without it. Launching everything would cost a guest each.
-        with mock.patch.dict(os.environ,MACRUN_LAUNCH_SERVICES='com.macrun.test.other'):
+        with mock.patch.dict(os.environ,LUMENWING_LAUNCH_SERVICES='com.macrun.test.other'):
             with tempfile.TemporaryDirectory() as name:
                 app=self.bundle(pathlib.Path(name),CLIENT_FAILS)
                 result=base.run(app,pathlib.Path(name),base.ProcessSupport(spawn_children=True))
@@ -192,7 +192,7 @@ class ServiceLaunch(unittest.TestCase):
         # r61: the live runner took the exec request for a stop, in the child, and wrote into the parent's folder.
         with tempfile.TemporaryDirectory() as name,tempfile.TemporaryDirectory() as live:
             app=self.bundle(pathlib.Path(name),CLIENT)
-            with mock.patch.dict(os.environ,MACRUN_LIVE_DIR=live):
+            with mock.patch.dict(os.environ,LUMENWING_LIVE_DIR=live):
                 result=base.run(app,pathlib.Path(name),base.ProcessSupport(spawn_children=True))
             self.assertEqual(result['exitCode'],42,result.get('stderr'))
             self.assertFalse((pathlib.Path(live)/'stop.json').exists())

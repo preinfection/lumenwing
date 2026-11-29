@@ -106,21 +106,21 @@ def fixed_rate_page(observed):
 
 
 def poll_refresh_page(kernel,force=False):
-    if os.environ.get('MACRUN_HOST_VBLANK_PAGE')!='1':return
+    if os.environ.get('LUMENWING_HOST_VBLANK_PAGE')!='1':return
     server=getattr(getattr(kernel,'launchd',None),'windowserver',None)
     name=getattr(server,'refresh_timing_memory',None)
     if name is None:return
     now=time.monotonic_ns()
     if not force and now<getattr(server,'host_refresh_poll_at',0):return
     server.host_refresh_poll_at=now+4_000_000
-    descriptor=os.environ.get('MACRUN_HOST_VBLANK_DESCRIPTOR_BASE')
+    descriptor=os.environ.get('LUMENWING_HOST_VBLANK_DESCRIPTOR_BASE')
     if descriptor:
         receiver=getattr(server,'native_timing_receiver',None)
         if receiver is None or receiver.owner!=os.getpid():
-            receiver=server.native_timing_receiver=NativeTimingReceiver(descriptor,os.environ.get('MACRUN_HOST_VBLANK_BIND','127.0.0.1'))
+            receiver=server.native_timing_receiver=NativeTimingReceiver(descriptor,os.environ.get('LUMENWING_HOST_VBLANK_BIND','127.0.0.1'))
         observed=receiver.poll()
     else:
-        path=os.environ.get('MACRUN_HOST_VBLANK_FILE')
+        path=os.environ.get('LUMENWING_HOST_VBLANK_FILE')
         observed=host_timing(path) if path else None
     identity=(observed['windows_pid'],observed['sequence']) if observed else None
     if identity==getattr(server,'host_refresh_identity',None) and not force:return

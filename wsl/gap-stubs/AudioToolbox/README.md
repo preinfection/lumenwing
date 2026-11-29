@@ -4,7 +4,7 @@ Self-contained C and Objective-C implementation providing **100% standalone cove
 
 ## Implemented Subsystems
 
-- **Diagnostic Call Logger (`additions.c`):** Atomic call counters (`ATAdditionsGetLoggedCallCount`) and optional `MACRUN_AT_LOG=1` stderr trace logging.
+- **Diagnostic Call Logger (`additions.c`):** Atomic call counters (`ATAdditionsGetLoggedCallCount`) and optional `LUMENWING_AT_LOG=1` stderr trace logging.
 - **`AudioServices` System Sound & Completion Block Engine (`additions.c`):** `AudioServicesCreateSystemSoundID`, `DisposeSystemSoundID`, `PlaySystemSound`, `PlayAlertSound`, `PlaySystemSoundWithCompletion` (Clang Block ABI invocation), `StopSystemSound`, `GetPropertyInfo`, `GetProperty`, `SetProperty`.
 - **`AudioComponent` Registry & `AudioUnit` DSP Engine (`additions.c`):** Wildcard component discovery across 6 built-in Apple units, stream-format/sample-rate/slice properties, property-change listener callbacks, parameter table, and `AudioUnitRender` callback/silence execution.
 - **`AudioFormat`, RIFF/WAVE `AudioFile`, `ExtAudioFile` & `ExtendedAudioBufferList` (`additions.c`):** Canonical ASBD layout calculation, RIFF/WAVE header parser via URL or custom `AudioFileOpenWithCallbacks`, `ExtAudioFileRead` `int16 -> float32` PCM frame conversion, 64-byte-aligned `ExtendedAudioBufferList_Create`/`Prepare`/`Destroy`, and `CACentralStateDump*`.

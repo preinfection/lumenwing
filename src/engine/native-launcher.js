@@ -8,8 +8,8 @@ const { launchNative } = require('./runners/native');
   try { await launchNative(manifest); }
   catch (error) {
     const message = `${manifest.name || 'Mac app'} couldn't start.\n\n${error.message}`;
-    const script = 'Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($env:MACRUN_LAUNCH_ERROR, "macrun") | Out-Null';
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, env: { ...process.env, MACRUN_LAUNCH_ERROR: message } });
+    const script = 'Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($env:LUMENWING_LAUNCH_ERROR, "macrun") | Out-Null';
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, env: { ...process.env, LUMENWING_LAUNCH_ERROR: message } });
     process.exitCode = 1;
   }
 })().catch((error) => { console.error(error.message); process.exitCode = 1; });

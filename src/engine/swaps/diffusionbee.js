@@ -77,7 +77,7 @@ async function prepare(report, outDir, onLog) {
   seedModelRecord(modelFile);
   return {
     notes: ['Image engine swapped: Apple-chip engine replaced by stable-diffusion.cpp (Windows, Vulkan GPU) with Stable Diffusion 1.5'],
-    redirects: [{ match: 'core/diffusionbee_backend', script, env: { MACRUN_SD_EXE: exe, MACRUN_SD_MODEL: modelFile } }],
+    redirects: [{ match: 'core/diffusionbee_backend', script, env: { LUMENWING_SD_EXE: exe, LUMENWING_SD_MODEL: modelFile } }],
   };
 }
 

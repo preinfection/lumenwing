@@ -4,7 +4,7 @@
 Scope (skeleton phase):
 - Locate and load the platform Vulkan loader (`libvulkan.so.1` in WSL/Linux,
   `vulkan-1.dll` on Windows, `libvulkan.1.dylib` on macOS, or an explicit path
-  via `MACRUN_VULKAN_LIB`).
+  via `LUMENWING_VULKAN_LIB`).
 - Query loader API version, instance layers, and instance extensions.
 - Create and destroy a `VkInstance`.
 - Enumerate `VkPhysicalDevice` handles with device properties, queue families,
@@ -371,7 +371,7 @@ class VulkanPhysicalDevice:
 # ---------------------------------------------------------------------------
 
 def default_loader_candidates() -> list[str]:
-    override = os.environ.get('MACRUN_VULKAN_LIB')
+    override = os.environ.get('LUMENWING_VULKAN_LIB')
     if override:
         return [override]
     if sys.platform.startswith('linux'):
@@ -411,7 +411,7 @@ def rank_physical_devices(
     allow_cpu: bool = True,
 ) -> list[VulkanPhysicalDevice]:
     """Return eligible devices ordered from highest to lowest selection priority."""
-    target = (preferred_name if preferred_name is not None else os.environ.get('MACRUN_VULKAN_DEVICE', '')).strip().lower()
+    target = (preferred_name if preferred_name is not None else os.environ.get('LUMENWING_VULKAN_DEVICE', '')).strip().lower()
     eligible: list[VulkanPhysicalDevice] = []
     for dev in devices:
         if require_graphics and dev.graphics_queue_family is None:

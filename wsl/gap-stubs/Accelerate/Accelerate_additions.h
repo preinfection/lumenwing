@@ -1,5 +1,5 @@
-#ifndef MACRUN_ACCELERATE_ADDITIONS_H
-#define MACRUN_ACCELERATE_ADDITIONS_H
+#ifndef LUMENWING_ACCELERATE_ADDITIONS_H
+#define LUMENWING_ACCELERATE_ADDITIONS_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -1097,4 +1097,4 @@ vImage_Error vImageConvert_XRGB2101010WTo444Yp10_CbCr10(const vImage_Buffer *src
 }
 #endif
 
-#endif /* MACRUN_ACCELERATE_ADDITIONS_H */
+#endif /* LUMENWING_ACCELERATE_ADDITIONS_H */

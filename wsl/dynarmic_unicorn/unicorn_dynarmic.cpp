@@ -21,7 +21,7 @@
 //   returns; those are handed to the translator as NOP / BR / BLR / RET. LDRAA/LDRAB become plain LDR when the offset
 //   encodes. Everything else Dynarmic does not decode (LSE atomics, PACGA, XPAC*, FP16, ...) is executed by the real
 //   Unicorn, one instruction at a time, on the same host memory: compatibility first, and each such instruction is
-//   counted (MACRUN_DYNARMIC_STATS=1) so the frequent ones can be translated natively.
+//   counted (LUMENWING_DYNARMIC_STATS=1) so the frequent ones can be translated natively.
 // - SVC reaches UC_HOOK_INTR as interrupt 2 with pc past the svc; an undefined instruction as interrupt 1 with pc on it.
 // - CNTVCT/CNTPCT: host CLOCK_MONOTONIC / 16 at 62.5 MHz, as Unicorn's QEMU timer.
 #include <algorithm>
@@ -89,7 +89,7 @@ Fallback& fallback() {
     static Fallback f;
     static std::once_flag once;
     std::call_once(once, [] {
-        const char* path = getenv("MACRUN_DYNARMIC_FALLBACK");
+        const char* path = getenv("LUMENWING_DYNARMIC_FALLBACK");
         if (!path) path = "/root/macrun-tools/unicorn-src/unicorn-2.1.4/build-macrun/libunicorn.so.2";
         f.lib = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
         if (!f.lib) { fprintf(stderr, "unicorn-dynarmic: cannot load fallback %s: %s\n", path, dlerror()); return; }
@@ -282,13 +282,13 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
     std::unordered_map<uint32_t, uint64_t> fallback_by_class;
     std::unordered_map<uint32_t, uint32_t> fallback_example;
     std::unordered_map<int64_t, uint64_t> svc_by_number;
-    // MACRUN_DYNARMIC_STATS_MARK=<path>: counters between <path>.begin and <path>.end appearing (checked every 1024 events)
+    // LUMENWING_DYNARMIC_STATS_MARK=<path>: counters between <path>.begin and <path>.end appearing (checked every 1024 events)
     std::unordered_map<uint64_t, uint64_t> trap_by_pc;
     std::unordered_map<int64_t, uint64_t> win_svc_begin, win_svc_end; std::unordered_map<uint64_t, uint64_t> win_trap_begin, win_trap_end;
     int win_state = 0; uint64_t win_events = 0; double win_begin_s = 0, win_end_s = 0; uint64_t win_code_begin = 0, win_code_end = 0;
     void window_tick() {
         if (!stats || win_state >= 2 || (++win_events & 1023)) return;
-        const char* mark = getenv("MACRUN_DYNARMIC_STATS_MARK");
+        const char* mark = getenv("LUMENWING_DYNARMIC_STATS_MARK");
         if (!mark) return;
         std::string path = std::string(mark) + (win_state == 0 ? ".begin" : ".end");
         if (FILE* f = fopen(path.c_str(), "r")) {
@@ -313,7 +313,7 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         void* t = mmap(nullptr, page_table_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (t == MAP_FAILED) return false;
         page_table = static_cast<void**>(t);
-        stats = getenv("MACRUN_DYNARMIC_STATS") && !strcmp(getenv("MACRUN_DYNARMIC_STATS"), "1");
+        stats = getenv("LUMENWING_DYNARMIC_STATS") && !strcmp(getenv("LUMENWING_DYNARMIC_STATS"), "1");
         monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
         Dynarmic::A64::UserConfig c{};
         c.callbacks = this;
@@ -326,9 +326,9 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         c.silently_mirror_page_table = true;
         c.absolute_offset_page_table = false;
         c.page_table_pointer_mask_bits = 1;  // bit 0 = read-only page
-        c.detect_misaligned_access_via_page_table = getenv("MACRUN_DYNARMIC_NO_MISALIGN") ? 0 : (16 | 32 | 64 | 128);
+        c.detect_misaligned_access_via_page_table = getenv("LUMENWING_DYNARMIC_NO_MISALIGN") ? 0 : (16 | 32 | 64 | 128);
         c.only_detect_misalignment_via_page_table_on_page_boundary = true;
-        c.check_halt_on_memory_access = !getenv("MACRUN_DYNARMIC_NO_HALTCHECK");
+        c.check_halt_on_memory_access = !getenv("LUMENWING_DYNARMIC_NO_HALTCHECK");
         c.enable_cycle_counting = false;
         c.define_unpredictable_behaviour = true;
         c.hook_data_cache_operations = true;
@@ -337,14 +337,14 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         // Dynarmic clears its whole code cache when it fills. Xcode's code footprint thrashed the 128 MiB default (measured:
         // 267k instructions recompiled in 7.7 s of scrolling, 17k with 1 GiB). Pages are committed only as code is emitted.
         c.code_cache_size = size_t(1024) * 1024 * 1024;
-        if (const char* mb = getenv("MACRUN_DYNARMIC_CODE_CACHE_MB")) {
+        if (const char* mb = getenv("LUMENWING_DYNARMIC_CODE_CACHE_MB")) {
             long v = strtol(mb, nullptr, 10);
             if (v >= 16 && v <= 2000) c.code_cache_size = size_t(v) * 1024 * 1024;
         }
-        if (getenv("MACRUN_DYNARMIC_UNSAFE") && !strcmp(getenv("MACRUN_DYNARMIC_UNSAFE"), "1")) c.unsafe_optimizations = true;
-        // MACRUN_DYNARMIC_UNSAFE_FLAGS=<hex OptimizationFlag bits>, e.g. 0x40000 Unsafe_InaccurateNaN: the flag above alone
+        if (getenv("LUMENWING_DYNARMIC_UNSAFE") && !strcmp(getenv("LUMENWING_DYNARMIC_UNSAFE"), "1")) c.unsafe_optimizations = true;
+        // LUMENWING_DYNARMIC_UNSAFE_FLAGS=<hex OptimizationFlag bits>, e.g. 0x40000 Unsafe_InaccurateNaN: the flag above alone
         // enables nothing, Dynarmic also needs the unsafe bits in `optimizations`.
-        if (const char* bits = getenv("MACRUN_DYNARMIC_UNSAFE_FLAGS")) {
+        if (const char* bits = getenv("LUMENWING_DYNARMIC_UNSAFE_FLAGS")) {
             unsigned long v = strtoul(bits, nullptr, 0) & 0x001F0000u;
             if (v) { c.unsafe_optimizations = true; c.optimizations |= Dynarmic::OptimizationFlag(v); }
         }
@@ -1402,7 +1402,7 @@ UNICORN_EXPORT uc_err uc_free(void* mem) { free(mem); return UC_ERR_OK; }
 UNICORN_EXPORT uc_err uc_hook_add(uc_engine* uc, uc_hook* hh, int type, void* callback, void* user_data, uint64_t begin, uint64_t end, ...) {
     const int supported = UC_HOOK_INTR | UC_HOOK_CODE | UC_HOOK_MEM_UNMAPPED | UC_HOOK_TLB_FILL | UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE;
     if (type & ~supported) {  // block, slow memory and instruction hooks: not on this CPU
-        if (getenv("MACRUN_DYNARMIC_HOOK_LOG")) fprintf(stderr, "unicorn-dynarmic: refused hook type %#x range %#llx-%#llx\n", type, (unsigned long long)begin, (unsigned long long)end);
+        if (getenv("LUMENWING_DYNARMIC_HOOK_LOG")) fprintf(stderr, "unicorn-dynarmic: refused hook type %#x range %#llx-%#llx\n", type, (unsigned long long)begin, (unsigned long long)end);
         return UC_ERR_HOOK;
     }
     auto h = std::make_unique<Hook>(Hook{type, callback, user_data, begin, end});
@@ -1589,7 +1589,7 @@ UNICORN_EXPORT void uc_macrun_mirror_counts(uc_engine* uc, uint64_t* v) { v[0] =
 UNICORN_EXPORT void uc_macrun_dynarmic_counts(uc_engine* uc, uint64_t* v) {
     v[0] = uc->fallback_steps; v[1] = uc->hook_traps; v[2] = uc->faults; v[3] = uc->svcs; v[4] = uc->slow_loads; v[5] = uc->slow_stores; v[6] = uc->pacgas;
 }
-// Top fallback instruction classes (word & 0xffc00000), for MACRUN_DYNARMIC_STATS=1. Returns how many were written.
+// Top fallback instruction classes (word & 0xffc00000), for LUMENWING_DYNARMIC_STATS=1. Returns how many were written.
 UNICORN_EXPORT int uc_macrun_dynarmic_fallback_classes(uc_engine* uc, uint32_t* classes, uint64_t* counts, int max) {
     std::vector<std::pair<uint64_t, uint32_t>> v;
     for (auto& [k, n] : uc->fallback_by_class) v.emplace_back(n, k);

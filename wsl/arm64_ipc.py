@@ -952,7 +952,7 @@ class IPCKernel(ThreadedMachVM):
         if world is not None:world.poll()
         return awakened
     def expire_earliest_deadline(self):
-        if os.environ.get('MACRUN_INPUT_DIR'):
+        if os.environ.get('LUMENWING_INPUT_DIR'):
             from arm64_window_input import poll_input
             from arm64_window_input_fast import wait_for_input
             if poll_input(self):return

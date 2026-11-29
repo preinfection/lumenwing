@@ -112,7 +112,7 @@ static void nw_free_mem(void *ptr) {
 static void nw_log_msg(const char *api, const char *detail) {
     __atomic_fetch_add(&g_nw_log_count, 1, __ATOMIC_RELAXED);
     if (g_nw_log_enabled < 0) {
-        const char *env = getenv("MACRUN_NW_LOG");
+        const char *env = getenv("LUMENWING_NW_LOG");
         g_nw_log_enabled = (env && env[0] != '\0' && env[0] != '0') ? 1 : 0;
     }
     if (g_nw_log_enabled) {

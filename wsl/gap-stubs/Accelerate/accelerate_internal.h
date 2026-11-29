@@ -1,5 +1,5 @@
-#ifndef MACRUN_ACCELERATE_INTERNAL_H
-#define MACRUN_ACCELERATE_INTERNAL_H
+#ifndef LUMENWING_ACCELERATE_INTERNAL_H
+#define LUMENWING_ACCELERATE_INTERNAL_H
 
 #include "Accelerate_additions.h"
 
@@ -28,8 +28,8 @@ static inline bool accel_logging_enabled(void) {
     if (__builtin_expect(st >= 0, 1)) {
         return st != 0;
     }
-    const char *env = getenv("MACRUN_ACCELERATE_LOG");
-    if (!env) env = getenv("MACRUN_GAP_TRACE");
+    const char *env = getenv("LUMENWING_ACCELERATE_LOG");
+    if (!env) env = getenv("LUMENWING_GAP_TRACE");
     int enabled = (env && env[0] && env[0] != '0') ? 1 : 0;
     atomic_store_explicit(&g_accel_log_state, enabled, memory_order_relaxed);
     return enabled != 0;
@@ -158,4 +158,4 @@ static inline int16_t accel_clamp_s16_float(float v) {
     return (int16_t)lrintf(v);
 }
 
-#endif /* MACRUN_ACCELERATE_INTERNAL_H */
+#endif /* LUMENWING_ACCELERATE_INTERNAL_H */

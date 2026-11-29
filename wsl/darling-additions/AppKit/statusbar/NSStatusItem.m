@@ -9,7 +9,7 @@
  * the menu. Custom views (-setView:) live inside the strip.
  *
  * Replaces Cocotron's NSStatusItem.m, which only implemented the Win32 tray.
- * Debug: MACRUN_STATUS_OPEN_MENU=<seconds> opens the first item's menu (or
+ * Debug: LUMENWING_STATUS_OPEN_MENU=<seconds> opens the first item's menu (or
  * performs its click) after that many seconds, for tests without input.
  */
 #import <AppKit/AppKit.h>
@@ -77,9 +77,9 @@ static BOOL gEscapePosted = NO;
 @end
 
 /* diagnostics go to a file: NSLog output stops reaching stderr once some
-   apps finish launching. MACRUN_STATUS_LOG=1 -> /tmp/macrun-status.log (Linux /tmp) */
+   apps finish launching. LUMENWING_STATUS_LOG=1 -> /tmp/macrun-status.log (Linux /tmp) */
 static void stripLog(NSString *format, ...) {
-    if (getenv("MACRUN_STATUS_LOG") == NULL && getenv("MACRUN_STATUS_OPEN_MENU") == NULL)
+    if (getenv("LUMENWING_STATUS_LOG") == NULL && getenv("LUMENWING_STATUS_OPEN_MENU") == NULL)
         return;
     va_list ap;
     va_start(ap, format);
@@ -189,7 +189,7 @@ static NSStatusItem *gHighlighted = nil;
 + (void) layoutNow {
     gLayoutPending = NO;
     NSArray *items = [self visibleItems];
-    stripLog(@"layout %lu item(s), debug env=%s", (unsigned long) [items count], getenv("MACRUN_STATUS_OPEN_MENU") ?: "(none)");
+    stripLog(@"layout %lu item(s), debug env=%s", (unsigned long) [items count], getenv("LUMENWING_STATUS_OPEN_MENU") ?: "(none)");
 
     if ([items count] == 0) {
         [gStripWindow orderOut: nil];
@@ -242,7 +242,7 @@ static NSStatusItem *gHighlighted = nil;
     [gStripWindow displayIfNeeded];
 
     static BOOL debugScheduled = NO;
-    const char *debug = getenv("MACRUN_STATUS_OPEN_MENU");
+    const char *debug = getenv("LUMENWING_STATUS_OPEN_MENU");
     if (debug != NULL && !debugScheduled) {
         debugScheduled = YES;
         stripLog(@"%lu item(s); will open a menu in %s s", (unsigned long) [items count], debug);
@@ -287,7 +287,7 @@ static NSStatusItem *gHighlighted = nil;
    change), so a Cocotron menu would wait forever and freeze the app. X does
    see the pointer leave the app's windows (macrun-x11focus.m records it): if
    the pointer has been away from the strip and menu for a few seconds, close
-   the menu as an outside click would. MACRUN_STATUS_MENU_STAYS=1 disables it
+   the menu as an outside click would. LUMENWING_STATUS_MENU_STAYS=1 disables it
    (tests that open menus without a pointer). */
 static const NSTimeInterval kMenuAwayTimeout = 3.0;
 static NSTimeInterval gMenuOpenedAt = 0;
@@ -296,7 +296,7 @@ static NSTimeInterval gMenuOpenedAt = 0;
 }
 
 + (void) menuWatchdog: (NSTimer *) timer {
-    if (gTrackingMenu == nil || getenv("MACRUN_STATUS_MENU_STAYS") != NULL)
+    if (gTrackingMenu == nil || getenv("LUMENWING_STATUS_MENU_STAYS") != NULL)
         return;
     id display = [NSDisplay currentDisplay];
     SEL leftAtSel = @selector(macrunPointerLeftAt);
@@ -319,7 +319,7 @@ static NSTimeInterval gMenuOpenedAt = 0;
     /* a real left click on the first item, through the event queue, so the app
        sees the same current event as for a user's click */
     NSRect r = [self rectOfItem: [items objectAtIndex: 0]];
-    BOOL right = getenv("MACRUN_STATUS_DEBUG_RIGHT") != NULL;
+    BOOL right = getenv("LUMENWING_STATUS_DEBUG_RIGHT") != NULL;
     NSEvent *click = [NSEvent mouseEventWithType: right ? NSRightMouseDown : NSLeftMouseDown
                                         location: NSMakePoint(NSMidX(r), NSMidY(r))
                                    modifierFlags: 0

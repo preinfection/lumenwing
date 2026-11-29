@@ -80,7 +80,7 @@ def stream_endpoint(descriptor):
 class FrameStreamPublisher:
     def __init__(self, descriptor, bind_host=None):
         self.descriptor = pathlib.Path(descriptor)
-        bind_host=local_stream_host(bind_host or os.environ.get('MACRUN_FRAME_BIND','127.0.0.1'))
+        bind_host=local_stream_host(bind_host or os.environ.get('LUMENWING_FRAME_BIND','127.0.0.1'))
         self.listener = socket.socket()
         self.latest = None
         self.sent = None

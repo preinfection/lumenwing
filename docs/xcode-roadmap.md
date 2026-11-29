@@ -25,7 +25,7 @@ Extraction destination: /root/macrun-apps/Xcode27_2/Xcode.app in Ubuntu-24.04.
 5. Demonstrate a real build and tests using the selected Xcode toolchain and SDKs. Test xcodebuild, build services and dependency resolution separately.
 6. Demonstrate LLDB launch/attach, breakpoints, stepping and variable inspection.
 7. Demonstrate Simulator boot, app installation, execution and debugging. Device services and signing require separate measured checks and user-controlled authentication.
-8. Package supported behavior in macrun and run regression tests. Mark each feature verified, partial, blocked or untested. Do not label the result "100% working" without evidence.
+8. Package supported behavior in Lumenwing and run regression tests. Mark each feature verified, partial, blocked or untested. Do not label the result "100% working" without evidence.
 
 This is an experimental compatibility project. Limited ARM64 guest execution is demonstrated; the complete Darwin execution/runtime milestone and the full requested Xcode outcome are not available.
 

@@ -21,7 +21,7 @@ Provides complete implementations for all **181** missing `ImageIO.framework` sy
 
 ## Logging
 
-All stub entry points log invocations and parameters to `stderr` (`[ImageIO-stub] <fn>(...)`). Set `MACRUN_IMAGEIO_LOG=0` to silence stderr logging while preserving the internal atomic call counter (`iio_get_logged_call_count()`).
+All stub entry points log invocations and parameters to `stderr` (`[ImageIO-stub] <fn>(...)`). Set `LUMENWING_IMAGEIO_LOG=0` to silence stderr logging while preserving the internal atomic call counter (`iio_get_logged_call_count()`).
 
 ## Build & Test
 

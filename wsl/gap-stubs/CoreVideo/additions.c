@@ -13,7 +13,7 @@
  * ============================================================================ */
 
 static atomic_uint_fast64_t g_cv_call_count = 0;
-static int g_cv_log_stderr = -1; /* -1 = uninitialized, check MACRUN_CV_LOG */
+static int g_cv_log_stderr = -1; /* -1 = uninitialized, check LUMENWING_CV_LOG */
 static pthread_mutex_t g_cv_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_cv_last_func[96] = "";
 
@@ -41,7 +41,7 @@ void CVAdditionsLogCall(const char *func, const char *fmt, ...) {
     atomic_fetch_add(&g_cv_call_count, 1);
     pthread_mutex_lock(&g_cv_log_mutex);
     if (g_cv_log_stderr < 0) {
-        const char *env = getenv("MACRUN_CV_LOG");
+        const char *env = getenv("LUMENWING_CV_LOG");
         g_cv_log_stderr = (env && *env && strcmp(env, "0") != 0) ? 1 : 0;
     }
     if (func) {

@@ -3,10 +3,10 @@
 # that decides whether Xcode makes each 16.7 ms display-link slot). Usage: cpf.sh <label> [extra env...]
 label=$1; shift
 D=/mnt/c/Users/ekfb2/Documents/Codex/2026-11-27/files-mentioned-by-the-user-xcode/work/dyn
-bash $D/source-ab.sh cpf-$label ${LIB:-/root/macrun-tools/dynarmic-unicorn} MACRUN_THREAD_CPU=1 MACRUN_TCG_DYLD=1 MACRUN_NATIVE_SELECTOR=1 MACRUN_SCROLL_TRACE=0 \
-  MACRUN_PAC_LIBRARY=/root/macrun-tools/unicorn-fast/libmacrun_pac_service.so MACRUN_NATIVE_PAC_INTERRUPT=1 MACRUN_NATIVE_CLOCK=1 \
-  MACRUN_NATIVE_TLV=/root/macrun-tools/unicorn-fast/libmacrun_tlv_v1.so MACRUN_CA_LEAN_CAPTURE=1 MACRUN_CA_CAPTURE_CONTEXT=1 \
-  MACRUN_SCROLL_RATE=60 MACRUN_SCROLL_EVENTS=600 MACRUN_SCROLL_SETTLE=10 "$@" > /dev/null 2>&1
+bash $D/source-ab.sh cpf-$label ${LIB:-/root/macrun-tools/dynarmic-unicorn} LUMENWING_THREAD_CPU=1 LUMENWING_TCG_DYLD=1 LUMENWING_NATIVE_SELECTOR=1 LUMENWING_SCROLL_TRACE=0 \
+  LUMENWING_PAC_LIBRARY=/root/macrun-tools/unicorn-fast/libmacrun_pac_service.so LUMENWING_NATIVE_PAC_INTERRUPT=1 LUMENWING_NATIVE_CLOCK=1 \
+  LUMENWING_NATIVE_TLV=/root/macrun-tools/unicorn-fast/libmacrun_tlv_v1.so LUMENWING_CA_LEAN_CAPTURE=1 LUMENWING_CA_CAPTURE_CONTEXT=1 \
+  LUMENWING_SCROLL_RATE=60 LUMENWING_SCROLL_EVENTS=600 LUMENWING_SCROLL_SETTLE=10 "$@" > /dev/null 2>&1
 run=$(head -1 /root/macrun-prof/source-cpf-$label.txt | tr -d '\r')
 python3 - "$run" "$label" <<'PY'
 import json, glob, os, sys, statistics

@@ -5,7 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { extractWith7z } = require('./extract');
 
-const ROOT = process.env.MACRUN_HOME || path.join(process.env.LOCALAPPDATA || path.join(require('os').homedir(), '.macrun'), 'macrun');
+const ROOT = process.env.LUMENWING_HOME || path.join(process.env.LOCALAPPDATA || path.join(require('os').homedir(), '.macrun'), 'macrun');
 const dirs = {
   root: ROOT,
   runtimes: path.join(ROOT, 'runtimes'),

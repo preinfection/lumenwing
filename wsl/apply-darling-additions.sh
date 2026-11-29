@@ -12,12 +12,12 @@
 #   gap:<component> builds a standalone experimental gap library in the staging
 #   directory; it never replaces an installed Darling framework.
 set -e
-SRC="${MACRUN_DARLING_SRC:-/root/darling/src}"
-BUILD="${MACRUN_DARLING_BUILD:-/root/darling/build}"
-INST="${MACRUN_DARLING_INST:-/usr/local/libexec/darling}"
-ADD="${MACRUN_DARLING_ADD:-/root/macrun-darling-additions}"
-WIN="${MACRUN_DARLING_WIN:-/mnt/c/Users/ekfb2/projects/macrun/wsl/darling-additions}"
-GAP_STUBS="${MACRUN_GAP_STUBS:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/gap-stubs}"
+SRC="${LUMENWING_DARLING_SRC:-/root/darling/src}"
+BUILD="${LUMENWING_DARLING_BUILD:-/root/darling/build}"
+INST="${LUMENWING_DARLING_INST:-/usr/local/libexec/darling}"
+ADD="${LUMENWING_DARLING_ADD:-/root/macrun-darling-additions}"
+WIN="${LUMENWING_DARLING_WIN:-/mnt/c/Users/ekfb2/projects/macrun/wsl/darling-additions}"
+GAP_STUBS="${LUMENWING_GAP_STUBS:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/gap-stubs}"
 
 NOBUILD=
 MANIFEST_ONLY=
@@ -392,7 +392,7 @@ emit_manifest
 
 if [ ${#OUTPUTS[@]} -gt 0 ]; then
   cd "$BUILD"
-  ninja -k 0 -j"${MACRUN_BUILD_JOBS:-2}" "${OUTPUTS[@]}"
+  ninja -k 0 -j"${LUMENWING_BUILD_JOBS:-2}" "${OUTPUTS[@]}"
 fi
 
 # install each output over the copy Darling uses (backup once)

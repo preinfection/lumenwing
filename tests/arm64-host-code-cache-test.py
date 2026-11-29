@@ -15,7 +15,7 @@ for page in range(8192):
 selected=[pointer for group in [v for v in buckets.values() if len(v)>=8][:128] for pointer in group[:8]]
 assert len(selected)==1024
 u=Uc(UC_ARCH_ARM64,UC_MODE_ARM);guest=0x100000000;stop=0x200000000
-if os.environ.get('MACRUN_CPU_PAGE_SIZE'):u.ctl_set_page_size(int(os.environ['MACRUN_CPU_PAGE_SIZE']))
+if os.environ.get('LUMENWING_CPU_PAGE_SIZE'):u.ctl_set_page_size(int(os.environ['LUMENWING_CPU_PAGE_SIZE']))
 for index,pointer in enumerate(selected):
     c.memmove(pointer,struct.pack('<2I',0xd2800000|((index+1)<<5),0xd65f03c0),8)
     u.mem_map_ptr(guest+index*8192,4096,UC_PROT_ALL,pointer)

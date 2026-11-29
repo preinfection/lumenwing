@@ -7,7 +7,7 @@ Isolates the post-fast-memory hot path identified in /root/macrun-prof/spy-r81.r
   - MachVM.tagged_views / available / writable_pointer / unmap_owned / deallocate / protect
 
 Usage (inside WSL):
-  LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast MACRUN_FAST_MEMORY=1 \
+  LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast LUMENWING_FAST_MEMORY=1 \
       python3 wsl/bench_vm_churn.py [--repeats 3] [--json]
 """
 import argparse
@@ -394,8 +394,8 @@ def run_end_to_end_experiment(exe_path: Path, iters: int):
     experiment = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(experiment)
 
-    old_prof = os.environ.get('MACRUN_VM_PROFILE')
-    os.environ['MACRUN_VM_PROFILE'] = '1'
+    old_prof = os.environ.get('LUMENWING_VM_PROFILE')
+    os.environ['LUMENWING_VM_PROFILE'] = '1'
     try:
         t0 = time.perf_counter()
         result = experiment.run_image(
@@ -412,9 +412,9 @@ def run_end_to_end_experiment(exe_path: Path, iters: int):
         elapsed = time.perf_counter() - t0
     finally:
         if old_prof is None:
-            os.environ.pop('MACRUN_VM_PROFILE', None)
+            os.environ.pop('LUMENWING_VM_PROFILE', None)
         else:
-            os.environ['MACRUN_VM_PROFILE'] = old_prof
+            os.environ['LUMENWING_VM_PROFILE'] = old_prof
 
     if result.get('exitCode') != 42:
         raise RuntimeError(f"End-to-end run_image failed: {result.get('status')} {result.get('error')}")

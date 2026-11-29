@@ -117,21 +117,21 @@ Reg Next(Reg r) { return static_cast<Reg>(static_cast<size_t>(r) + 1); }
 
 }  // namespace
 
-#define MACRUN_ATOMIC_FAMILY(NAME, OP)                                                                               \
+#define LUMENWING_ATOMIC_FAMILY(NAME, OP)                                                                               \
     bool TranslatorVisitor::NAME##B(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return Atomic(*this, 1, AtomicOp::OP, Rs, Rn, Rt); } \
     bool TranslatorVisitor::NAME##H(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return Atomic(*this, 2, AtomicOp::OP, Rs, Rn, Rt); } \
     bool TranslatorVisitor::NAME(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return Atomic(*this, sz ? 8 : 4, AtomicOp::OP, Rs, Rn, Rt); }
 
-MACRUN_ATOMIC_FAMILY(LDADD, Add)
-MACRUN_ATOMIC_FAMILY(LDCLR, Clr)
-MACRUN_ATOMIC_FAMILY(LDEOR, Eor)
-MACRUN_ATOMIC_FAMILY(LDSET, Set)
-MACRUN_ATOMIC_FAMILY(LDSMAX, Smax)
-MACRUN_ATOMIC_FAMILY(LDSMIN, Smin)
-MACRUN_ATOMIC_FAMILY(LDUMAX, Umax)
-MACRUN_ATOMIC_FAMILY(LDUMIN, Umin)
-MACRUN_ATOMIC_FAMILY(SWP, Swp)
-#undef MACRUN_ATOMIC_FAMILY
+LUMENWING_ATOMIC_FAMILY(LDADD, Add)
+LUMENWING_ATOMIC_FAMILY(LDCLR, Clr)
+LUMENWING_ATOMIC_FAMILY(LDEOR, Eor)
+LUMENWING_ATOMIC_FAMILY(LDSET, Set)
+LUMENWING_ATOMIC_FAMILY(LDSMAX, Smax)
+LUMENWING_ATOMIC_FAMILY(LDSMIN, Smin)
+LUMENWING_ATOMIC_FAMILY(LDUMAX, Umax)
+LUMENWING_ATOMIC_FAMILY(LDUMIN, Umin)
+LUMENWING_ATOMIC_FAMILY(SWP, Swp)
+#undef LUMENWING_ATOMIC_FAMILY
 
 bool TranslatorVisitor::CASB(bool, Reg Rs, bool, Reg Rn, Reg Rt) { return CompareAndSwap(*this, 1, Rs, Rn, Rt); }
 bool TranslatorVisitor::CASH(bool, Reg Rs, bool, Reg Rn, Reg Rt) { return CompareAndSwap(*this, 2, Rs, Rn, Rt); }

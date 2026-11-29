@@ -34,10 +34,10 @@ verified. A frame's source token is stable guest-task identity; source epoch
 is the actual producer host PID. Input to Xcode requires both to match.
 Neither field replaces an Apple identity or constitutes authentication.
 When eventually ready, `--input-directory` names the exact source runtime's
-`MACRUN_INPUT_DIR` on Windows. It does not enable input. Frame storage and
+`LUMENWING_INPUT_DIR` on Windows. It does not enable input. Frame storage and
 source input can be separate; the companion never polls or consumes input.
 The source owner must configure its own input mailbox; an existing source
-without MACRUN_INPUT_DIR cannot receive viewer input simply by enabling flags.
+without LUMENWING_INPUT_DIR cannot receive viewer input simply by enabling flags.
 
 Capture manifests preserve exact descriptor order, canonical filenames,
 sizes, and hashes. `capture-format.json` publishes the producer epoch and

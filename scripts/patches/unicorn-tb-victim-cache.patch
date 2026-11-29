@@ -13,15 +13,15 @@
 +++ b/uc.c
 @@ -324,6 +324,10 @@
          uc->arch = arch;
-         const char *forward_trace = getenv("MACRUN_TCG_FORWARD_TRACE");
+         const char *forward_trace = getenv("LUMENWING_TCG_FORWARD_TRACE");
          uc->macrun_forward_trace = arch == UC_ARCH_ARM64 && forward_trace && !strcmp(forward_trace, "1");
-+#ifdef MACRUN_TB_VICTIM_BUILD
-+        const char *victim = getenv("MACRUN_TB_VICTIM_CACHE");
++#ifdef LUMENWING_TB_VICTIM_BUILD
++        const char *victim = getenv("LUMENWING_TB_VICTIM_CACHE");
 +        uc->macrun_tb_victim = arch == UC_ARCH_ARM64 && victim && !strcmp(victim, "1");
 +#endif
-         const char *jump_page_hash = getenv("MACRUN_TB_PAGE_HASH");
+         const char *jump_page_hash = getenv("LUMENWING_TB_PAGE_HASH");
          uc->macrun_jump_page_hash = arch == UC_ARCH_ARM64 && jump_page_hash && !strcmp(jump_page_hash, "1");
-         const char *host_cache = getenv("MACRUN_RAM_HOST_CACHE");
+         const char *host_cache = getenv("LUMENWING_RAM_HOST_CACHE");
 @@ -3306,3 +3310,10 @@
  {
      return uc ? uc->macrun_forward_trace_sites : 0;
@@ -39,7 +39,7 @@
  
      /* Accessed in parallel; all accesses must be atomic */
      struct TranslationBlock *tb_jmp_cache[TB_JMP_CACHE_SIZE];
-+#ifdef MACRUN_TB_VICTIM_BUILD
++#ifdef LUMENWING_TB_VICTIM_BUILD
 +    struct TranslationBlock *macrun_tb_victim_cache[TB_JMP_CACHE_SIZE];
 +#endif
  
@@ -49,7 +49,7 @@
  
      for (i = 0; i < TB_JMP_CACHE_SIZE; i++) {
          cpu->tb_jmp_cache[i] = NULL;
-+#ifdef MACRUN_TB_VICTIM_BUILD
++#ifdef LUMENWING_TB_VICTIM_BUILD
 +        cpu->macrun_tb_victim_cache[i] = NULL;
 +#endif
      }
@@ -61,7 +61,7 @@
                 (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf_mask)) {
          return tb;
      }
-+#ifdef MACRUN_TB_VICTIM_BUILD
++#ifdef LUMENWING_TB_VICTIM_BUILD
 +    if (env->uc->macrun_tb_victim) {
 +        TranslationBlock *victim = cpu->macrun_tb_victim_cache[hash];
 +        /* Same complete guard as the normal direct-mapped cache. The second
@@ -82,7 +82,7 @@
      if (tb == NULL) {
          return NULL;
      }
-+#ifdef MACRUN_TB_VICTIM_BUILD
++#ifdef LUMENWING_TB_VICTIM_BUILD
 +    if (env->uc->macrun_tb_victim && cpu->tb_jmp_cache[hash] != tb) {
 +        cpu->macrun_tb_victim_cache[hash] = cpu->tb_jmp_cache[hash];
 +    }
@@ -96,7 +96,7 @@
          tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
          mmap_unlock();
          /* We add the TB in the virtual pc hash table for the fast lookup */
-+#ifdef MACRUN_TB_VICTIM_BUILD
++#ifdef LUMENWING_TB_VICTIM_BUILD
 +        if (uc->macrun_tb_victim) {
 +            uint32_t slot = tb_jmp_cache_hash_func(cpu->uc, pc);
 +            cpu->macrun_tb_victim_cache[slot] = cpu->tb_jmp_cache[slot];
@@ -111,7 +111,7 @@
                     (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
  
          tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
-+#ifdef MACRUN_TB_VICTIM_BUILD
++#ifdef LUMENWING_TB_VICTIM_BUILD
 +        if (tb && uc->macrun_tb_victim && cpu->tb_jmp_cache[hash] != tb) {
 +            cpu->macrun_tb_victim_cache[hash] = cpu->tb_jmp_cache[hash];
 +        }
@@ -124,7 +124,7 @@
              mmap_unlock();
              /* We add the TB in the virtual pc hash table for the fast lookup */
 -            cpu->tb_jmp_cache[hash] = tb;
-+    #ifdef MACRUN_TB_VICTIM_BUILD
++    #ifdef LUMENWING_TB_VICTIM_BUILD
 +        if (tb && uc->macrun_tb_victim && cpu->tb_jmp_cache[hash] != tb) {
 +            cpu->macrun_tb_victim_cache[hash] = cpu->tb_jmp_cache[hash];
 +        }
@@ -137,7 +137,7 @@
      if (cpu->tb_jmp_cache[h] == tb) {
          cpu->tb_jmp_cache[h] = NULL;
      }
-+#ifdef MACRUN_TB_VICTIM_BUILD
++#ifdef LUMENWING_TB_VICTIM_BUILD
 +    if (cpu->macrun_tb_victim_cache[h] == tb) {
 +        cpu->macrun_tb_victim_cache[h] = NULL;
 +    }
@@ -149,7 +149,7 @@
  
      for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
          cpu->tb_jmp_cache[i0 + i] = NULL;
-+#ifdef MACRUN_TB_VICTIM_BUILD
++#ifdef LUMENWING_TB_VICTIM_BUILD
 +        cpu->macrun_tb_victim_cache[i0 + i] = NULL;
 +#endif
      }

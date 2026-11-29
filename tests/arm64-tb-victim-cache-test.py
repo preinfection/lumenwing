@@ -8,7 +8,7 @@ counter=uclib.uc_macrun_tb_victim_counts;counter.argtypes=[c.c_void_p,c.POINTER(
 REGS=[getattr(r,'UC_ARM64_REG_X'+str(i)) for i in range(29)]+[r.UC_ARM64_REG_FP,r.UC_ARM64_REG_LR,r.UC_ARM64_REG_SP,r.UC_ARM64_REG_PC,r.UC_ARM64_REG_NZCV]+[getattr(r,'UC_ARM64_REG_Q'+str(i)) for i in range(32)]
 
 def execute(enabled):
-    with patch.dict(os.environ,MACRUN_TB_VICTIM_CACHE=str(int(enabled))):u=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
+    with patch.dict(os.environ,LUMENWING_TB_VICTIM_CACHE=str(int(enabled))):u=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
     u.ctl_set_page_size(4096);a=0x10000;b=a+0x1000000;end=0x5000000
     # add x0,x0,#1; subs x2,x2,#1; b.eq return; br x10/x11; ret
     body=[0x91000400,0xf1000442,0x54000040,0xd61f0140,0xd65f03c0]

@@ -42,13 +42,13 @@ class BridgeTests(unittest.TestCase):
         runtime=self.runtime('system',['_getenv'])
         binary=self.build('''extern char *getenv(const char *);
 int main(int argc, const char **argv) {
-    const char *value=getenv("MACRUN_TEST");
+    const char *value=getenv("LUMENWING_TEST");
     if(argc!=3 || argv[3]!=0 || argv[1][0]!='a' || argv[2][0]!='b') return 90;
     if(!value || value[0]!='o' || value[1]!='k' || value[2]!=0) return 91;
     if(getenv("UNSET_TEST")!=0) return 92;
     return 42;
 }''',libraries=[runtime])
-        result=self.run_guest(binary,arguments=['alpha','beta'],environment={'MACRUN_TEST':'ok'})
+        result=self.run_guest(binary,arguments=['alpha','beta'],environment={'LUMENWING_TEST':'ok'})
         self.assertEqual(result['exitCode'],42)
     def test_instruction_budget_accumulates_across_host_calls(self):
         runtime=self.runtime('system',['_getenv'])
@@ -168,7 +168,7 @@ int main(void) { return (int)[Child extra]; }
         self.assertEqual(result['exitCode'],42)
         self.assertTrue(any('Child(Extra)' in item['categories'] for item in result['objcRegistrations']))
         # With the native Obj-C thunks on (default since 2026-11-19), guest IMPs run without passing through the Python hostCalls log.
-        if __import__('os').environ.get('MACRUN_OBJC_THUNKS')=='0': self.assertTrue(any('guestIMP' in call for call in result['hostCalls']))
+        if __import__('os').environ.get('LUMENWING_OBJC_THUNKS')=='0': self.assertTrue(any('guestIMP' in call for call in result['hostCalls']))
     def test_unimplemented_appkit_call_retains_failure_trace(self):
         appkit=self.runtime('appkit',['_NSApplicationMain'])
         binary=self.build('extern int NSApplicationMain(int,const char **); int main(int c,const char **v){return NSApplicationMain(c,v);}',libraries=[appkit,self.runtime('system',[])])
@@ -349,10 +349,10 @@ int main(void){if(answer(40)!=42 || answer(39)!=41 || calls()!=1) return 90;retu
     def test_startup_constructor_receives_arguments_and_environment(self):
         binary=self.build('''int value;
 __attribute__((constructor)) void initialize(int argc,const char **argv,const char **envp){
- if(argc==2 && argv[1][0]=='t' && envp[0][0]=='M') value=42;
+ if(argc==2 && argv[1][0]=='t' && envp[0][0]=='L') value=42;
 }
 int main(void){return value;}''')
-        result=self.run_guest(binary,arguments=['test'],environment={'MACRUN_TEST':'ok'})
+        result=self.run_guest(binary,arguments=['test'],environment={'LUMENWING_TEST':'ok'})
         self.assertEqual(result['exitCode'],42)
         self.assertEqual(result['guestCallbacks'][0]['status'],'completed')
     def test_objc_load_calls_superclass_class_and_category_in_order(self):

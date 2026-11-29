@@ -331,7 +331,7 @@ async function setExeInfo(exe, ico, info) {
     if (info.version && /^\d+(\.\d+){0,3}$/.test(info.version)) { opts['product-version'] = info.version; opts['file-version'] = info.version; }
     if (ico) opts.icon = ico;
     await rcedit(exe, opts);
-  } catch (e) { if (process.env.MACRUN_DEBUG) console.error('rcedit:', e.message); }
+  } catch (e) { if (process.env.LUMENWING_DEBUG) console.error('rcedit:', e.message); }
 }
 
 /**

@@ -25,8 +25,8 @@
          uc->alloc_hint = 16;
          uc->errnum = UC_ERR_OK;
          uc->arch = arch;
-+    uc->macrun_hook_cache_enabled = getenv("MACRUN_HOOK_CACHE") &&
-+        strcmp(getenv("MACRUN_HOOK_CACHE"), "1") == 0;
++    uc->macrun_hook_cache_enabled = getenv("LUMENWING_HOOK_CACHE") &&
++        strcmp(getenv("LUMENWING_HOOK_CACHE"), "1") == 0;
 +
          uc->mode = mode;
          uc->reg_read = default_reg_read;

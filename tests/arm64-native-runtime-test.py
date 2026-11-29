@@ -339,12 +339,12 @@ int main(void){
                     return real(self,number,pc)
                 arm64_threads.ThreadedMachVM.bsd_trap=fixed
                 open(os.path.join(folder,'go'),'w').close()
-            helper=threading.Thread(target=developer);helper.start();os.environ['MACRUN_LIVE_DIR']=folder
+            helper=threading.Thread(target=developer);helper.start();os.environ['LUMENWING_LIVE_DIR']=folder
             try:
                 result=self.guest(RAW+r'''
 int main(void){int failed=0;long value=sys(55,0,0,0,0,0,0,&failed);return !failed&&value==7?42:90;}''')
             finally:
-                del os.environ['MACRUN_LIVE_DIR'];arm64_ipc.IPCKernel.BSD_SYSCALLS=known;arm64_threads.ThreadedMachVM.bsd_trap=real;helper.join()
+                del os.environ['LUMENWING_LIVE_DIR'];arm64_ipc.IPCKernel.BSD_SYSCALLS=known;arm64_threads.ThreadedMachVM.bsd_trap=real;helper.join()
         self.assertEqual(result['exitCode'],42)
         self.assertIn('Unsupported Darwin syscall 55',log[0]['error'])
         self.assertTrue(log[0]['blockedContext']['frames'] is not None)
@@ -369,7 +369,7 @@ int main(void){int failed=0;long value=sys(55,0,0,0,0,0,0,&failed);return !faile
                     return real(number,pc)
                 kernel.bsd_trap=fixed
                 open(os.path.join(folder,'go'),'w').close()
-            helper=threading.Thread(target=developer);helper.start();os.environ['MACRUN_LIVE_DIR']=folder
+            helper=threading.Thread(target=developer);helper.start();os.environ['LUMENWING_LIVE_DIR']=folder
             try:
                 result=self.guest(RAW+r'''
 typedef void* obj;
@@ -388,7 +388,7 @@ int main(void){
     return 42;
 }''',['_dlopen','_dlsym'])
             finally:
-                del os.environ['MACRUN_LIVE_DIR'];arm64_live.LiveSession.__init__=start;helper.join()
+                del os.environ['LUMENWING_LIVE_DIR'];arm64_live.LiveSession.__init__=start;helper.join()
         self.assertEqual(result['exitCode'],42)
         self.assertTrue(result['liveReloads'][0]['changed'])            # Modules really were run again, which is what regenerated the key.
     def test_a_live_patch_keeps_live_objects_and_their_class(self):
@@ -1881,17 +1881,17 @@ int main(void){
 }'''
         with tempfile.TemporaryDirectory() as view,tempfile.TemporaryDirectory() as home:
             root=Path(view);(root/'real').mkdir();(root/'real'/'data').write_bytes(b'x')
-            os.environ['MACRUN_WRITABLE_ROOT']=home
+            os.environ['LUMENWING_WRITABLE_ROOT']=home
             try:result=self.guest(source,view=view)
-            finally:del os.environ['MACRUN_WRITABLE_ROOT']
+            finally:del os.environ['LUMENWING_WRITABLE_ROOT']
             self.assertEqual(result['exitCode'],42)
             self.assertEqual((Path(home)/'private/var/root/Library/a').read_bytes(),b'HEl')
             self.assertEqual((root/'real'/'data').read_bytes(),b'x')
             self.assertFalse((root/'real'/'new').exists())
-            os.environ['MACRUN_WRITABLE_ROOT']=home # A second run must not inherit the first's home.
+            os.environ['LUMENWING_WRITABLE_ROOT']=home # A second run must not inherit the first's home.
             try:
                 with self.assertRaisesRegex(Exception,'not empty'):self.guest('int main(void){return 42;}',view=view)
-            finally:del os.environ['MACRUN_WRITABLE_ROOT']
+            finally:del os.environ['LUMENWING_WRITABLE_ROOT']
         # Without the setting nothing is writable, as before.
         with tempfile.TemporaryDirectory() as view:
             (Path(view)/'var').mkdir();(Path(view)/'var'/'root').mkdir()
@@ -2584,9 +2584,9 @@ int main(void){
     return 42;
 }'''
         with tempfile.TemporaryDirectory() as view,tempfile.TemporaryDirectory() as home:
-            os.environ['MACRUN_WRITABLE_ROOT']=home
+            os.environ['LUMENWING_WRITABLE_ROOT']=home
             try:result=self.guest(source,view=view)
-            finally:del os.environ['MACRUN_WRITABLE_ROOT']
+            finally:del os.environ['LUMENWING_WRITABLE_ROOT']
             self.assertEqual(result['exitCode'],42,result.get('error'))
     def test_mmap_shared_writable_in_the_home_writes_the_real_file(self):
         # Real IconServices' icon store index. O_RDWR|O_CREAT in the writable home, extended by a write, then mapped shared: a store through the mapping is in the file, and a change to the file shows in the mapping.
@@ -2605,9 +2605,9 @@ int main(void){
     return 42;
 }'''
         with tempfile.TemporaryDirectory() as view,tempfile.TemporaryDirectory() as home:
-            os.environ['MACRUN_WRITABLE_ROOT']=home
+            os.environ['LUMENWING_WRITABLE_ROOT']=home
             try:result=self.guest(source,view=view)
-            finally:del os.environ['MACRUN_WRITABLE_ROOT']
+            finally:del os.environ['LUMENWING_WRITABLE_ROOT']
             self.assertEqual(result['exitCode'],42,result.get('error'))
             data=(Path(home)/'private/tmp/index').read_bytes()
             self.assertEqual((data[3],data[7],data[19999]),(ord('Q'),ord('M'),ord('Z')))

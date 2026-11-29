@@ -13,7 +13,7 @@ static uint64_t g_as_calls = 0;
 
 static void as_log(const char *fn, const char *fmt, ...) {
     __atomic_add_fetch(&g_as_calls, 1, __ATOMIC_RELAXED);
-    const char *quiet = getenv("MACRUN_ASSERTION_LOG");
+    const char *quiet = getenv("LUMENWING_ASSERTION_LOG");
     if (quiet && strcmp(quiet, "0") == 0) return;
     char buf[384];
     va_list ap;

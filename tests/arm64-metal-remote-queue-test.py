@@ -12,10 +12,10 @@ class Backend:
     def write(self,row):self.rows.append(row)
     def blob(self,data):self.blobs.append(bytes(data));return {'blob':len(self.blobs)-1,'size':len(data)}
 
-@unittest.skipUnless(os.environ.get('MACRUN_METAL_REMOTE_COMMANDS'),'compiled native queue required')
+@unittest.skipUnless(os.environ.get('LUMENWING_METAL_REMOTE_COMMANDS'),'compiled native queue required')
 class Checks(unittest.TestCase):
     def test_sparse_source_snapshots_repair_local_aliases_and_refuse_before_mutation(self):
-        queue=NativeQueue(os.environ['MACRUN_METAL_REMOTE_COMMANDS'])
+        queue=NativeQueue(os.environ['LUMENWING_METAL_REMOTE_COMMANDS'])
         if queue.stage_buffer is None:queue.close();self.skipTest('Sparse source queue required')
         backing=Backing(bytes(9000));source=c.create_string_buffer(9000);backend=Backend();a,b=101,102
         backend.handles={a:a,b:b}
@@ -51,7 +51,7 @@ class Checks(unittest.TestCase):
         finally:queue.close()
 
     def test_exact_abi_order_and_bounded_fallback(self):
-        queue=NativeQueue(os.environ['MACRUN_METAL_REMOTE_COMMANDS']);backend=Backend();expected=[]
+        queue=NativeQueue(os.environ['LUMENWING_METAL_REMOTE_COMMANDS']);backend=Backend();expected=[]
         pointer=c.c_void_p;u64=c.c_uint64;u32=c.c_uint32
         types=[[],[pointer,u64,u64,u64,u64],[pointer]+[c.c_double]*6,
                [pointer,u32,u32],[pointer]+[c.c_float]*4,[pointer,u64],
@@ -63,7 +63,7 @@ class Checks(unittest.TestCase):
                       [pointer,pointer,u32],[pointer,pointer,u32]])
         randomizer=random.Random(79)
         try:
-            with self.assertRaisesRegex(RuntimeError,'already belongs'):NativeQueue(os.environ['MACRUN_METAL_REMOTE_COMMANDS'])
+            with self.assertRaisesRegex(RuntimeError,'already belongs'):NativeQueue(os.environ['LUMENWING_METAL_REMOTE_COMMANDS'])
             for index in range(8192):
                 operation=list(SPECS)[index%len(SPECS)];name,_=SPECS[operation]
                 # SPECS keys match the fixed native interrupt operation ids.
@@ -84,10 +84,10 @@ class Checks(unittest.TestCase):
             self.assertEqual(len(backend.rows),8192)
             self.assertTrue(fn(*values));queue.drain(backend);self.assertEqual(len(backend.rows),8193)
         finally:queue.close()
-        other=NativeQueue(os.environ['MACRUN_METAL_REMOTE_COMMANDS']);other.close()
+        other=NativeQueue(os.environ['LUMENWING_METAL_REMOTE_COMMANDS']);other.close()
 
     def test_buffer_snapshots_preserve_each_binding_and_shared_alias_order(self):
-        queue=NativeQueue(os.environ['MACRUN_METAL_REMOTE_COMMANDS'])
+        queue=NativeQueue(os.environ['LUMENWING_METAL_REMOTE_COMMANDS'])
         if queue.abi!=2:queue.close();self.skipTest('C++ buffer queue ABI required')
         backend=Backend();backing=Backing(bytes(9000));a,b=0x6000000000000001,0x6000000000000002
         backend.handles={a:a,b:b}

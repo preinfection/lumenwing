@@ -8,10 +8,10 @@ fail explicitly. This backend is never selected automatically by macrun.
 import argparse, importlib.util, json, os, struct, sys, time
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
-# Translation cache: opt-in (MACRUN_TC_CACHE=1). Its Unicorn build carries the same fast-memory patches as unicorn-fast.
+# Translation cache: opt-in (LUMENWING_TC_CACHE=1). Its Unicorn build carries the same fast-memory patches as unicorn-fast.
 # Tried as default 2026-11-19 and broke real Xcode: r93 (cold cache) died at 50 s on an unmapped write in objc map_images,
 # r94 (warm cache, 11k hits) died at 12 s fetching from unmapped 0x17ff00000. It passes its fixtures only.
-if os.environ.get('MACRUN_TC_CACHE')=='1':
+if os.environ.get('LUMENWING_TC_CACHE')=='1':
     sys.path.insert(0,str(HERE))
     import arm64_translation_cache; arm64_translation_cache.prepare_environment()
 sys.path.insert(0,'/root/macrun-tools/arm64-deps')
@@ -19,7 +19,7 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE,
 from unicorn.arm64_const import UC_ARM64_REG_PC,UC_ARM64_REG_SP,UC_ARM64_REG_LR,UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_X3,UC_ARM64_REG_X16,UC_ARM64_REG_NZCV,UC_CPU_ARM64_MAX
 
 if str(HERE) not in sys.path: sys.path.insert(0,str(HERE))
-import arm64_cython; arm64_cython.activate()  # opt-in compiled kernel modules (MACRUN_CYTHON_DIR)
+import arm64_cython; arm64_cython.activate()  # opt-in compiled kernel modules (LUMENWING_CYTHON_DIR)
 from arm64_process import process_entrypoint,attach_current_process,current_argv0
 import arm64_scout
 spec=importlib.util.spec_from_file_location('macho_audit',HERE/'xcode-audit.py')
@@ -27,17 +27,17 @@ audit=importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
 PAGE=4096; MAX_MEMORY=256*1024*1024
 # Separate from dyld handles, bundled image slides, stack and Mach bootstrap data.
 GUEST_HEAP=0x540000000000
-WARM_FRAMEWORKS=os.environ.setdefault('MACRUN_WARM_FRAMEWORKS','1') not in ('0','false','False','')
+WARM_FRAMEWORKS=os.environ.setdefault('LUMENWING_WARM_FRAMEWORKS','1') not in ('0','false','False','')
 if WARM_FRAMEWORKS: import framework_warm_load; framework_warm_load.ensure_started()
 # Native Obj-C and Swift runtime thunks (docs/objc-thunks-2026-11.md, docs/swift-shim-2026-11.md).
-# Obj-C thunks stay OFF by default (MACRUN_OBJC_THUNKS=1 opts in): they were built against the Python stand-in runtime (arm64_objc),
+# Obj-C thunks stay OFF by default (LUMENWING_OBJC_THUNKS=1 opts in): they were built against the Python stand-in runtime (arm64_objc),
 # and real Xcode with --native-runtime crashed at once in r92 (2026-11-19): HostBridge.invoke -> 'NativeObjC' object has no attribute 'object_class'.
-# Swift shim is also OFF by default (MACRUN_SWIFT_SHIM=1 opts in): r93/r95 with it on died at ~55 s writing to 0x1580000000800,
+# Swift shim is also OFF by default (LUMENWING_SWIFT_SHIM=1 opts in): r93/r95 with it on died at ~55 s writing to 0x1580000000800,
 # its arena (DEFAULT_ARENA_GUEST_BASE 0x580000000000) with bit 48 set, from Apple code during objc map_images. r96 with all three off ran on.
 # Registrations are idempotent (this file also loads as a second copy under arm64_process).
-if os.environ.setdefault('MACRUN_OBJC_THUNKS','0')=='1':
+if os.environ.setdefault('LUMENWING_OBJC_THUNKS','0')=='1':
     import arm64_objc_thunks; arm64_objc_thunks.register_dyld_hooks(); arm64_objc_thunks.set_enabled(True)
-if os.environ.setdefault('MACRUN_SWIFT_SHIM','0')=='1':
+if os.environ.setdefault('LUMENWING_SWIFT_SHIM','0')=='1':
     import arm64_swift_shim; arm64_swift_shim.register_swift_thunks()
 
 class ExecutionBlocked(ValueError):
@@ -147,7 +147,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         total=sum(((vmaddr%PAGE+vmsize+PAGE-1)//PAGE)*PAGE for vmaddr,vmsize,*_ in segments)
         if total>memory_limit: raise ValueError('Probe exceeds mapped-memory budget')
         machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM); entry=None
-        cpu_page_size=os.environ.get('MACRUN_CPU_PAGE_SIZE')
+        cpu_page_size=os.environ.get('LUMENWING_CPU_PAGE_SIZE')
         if cpu_page_size is not None:
             # The loader maps 4-KiB units. Configure before any API that
             # initializes Unicorn; larger units would merge distinct mappings.
@@ -158,9 +158,9 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         # Real ARM64e libraries use LSE atomics and LDAPR, absent from the default
         # model. PAC keys stay disabled, so MAX still neither signs nor authenticates.
         if unsigned_pac: machine.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
-        import arm64_fast_memory; arm64_fast_memory.install(machine) # Opt-in, MACRUN_FAST_MEMORY=1: see that module.
+        import arm64_fast_memory; arm64_fast_memory.install(machine) # Opt-in, LUMENWING_FAST_MEMORY=1: see that module.
         translation_cache=None
-        if os.environ.get('MACRUN_TC_CACHE')=='1':
+        if os.environ.get('LUMENWING_TC_CACHE')=='1':
             import arm64_translation_cache
             translation_cache=arm64_translation_cache.install(machine,unsigned_pac=unsigned_pac)
         for address,length,fileoff,filesize,protection in segments:
@@ -187,7 +187,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
     stack=0x7000000000; stack_size=2*1024*1024; sentinel=0x7fff00000000
     machine.mem_map(stack,stack_size); machine.mem_map(sentinel,PAGE)
     machine.reg_write(UC_ARM64_REG_SP,stack+stack_size-16); machine.reg_write(UC_ARM64_REG_LR,sentinel)
-    if arguments is None and os.environ.get('MACRUN_GUEST_ARGS'):arguments=os.environ['MACRUN_GUEST_ARGS'].split() # Opt-in: launch arguments for the main image, such as -Key value settings. A child's come from its own spawn.
+    if arguments is None and os.environ.get('LUMENWING_GUEST_ARGS'):arguments=os.environ['LUMENWING_GUEST_ARGS'].split() # Opt-in: launch arguments for the main image, such as -Key value settings. A child's come from its own spawn.
     argv=[current_argv0(str(path)),*(arguments or [])]; argument_pointers=[]; position=stack
     if len(argv)>4096: raise ValueError('Argument count exceeds budget')
     for argument in argv:
@@ -199,7 +199,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
     machine.mem_write(argv_pointer,struct.pack('<'+'Q'*(len(argv)+1),*argument_pointers,0))
     position=argv_pointer+(len(argv)+1)*8; environment_pointers=[]
     guest_environment=dict(environment or {})
-    if environment is None and os.environ.get('MACRUN_GUEST_ENV'):guest_environment.update(item.split('=',1) for item in os.environ['MACRUN_GUEST_ENV'].split()) # Opt-in: NAME=value pairs for the main image, such as Apple's __CFPREFERENCES_AVOID_DAEMON=1.
+    if environment is None and os.environ.get('LUMENWING_GUEST_ENV'):guest_environment.update(item.split('=',1) for item in os.environ['LUMENWING_GUEST_ENV'].split()) # Opt-in: NAME=value pairs for the main image, such as Apple's __CFPREFERENCES_AVOID_DAEMON=1.
     if len(guest_environment)>4096: raise ValueError('Environment entry count exceeds budget')
     for key,value in guest_environment.items():
         if not isinstance(key,str) or not isinstance(value,str) or '=' in key or '\0' in key+value:
@@ -276,14 +276,14 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         if library_root is not None:
             roots=[library_root] if isinstance(library_root,(str,Path)) else list(library_root)
             apps=[p for p in path.resolve().parents if p.suffix=='.app']
-            writable=os.environ.get('MACRUN_WRITABLE_ROOT')
+            writable=os.environ.get('LUMENWING_WRITABLE_ROOT')
             if writable: # Opt-in: a fresh home for this run, first in the view, holding only what a Mac lets this process write. A new account, with nothing invented in it.
                 real=os.path.realpath(writable)
-                if os.path.exists(real) and os.listdir(real) and not os.environ.get('MACRUN_WRITABLE_ROOT_SHARED'):raise ValueError(f'MACRUN_WRITABLE_ROOT {real} is not empty: each run starts a fresh home')
+                if os.path.exists(real) and os.listdir(real) and not os.environ.get('LUMENWING_WRITABLE_ROOT_SHARED'):raise ValueError(f'LUMENWING_WRITABLE_ROOT {real} is not empty: each run starts a fresh home')
                 # Inferred: the folder libSystem computes for root, measured in r39; a real dirhelper would make it.
                 # private/var/root/Library/Containers: real FinderKit asks for it (r75), and a real Mac's home has it, made there by containermanagerd, which does not run here. Empty.
                 for name in ('Library/Preferences','private/var/root','private/var/root/Library/Containers','private/tmp','private/var/tmp','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0'):os.makedirs(os.path.join(real,name),exist_ok=True)
-                if not os.environ.get('MACRUN_WRITABLE_ROOT_SHARED'):os.symlink('private/var',os.path.join(real,'var'));os.symlink('private/tmp',os.path.join(real,'tmp')) # A child uses its parent's.
+                if not os.environ.get('LUMENWING_WRITABLE_ROOT_SHARED'):os.symlink('private/var',os.path.join(real,'var'));os.symlink('private/tmp',os.path.join(real,'tmp')) # A child uses its parent's.
                 kernel.writable_root=real;roots=[real,*roots];result['writableRoot']=real
             kernel.file_roots=([Path(r) for r in roots],apps[-1] if apps else None) # Same outermost bundle as the Loader.
             process=kernel.__dict__.get('process_file_view')
@@ -367,11 +367,11 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             if preempt is not None:preempt()
         return run
     syscall_profile=None
-    if os.environ.get('MACRUN_SYSCALL_PROFILE')=='1':
+    if os.environ.get('LUMENWING_SYSCALL_PROFILE')=='1':
         try:syscall_profile=kernel.__dict__.setdefault('syscall_profile',{})
         except NameError:pass  # a run without the Mach kernel: nothing to profile
     def profiled(key,call):
-        # MACRUN_SYSCALL_PROFILE=1: count and time each deferred kernel call by number (written with MACRUN_THREAD_CPU samples).
+        # LUMENWING_SYSCALL_PROFILE=1: count and time each deferred kernel call by number (written with LUMENWING_THREAD_CPU samples).
         def run():
             started=time.monotonic_ns()
             try:call()
@@ -393,7 +393,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         number=uc.reg_read(UC_ARM64_REG_X16)
         if syscall_profile is not None:
             key='mach%d'%(number-(1<<64)) if number&(1<<63) else ('bsd%d'%number)
-            if number in (5,398) and os.environ.get('MACRUN_SYSCALL_PROFILE_PATHS')=='1':  # open/openat by path (first 48 bytes)
+            if number in (5,398) and os.environ.get('LUMENWING_SYSCALL_PROFILE_PATHS')=='1':  # open/openat by path (first 48 bytes)
                 try:
                     raw=bytes(uc.mem_read(uc.reg_read(UC_ARM64_REG_X0 if number==5 else UC_ARM64_REG_X1),48));key='open:'+raw.split(b'\0',1)[0].decode('utf8','replace')
                 except Exception:key='open:?'
@@ -421,9 +421,9 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
                          or time.monotonic_ns()<getattr(kernel,'deadline_checked_at',0))
                     and time.monotonic_ns()-kernel.slice_started<kernel.SLICE_NS
                     and (not any(os.environ.get(name) for name in
-                                ('MACRUN_INPUT_DIR','MACRUN_NATIVE_CAPTURE_REQUEST','MACRUN_LIVE_DIR'))
-                         or (os.environ.get('MACRUN_CLOCK_FAST')=='1'
-                             and os.environ.get('MACRUN_NATIVE_CLOCK')!='1'
+                                ('LUMENWING_INPUT_DIR','LUMENWING_NATIVE_CAPTURE_REQUEST','LUMENWING_LIVE_DIR'))
+                         or (os.environ.get('LUMENWING_CLOCK_FAST')=='1'
+                             and os.environ.get('LUMENWING_NATIVE_CLOCK')!='1'
                              and time.monotonic_ns()<getattr(kernel,'clock_poll_deadline',0)))):
                 kernel.time_trap(number,address,poll=False);return
             defer(sliced(lambda:kernel.time_trap(number,address)),retry_safe=True);return
@@ -482,15 +482,15 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         raise ValueError(f'Unsupported Darwin syscall {number}; no success was synthesized')
     from arm64_runner import Runner
     runner=Runner(machine,bridge); runner.use_count=(not native_runtime) if instruction_limit is None else instruction_limit
-    if os.environ.get('MACRUN_NATIVE_QUANTUM'):
+    if os.environ.get('LUMENWING_NATIVE_QUANTUM'):
         if not native_runtime:raise ValueError('Native quantum requires native runtime')
         from arm64_native_quantum import NativeQuantum
         def service_quantum():
             kernel.poll_host_events()
             kernel.preempt_if_due()
-        runner.native_quantum=NativeQuantum(machine,os.environ['MACRUN_NATIVE_QUANTUM'],
+        runner.native_quantum=NativeQuantum(machine,os.environ['LUMENWING_NATIVE_QUANTUM'],
             service_quantum,min(2_000_000,kernel.SLICE_NS))
-    if os.environ.get('MACRUN_LIVE_DIR') and native_runtime:
+    if os.environ.get('LUMENWING_LIVE_DIR') and native_runtime:
         # A live development run. Its trace carries liveReloads; arm64_live says what that does and does not change.
         from arm64_live import LiveSession
         def live_snapshot():
@@ -500,7 +500,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
                 report['serviceLookups']=list(getattr(getattr(kernel,'launchd',None),'service_lookups',{}).values())
                 report['diskImageBases']=[dict(path=str(i.path),slide=hex(i.slide),base=hex(min(vm for vm,size,off,length,prot in i.segments if prot)+i.slide)) for i in loader.images if hasattr(i,'segments') and not hasattr(i,'cache')]
             return report
-        runner.live=LiveSession(os.environ['MACRUN_LIVE_DIR'],live_snapshot,result,kernel)
+        runner.live=LiveSession(os.environ['LUMENWING_LIVE_DIR'],live_snapshot,result,kernel)
         kernel.live_session=runner.live # arm64_ipc._call_handler: a service's stop pauses too.
     if native_runtime:
         # No per-instruction hook: thunks and dyld entries stop the CPU exactly, the CPU model runs
@@ -590,7 +590,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             count=uclib.uc_macrun_pacga_count
             count.argtypes=[ctypes.c_void_p];count.restype=ctypes.c_uint64
             result['pacgaTCGCalls']=count(machine._uch)
-        if os.environ.get('MACRUN_HOOK_CACHE')=='1':
+        if os.environ.get('LUMENWING_HOOK_CACHE')=='1':
             import ctypes
             from unicorn.unicorn_py3.unicorn import uclib
             counts=uclib.uc_macrun_hook_cache_counts
@@ -617,13 +617,13 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
             if hasattr(bridge,'tcg_dyld_counts'): result['tcgDyldCalls']=bridge.tcg_dyld_counts()
             if hasattr(bridge,'native_selector_counts'): result['nativeSelector']=bridge.native_selector_counts()
-            if os.environ.get('MACRUN_DUMP_BRIDGE_CALLS'):
+            if os.environ.get('LUMENWING_DUMP_BRIDGE_CALLS'):
                 import json as _json
-                with open(os.environ['MACRUN_DUMP_BRIDGE_CALLS'],'w') as _out:_json.dump({hex(k):v for k,v in bridge.calls.items()},_out)
+                with open(os.environ['LUMENWING_DUMP_BRIDGE_CALLS'],'w') as _out:_json.dump({hex(k):v for k,v in bridge.calls.items()},_out)
             result['nativeObjCCallbacks']=bridge.native_objc_callbacks
             result['recentHostCalls']=list(bridge.recent)[-64:]
             if kernel.__dict__.get('syscall_profile'):result['syscallProfile']={k:list(v) for k,v in kernel.syscall_profile.items()}
-            if os.environ.get('MACRUN_GUEST_SYMBOLS') and getattr(bridge,'loader',None) is not None:
+            if os.environ.get('LUMENWING_GUEST_SYMBOLS') and getattr(bridge,'loader',None) is not None:
                 # Profiling aid: name every guest block Dynarmic compiled (its perf map, PERF_BUILDID_DIR), so host perf samples
                 # can be summed per guest function. Writes {guest pc: "image!symbol+off"}.
                 import json as _json,re as _re,arm64_progress as _progress
@@ -636,20 +636,20 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
                         try:_entry=_symbols.name(int(_m.group(1),16))
                         except Exception as _error:_entry=dict(error=type(_error).__name__)
                         _names[_m.group(1)]=f"{_entry.get('image','?')}!{_entry.get('name','?')}"
-                with open(os.environ['MACRUN_GUEST_SYMBOLS'].replace('{pid}',str(os.getpid())),'w') as _out:_json.dump(_names,_out)  # {pid}: one file per process
-        if os.environ.get('MACRUN_VM_PROFILE')=='1':
+                with open(os.environ['LUMENWING_GUEST_SYMBOLS'].replace('{pid}',str(os.getpid())),'w') as _out:_json.dump(_names,_out)  # {pid}: one file per process
+        if os.environ.get('LUMENWING_VM_PROFILE')=='1':
             result['vmChurnProfile']=dict(
                 regionCache=dict(getattr(machine,'_region_cache_stats',{})),
                 liveRegions=len(list(machine.mem_regions())),
                 liveAllocations=len(kernel.allocations) if 'kernel' in locals() else 0,
             )
-        if os.environ.get('MACRUN_INCREMENTAL_MAP')=='1':
+        if os.environ.get('LUMENWING_INCREMENTAL_MAP')=='1':
             import ctypes
             from unicorn.unicorn_py3.unicorn import uclib
             delta_count=uclib.uc_macrun_map_delta_count
             delta_count.argtypes=[ctypes.c_void_p];delta_count.restype=ctypes.c_uint64
             result['incrementalMemoryMap']=dict(enabled=True,deltas=int(delta_count(machine._uch)))
-        if os.environ.get('MACRUN_TCG_FORWARD_TRACE')=='1':
+        if os.environ.get('LUMENWING_TCG_FORWARD_TRACE')=='1':
             import ctypes
             from unicorn.unicorn_py3.unicorn import uclib
             trace_sites=uclib.uc_macrun_forward_trace_sites
@@ -657,28 +657,28 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             result['nativeForwardTrace']=dict(enabled=True,translated_sites=int(trace_sites(machine._uch)),executed_instructions_counted=False)
         if cache is not None and hasattr(cache,'selector_cache_stats'):
             result['immutableSelectorCache']=dict(cache.selector_cache_stats,entries=len(cache.selector_cache),retained_name_bytes=cache.selector_cache_bytes)
-        if os.environ.get('MACRUN_TB_VICTIM_CACHE')=='1':
+        if os.environ.get('LUMENWING_TB_VICTIM_CACHE')=='1':
             import ctypes
             from unicorn.unicorn_py3.unicorn import uclib
             victim_counts=uclib.uc_macrun_tb_victim_counts
             victim_counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];victim_counts.restype=None
             values=(ctypes.c_uint64*2)();victim_counts(machine._uch,values)
             result['nativeTBVictimCache']=dict(enabled=True,second_slot_hits=int(values[0]),second_slot_misses=int(values[1]))
-        if os.environ.get('MACRUN_LAZY_FILL_RESTORE') in ('0','1'):
+        if os.environ.get('LUMENWING_LAZY_FILL_RESTORE') in ('0','1'):
             import ctypes
             from unicorn.unicorn_py3.unicorn import uclib
             lazy_counts=getattr(uclib,'uc_macrun_lazy_fill_counts',None)
             if lazy_counts is not None: # only the build-lazy-fill emulator exports it
                 lazy_counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];lazy_counts.restype=None
                 values=(ctypes.c_uint64*2)();lazy_counts(machine._uch,values)
-                result['nativeLazyFill']=dict(enabled=os.environ['MACRUN_LAZY_FILL_RESTORE']=='1',restores_skipped=int(values[0]),jump_cache_clears=int(values[1]))
+                result['nativeLazyFill']=dict(enabled=os.environ['LUMENWING_LAZY_FILL_RESTORE']=='1',restores_skipped=int(values[0]),jump_cache_clears=int(values[1]))
             for name,key,fields in (('uc_macrun_jc_miss_counts','nativeJumpCacheMisses',('empty_slot','same_pc_other_flags','other_block')),
                                     ('uc_macrun_keep_jmp_counts','nativeKeepJumpOnMap',('clears_kept','clears_done'))):
                 counts=getattr(uclib,name,None) # only the build-branch-cache emulator exports these
                 if counts is None:continue
                 counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];counts.restype=None
                 values=(ctypes.c_uint64*len(fields))();counts(machine._uch,values)
-                result[key]=dict(zip(fields,(int(v) for v in values)),bti_flagless=os.environ.get('MACRUN_BTI_FLAGLESS')=='1',keep_jump_on_map=os.environ.get('MACRUN_KEEP_JMP_ON_MAP')=='1')
+                result[key]=dict(zip(fields,(int(v) for v in values)),bti_flagless=os.environ.get('LUMENWING_BTI_FLAGLESS')=='1',keep_jump_on_map=os.environ.get('LUMENWING_KEEP_JMP_ON_MAP')=='1')
         clock_server=getattr(getattr(kernel,'launchd',None),'windowserver',None)
         clock_receiver=getattr(clock_server,'native_timing_receiver',None)
         if clock_receiver is not None:
@@ -719,7 +719,7 @@ def main():
         if args.wall_seconds: signal.alarm(args.wall_seconds)
     try:
         invoke=run_image
-        if os.environ.get('MACRUN_SPAWN_CHILDREN'):
+        if os.environ.get('LUMENWING_SPAWN_CHILDREN'):
             # The service opt-in must attach the process manager at the CLI
             # boundary too. A bare run_image has no current virtual process,
             # so launchd cannot actually start an allowed service.

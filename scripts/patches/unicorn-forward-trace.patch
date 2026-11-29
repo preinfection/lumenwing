@@ -15,11 +15,11 @@
          uc->alloc_hint = 16;
          uc->errnum = UC_ERR_OK;
          uc->arch = arch;
-+        const char *forward_trace = getenv("MACRUN_TCG_FORWARD_TRACE");
++        const char *forward_trace = getenv("LUMENWING_TCG_FORWARD_TRACE");
 +        uc->macrun_forward_trace = arch == UC_ARCH_ARM64 && forward_trace && !strcmp(forward_trace, "1");
-         const char *jump_page_hash = getenv("MACRUN_TB_PAGE_HASH");
+         const char *jump_page_hash = getenv("LUMENWING_TB_PAGE_HASH");
          uc->macrun_jump_page_hash = arch == UC_ARCH_ARM64 && jump_page_hash && !strcmp(jump_page_hash, "1");
-         const char *host_cache = getenv("MACRUN_RAM_HOST_CACHE");
+         const char *host_cache = getenv("LUMENWING_RAM_HOST_CACHE");
 @@ -3297,3 +3299,10 @@
                                                      uc->macrun_quantum_opaque));
      }

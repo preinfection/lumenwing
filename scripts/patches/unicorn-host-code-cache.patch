@@ -120,8 +120,8 @@ diff --git a/uc.c b/uc.c
          uc->alloc_hint = 16;
          uc->errnum = UC_ERR_OK;
          uc->arch = arch;
-+        const char *host_cache = getenv("MACRUN_RAM_HOST_CACHE");
++        const char *host_cache = getenv("LUMENWING_RAM_HOST_CACHE");
 +        uc->ram_list.macrun_host_cache = arch == UC_ARCH_ARM64 && host_cache && !strcmp(host_cache, "1");
-         const char *map_delta = getenv("MACRUN_INCREMENTAL_MAP");
+         const char *map_delta = getenv("LUMENWING_INCREMENTAL_MAP");
          uc->macrun_incremental_map = arch == UC_ARCH_ARM64 && map_delta && !strcmp(map_delta, "1");
-     uc->macrun_indexed_dirty = getenv("MACRUN_TLB_DIRTY_INDEX") && strcmp(getenv("MACRUN_TLB_DIRTY_INDEX"), "1") == 0;
+     uc->macrun_indexed_dirty = getenv("LUMENWING_TLB_DIRTY_INDEX") && strcmp(getenv("LUMENWING_TLB_DIRTY_INDEX"), "1") == 0;

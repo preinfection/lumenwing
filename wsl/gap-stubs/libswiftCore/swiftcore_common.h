@@ -1,5 +1,5 @@
-#ifndef MACRUN_SWIFTCORE_COMMON_H
-#define MACRUN_SWIFTCORE_COMMON_H
+#ifndef LUMENWING_SWIFTCORE_COMMON_H
+#define LUMENWING_SWIFTCORE_COMMON_H
 
 #define _GNU_SOURCE
 #include <stddef.h>
@@ -220,4 +220,4 @@ SC_VISIBLE void *sc_swiftui_metal_create_command_queue(void *device);
 }
 #endif
 
-#endif /* MACRUN_SWIFTCORE_COMMON_H */
+#endif /* LUMENWING_SWIFTCORE_COMMON_H */

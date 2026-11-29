@@ -125,7 +125,7 @@ class Handlers(unittest.TestCase):
         sample=dict(phase=123456789,period=16661300,sequence=100,windows_pid=77,
                     sample_age_ns=1200,correlation_read_span_ns=200,
                     phase_correlation='Unix clocks; approximate')
-        with patch.dict(os.environ,{'MACRUN_HOST_VBLANK_FILE':'observation.json'}):
+        with patch.dict(os.environ,{'LUMENWING_HOST_VBLANK_FILE':'observation.json'}):
             with patch('arm64_display_timing.host_timing',return_value=sample):
                 reply=self.server.handle(request(33023,body))
                 self.assertEqual(reply,dict(id=33123,body=NDR+struct.pack('<iQQ',0,123456789,16661300),descriptors=[]))

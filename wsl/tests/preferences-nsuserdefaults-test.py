@@ -19,5 +19,5 @@ def test_standard_defaults():
 
 if __name__ == "__main__":
     # Simulate environment for tests
-    os.environ["MACRUN_PREFS_DIR"] = "wsl/fixtures/preferences"
+    os.environ["LUMENWING_PREFS_DIR"] = "wsl/fixtures/preferences"
     pytest.main([__file__])

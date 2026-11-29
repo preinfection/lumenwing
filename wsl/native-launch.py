@@ -39,7 +39,7 @@ def main():
     child=subprocess.Popen(['bash','/root/run-mac-app.sh',name,'0'],stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
     emit('starting',pid=child.pid)
-    deadline=time.monotonic()+max(1,min(120,float(os.environ.get('MACRUN_READY_TIMEOUT','20'))))
+    deadline=time.monotonic()+max(1,min(120,float(os.environ.get('LUMENWING_READY_TIMEOUT','20'))))
     while time.monotonic()<deadline:
         rc=child.poll()
         if rc is not None:

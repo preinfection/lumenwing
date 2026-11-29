@@ -9,8 +9,8 @@
 + * Indirect globals and delay slots keep the ordinary implementation. */
 +static bool macrun_cold_exit_call(TCGContext *s, TCGOp *op)
 +{
-+#if defined(MACRUN_COLD_EXIT_BUILD) && defined(__x86_64__) && TCG_TARGET_REG_BITS == 64
-+    const char *enabled = getenv("MACRUN_COLD_EXIT_TEST");
++#if defined(LUMENWING_COLD_EXIT_BUILD) && defined(__x86_64__) && TCG_TARGET_REG_BITS == 64
++    const char *enabled = getenv("LUMENWING_COLD_EXIT_TEST");
 +    int outputs = TCGOP_CALLO(op), inputs = TCGOP_CALLI(op);
 +    return s->uc->arch == UC_ARCH_ARM64 && s->nb_indirects == 0 &&
 +           s->delay_slot_flag == NULL && outputs == 0 && inputs == 2 &&
@@ -69,7 +69,7 @@
      TCGRegSet allocated_regs;
 +
 +
-+#if defined(MACRUN_COLD_EXIT_BUILD) && defined(__x86_64__) && TCG_TARGET_REG_BITS == 64
++#if defined(LUMENWING_COLD_EXIT_BUILD) && defined(__x86_64__) && TCG_TARGET_REG_BITS == 64
 +    if (macrun_cold_exit_call(s, op)) {
 +        TCGTemp saved_temps[TCG_MAX_TEMPS];
 +        TCGTemp *saved_regs[TCG_TARGET_NB_REGS];

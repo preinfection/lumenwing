@@ -13,7 +13,7 @@ class Registers(unittest.TestCase):
     def test_scalar_vector_and_context_states_match_public_binding(self):
         stock=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
         fast=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
-        with patch.dict(os.environ,{'MACRUN_FAST_REGISTERS':'1'}):self.assertTrue(arm64_fast_registers.install(fast))
+        with patch.dict(os.environ,{'LUMENWING_FAST_REGISTERS':'1'}):self.assertTrue(arm64_fast_registers.install(fast))
         rng=random.Random(813294)
         scalar=[getattr(regs,f'UC_ARM64_REG_X{i}') for i in range(31)]
         scalar += [regs.UC_ARM64_REG_PC,regs.UC_ARM64_REG_SP,regs.UC_ARM64_REG_NZCV]

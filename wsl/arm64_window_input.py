@@ -1,4 +1,4 @@
-"""Real clicks and keys from the viewer: opt-in with MACRUN_INPUT_DIR. The viewer writes one JSON file for each mouse button or key change the user makes.
+"""Real clicks and keys from the viewer: opt-in with LUMENWING_INPUT_DIR. The viewer writes one JSON file for each mouse button or key change the user makes.
 
 This only turns what a person did in the viewer into WindowServer's real event datagrams (post_mouse_event). Nothing here invents input.
 """
@@ -229,7 +229,7 @@ def _deliver_paths(kernel, folder, names):
         expected = source_token(kernel)
         # A replacement Xcode can reuse window1. An input from an old frame
         # must not become that new app's click (especially the licence button).
-        strict = str(getattr(kernel, 'main_path', '') or '').rsplit('/', 1)[-1] == 'Xcode' or os.environ.get('MACRUN_REQUIRE_INPUT_TOKEN') == '1'
+        strict = str(getattr(kernel, 'main_path', '') or '').rsplit('/', 1)[-1] == 'Xcode' or os.environ.get('LUMENWING_REQUIRE_INPUT_TOKEN') == '1'
         epoch = click.get('source_epoch')
         if token is not None and token != expected or epoch is not None and epoch != os.getpid() or strict and (token is None or expected is None or epoch is None):
             log_input(kernel, folder, action='dropped input: source token mismatch or missing', window=click['window'], queued_at=queued_at)
@@ -271,7 +271,7 @@ def _deliver_paths(kernel, folder, names):
 
 def _poll_input_legacy(kernel):
     """Fallback polling loop used only when Linux inotify is unavailable."""
-    folder = os.environ.get('MACRUN_INPUT_DIR')
+    folder = os.environ.get('LUMENWING_INPUT_DIR')
     if not folder:
         return 0
     now = time.monotonic()
@@ -292,6 +292,6 @@ def _poll_input_legacy(kernel):
 
 
 def poll_input(kernel):
-    """Deliver any clicks waiting in MACRUN_INPUT_DIR, oldest first. Returns how many were delivered."""
+    """Deliver any clicks waiting in LUMENWING_INPUT_DIR, oldest first. Returns how many were delivered."""
     if not is_inotify_available(): return _poll_input_legacy(kernel)
     return poll_input_fast(kernel, _deliver_paths, _handle_requests_fast)

@@ -10,8 +10,8 @@
 //                                  (progress), nwim <json> (new image), gnms (status), errr (error)
 //
 // Paths come from the environment (set by macrun's shim):
-//   MACRUN_SD_EXE    stable-diffusion.cpp executable
-//   MACRUN_SD_MODEL  default model (.safetensors / .ckpt / .gguf)
+//   LUMENWING_SD_EXE    stable-diffusion.cpp executable
+//   LUMENWING_SD_MODEL  default model (.safetensors / .ckpt / .gguf)
 
 const fs = require('fs');
 const os = require('os');
@@ -19,8 +19,8 @@ const path = require('path');
 const cp = require('child_process');
 const readline = require('readline');
 
-const SD_EXE = process.env.MACRUN_SD_EXE;
-const DEFAULT_MODEL = process.env.MACRUN_SD_MODEL;
+const SD_EXE = process.env.LUMENWING_SD_EXE;
+const DEFAULT_MODEL = process.env.LUMENWING_SD_MODEL;
 const OUT_DIR = path.join(os.homedir(), '.diffusionbee', 'macrun_images');
 
 const say = (code, data) => process.stdout.write(`sdbk ${code}${data === undefined ? '' : ' ' + data}\n`);

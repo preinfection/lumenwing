@@ -224,9 +224,9 @@ def capture_sequence(kernel, bridge, directory, evidence_directory, on_complete=
 
 
 def request_path():
-    path=os.environ.get('MACRUN_NATIVE_CAPTURE_REQUEST')
+    path=os.environ.get('LUMENWING_NATIVE_CAPTURE_REQUEST')
     if not path:
-        live=os.environ.get('MACRUN_LIVE_DIR')
+        live=os.environ.get('LUMENWING_LIVE_DIR')
         if not live:return None
         path=str(pathlib.Path(live)/'capture-native-window.json')
     return pathlib.Path(path)

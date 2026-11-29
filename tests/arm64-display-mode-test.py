@@ -50,7 +50,7 @@ int main(void){
  return 42;
 }
 '''
-        with patch.dict(os.environ,dict(MACRUN_INPUT_DIR='',MACRUN_LIVE_DIR='',MACRUN_HOST_VBLANK_FILE='',MACRUN_HOST_VBLANK_PAGE='0')):
+        with patch.dict(os.environ,dict(LUMENWING_INPUT_DIR='',LUMENWING_LIVE_DIR='',LUMENWING_HOST_VBLANK_FILE='',LUMENWING_HOST_VBLANK_PAGE='0')):
             result=fixture['source_guest'](source,['_dlopen','_dlsym'],memory_mb=2048)
         self.assertEqual(result.get('exitCode'),42,result.get('error'))
         lines=dict(line.split('=',1) for line in result['stdout'].splitlines() if '=' in line)

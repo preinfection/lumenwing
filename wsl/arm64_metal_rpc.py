@@ -99,7 +99,7 @@ class RemoteLibrary(Recording):
     """ctypes-shaped library facade. No GPU work is executed in this process."""
     is_remote=True
     def __init__(self,descriptor):
-        self.binary_queue=os.environ.get('MACRUN_METAL_BINARY_QUEUE')=='1'
+        self.binary_queue=os.environ.get('LUMENWING_METAL_BINARY_QUEUE')=='1'
         self.binary_batches=0;self.binary_commands=0
         self.roundtrip_timings={}
         config=json.loads(Path(descriptor).read_text())
@@ -118,18 +118,18 @@ class RemoteLibrary(Recording):
         self.last_error=b'';self.closed=False;self.failed=False;self.roundtrips=0;self.uploaded=0;self.mirror_bytes=0
         self.offsets=(c.c_uint32*16384)();self.diff=None
         self.command_queue=None
-        self.defer_encoders=os.environ.get('MACRUN_METAL_REMOTE_DEFER_ENCODERS')=='1'
-        self.defer_resources=os.environ.get('MACRUN_METAL_REMOTE_DEFER_RESOURCES')=='1'
-        self.defer_submits=os.environ.get('MACRUN_METAL_REMOTE_DEFER_SUBMITS')=='1'
+        self.defer_encoders=os.environ.get('LUMENWING_METAL_REMOTE_DEFER_ENCODERS')=='1'
+        self.defer_resources=os.environ.get('LUMENWING_METAL_REMOTE_DEFER_RESOURCES')=='1'
+        self.defer_submits=os.environ.get('LUMENWING_METAL_REMOTE_DEFER_SUBMITS')=='1'
         # Opt-in: a wait on a committed command buffer is queued in stream order like a deferred commit; the server runs
         # it before every later row (readbacks, releases, presentation) and a failed wait is fatal at the next reply.
-        self.defer_waits=self.defer_submits and os.environ.get('MACRUN_METAL_REMOTE_DEFER_WAITS')=='1'
+        self.defer_waits=self.defer_submits and os.environ.get('LUMENWING_METAL_REMOTE_DEFER_WAITS')=='1'
         self.committed_commands=set();self.deferred_waits=0;self.deferred_completed=set()
-        commands=os.environ.get('MACRUN_METAL_REMOTE_COMMANDS')
+        commands=os.environ.get('LUMENWING_METAL_REMOTE_COMMANDS')
         if commands:
             from arm64_metal_remote_queue import NativeQueue
             self.command_queue=NativeQueue(commands)
-        path=os.environ.get('MACRUN_METAL_REMOTE_DIFF')
+        path=os.environ.get('LUMENWING_METAL_REMOTE_DIFF')
         if path:
             self.diff_library=c.CDLL(path);self.diff=self.diff_library.macrun_metal_changed_pages
             self.diff.argtypes=[c.c_void_p,c.c_void_p,c.c_size_t,c.POINTER(c.c_uint32),c.c_size_t]

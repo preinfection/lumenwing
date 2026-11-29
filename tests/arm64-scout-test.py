@@ -29,7 +29,7 @@ class Scout(unittest.TestCase):
     def test_named_stops_answer_real_errors_and_the_list_says_what_is_sure(self):
         with tempfile.TemporaryDirectory() as folder:
             path=os.path.join(folder,'scout.json')
-            result=self.guest(MACRUN_SCOUT=path)
+            result=self.guest(LUMENWING_SCOUT=path)
             self.assertEqual(result['exitCode'],42)
             entries=json.load(open(path))
             self.assertTrue(entries['scouting'])
@@ -43,7 +43,7 @@ class Scout(unittest.TestCase):
         with self.assertRaisesRegex(Exception,'Unsupported Darwin syscall 1499'):
             self.guest()
     def test_a_scouting_run_refuses_input(self):
-        with mock.patch.dict(os.environ,MACRUN_SCOUT='/tmp/x',MACRUN_INPUT_DIR='/tmp/y'):
+        with mock.patch.dict(os.environ,LUMENWING_SCOUT='/tmp/x',LUMENWING_INPUT_DIR='/tmp/y'):
             with self.assertRaisesRegex(ValueError,'takes no input'):arm64_scout.require_no_input()
     def test_only_named_stops_are_scouted(self):
         self.assertTrue(arm64_scout.is_named_stop(ValueError('fcntl command 44 is not implemented')))

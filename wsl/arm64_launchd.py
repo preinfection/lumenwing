@@ -121,7 +121,7 @@ class Launchd:
         roots,app=getattr(self.kernel,'file_roots',None) or ((),None) # The app, and the library roots staged in the view: what they hold is on disk.
         folders=tuple(str(folder)+'/' for folder in (*roots,*(getattr(self.kernel,'view_allowed',None) or ()),*((app,) if app is not None else ()))) # view_allowed: real targets of links staged in a root.
         inside=[path for path in paths if path.startswith(folders)] if folders else []
-        # A guest path the view shows, whose real files are in a staged root. Measured, r70: real CoreDevice names itself by its bundle, /Library/Developer/PrivateFrameworks/CoreDevice.framework, and holds a real CoreDeviceService.xpc. Found here, not launched unless listed in MACRUN_LAUNCH_SERVICES.
+        # A guest path the view shows, whose real files are in a staged root. Measured, r70: real CoreDevice names itself by its bundle, /Library/Developer/PrivateFrameworks/CoreDevice.framework, and holds a real CoreDeviceService.xpc. Found here, not launched unless listed in LUMENWING_LAUNCH_SERVICES.
         viewed={}
         host_path=getattr(self.kernel,'host_path',None)
         for path in paths:

@@ -17,7 +17,7 @@ p.add_argument('--gpu-presentation',action='store_true',help='Experimental Vulka
 args=p.parse_args();local_stream_host(args.host)
 if args.gpu_presentation:
     if not args.native_viewer_library:p.error('GPU presentation requires its native window')
-    os.environ['MACRUN_GPU_PRESENTATION']='1'
+    os.environ['LUMENWING_GPU_PRESENTATION']='1'
 if args.native_viewer_library and not args.presentation_log:p.error('Native window presentation requires its own log')
 if os.name!='nt':raise SystemExit('Native Windows Metal server must run on Windows')
 directories=[os.add_dll_directory(path) for path in args.dll_directory]

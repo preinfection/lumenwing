@@ -76,7 +76,7 @@ class Runtime(unittest.TestCase):
         from unittest.mock import patch
         keys=bytearray(256);keys[0x10]=0x80;keys[0x11]=0x80;keys[0x14]=1
         self.assertEqual(viewer.keyboard_flags(keys),0x70000) # SDK CapsLock|Shift|Control.
-        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'MACRUN_INPUT_DIR':str(Path(folder)/'input')}):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'LUMENWING_INPUT_DIR':str(Path(folder)/'input')}):
             viewer.write_key(folder,1,'key-down',0x4d,0x32,'M',7,flags=viewer.keyboard_flags(keys))
             viewer.write_key(folder,2,'key-up',0x4d,0x32,'',7) # Legacy default remains no flags.
             kernel=self.kernel();self.assertEqual(window_input.poll_input(kernel),2)
@@ -92,7 +92,7 @@ class Runtime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             viewer.write_click(folder, 1, 'left-down', 10.5, 20, 7)
             viewer.write_click(folder, 2, 'left-up', 10.5, 20, 7)
-            os.environ['MACRUN_INPUT_DIR'] = str(Path(folder) / 'input')
+            os.environ['LUMENWING_INPUT_DIR'] = str(Path(folder) / 'input')
             try:
                 kernel = self.kernel()
                 self.assertEqual(window_input.poll_input(kernel), 2)
@@ -101,7 +101,7 @@ class Runtime(unittest.TestCase):
                 self.assertEqual(window_input.poll_input(kernel), 0)                           # Nothing is invented or repeated.
                 self.assertEqual(len(kernel.launchd.windowserver.posted), 2)
             finally:
-                del os.environ['MACRUN_INPUT_DIR']
+                del os.environ['LUMENWING_INPUT_DIR']
 
     def test_moves_collapse_and_click_counts_arrive(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -110,28 +110,28 @@ class Runtime(unittest.TestCase):
             viewer.write_click(folder, 3, 'left-down', 2, 2, 7, clicks=2)
             viewer.write_click(folder, 4, 'left-dragged', 3, 3, 7)
             viewer.write_click(folder, 5, 'left-up', 3, 3, 7, clicks=2)
-            os.environ['MACRUN_INPUT_DIR'] = str(Path(folder) / 'input')
+            os.environ['LUMENWING_INPUT_DIR'] = str(Path(folder) / 'input')
             try:
                 kernel = self.kernel()
                 self.assertEqual(window_input.poll_input(kernel), 4)
                 self.assertEqual(kernel.launchd.windowserver.posted, [(3, 5, 2, 2, 7, dict(click_state=0)), (3, 1, 2, 2, 7, dict(click_state=2)), (3, 6, 3, 3, 7), (3, 2, 3, 3, 7, dict(click_state=2))])
             finally:
-                del os.environ['MACRUN_INPUT_DIR']
+                del os.environ['LUMENWING_INPUT_DIR']
 
     def test_an_impossible_click_count_stops_rather_than_passes(self):
         with tempfile.TemporaryDirectory() as folder:
             viewer.write_click(folder, 1, 'left-down', 2, 2, 7, clicks=9)
-            os.environ['MACRUN_INPUT_DIR'] = str(Path(folder) / 'input')
+            os.environ['LUMENWING_INPUT_DIR'] = str(Path(folder) / 'input')
             try:
                 with self.assertRaisesRegex(ValueError, 'impossible click count'):
                     window_input.poll_input(self.kernel())
             finally:
-                del os.environ['MACRUN_INPUT_DIR']
+                del os.environ['LUMENWING_INPUT_DIR']
 
     def test_trace_waits_for_its_file_and_a_failure_does_not_end_the_run(self):
         with tempfile.TemporaryDirectory() as folder:
             mailbox = Path(folder) / 'input';mailbox.mkdir()
-            os.environ['MACRUN_INPUT_DIR'] = str(mailbox)
+            os.environ['LUMENWING_INPUT_DIR'] = str(mailbox)
             try:
                 kernel = self.kernel()
                 self.assertEqual(window_input.poll_input(kernel), 0)
@@ -145,12 +145,12 @@ class Runtime(unittest.TestCase):
                 self.assertEqual(log[0]['action'], 'input trace failed')
                 self.assertTrue(kernel.input_trace_installed)
             finally:
-                del os.environ['MACRUN_INPUT_DIR']
+                del os.environ['LUMENWING_INPUT_DIR']
 
     def test_wheel_reaches_the_server_and_is_logged(self):
         with tempfile.TemporaryDirectory() as folder:
             viewer.write_wheel(folder, 1, 100, 200, -3, 7)
-            os.environ['MACRUN_INPUT_DIR'] = str(Path(folder) / 'input')
+            os.environ['LUMENWING_INPUT_DIR'] = str(Path(folder) / 'input')
             try:
                 kernel = self.kernel()
                 self.assertEqual(window_input.poll_input(kernel), 1)
@@ -158,17 +158,17 @@ class Runtime(unittest.TestCase):
                 log = json.loads((Path(folder) / 'input' / window_input.LOG_NAME).read_text().splitlines()[0])
                 self.assertEqual((log['action'], log['event'], log['lines']), ('delivered', 'scroll-wheel', -3))
             finally:
-                del os.environ['MACRUN_INPUT_DIR']
+                del os.environ['LUMENWING_INPUT_DIR']
 
     def test_an_impossible_wheel_value_stops_rather_than_passes(self):
         with tempfile.TemporaryDirectory() as folder:
             viewer.write_wheel(folder, 1, 100, 200, 5000, 7)
-            os.environ['MACRUN_INPUT_DIR'] = str(Path(folder) / 'input')
+            os.environ['LUMENWING_INPUT_DIR'] = str(Path(folder) / 'input')
             try:
                 with self.assertRaisesRegex(ValueError, 'impossible wheel value'):
                     window_input.poll_input(self.kernel())
             finally:
-                del os.environ['MACRUN_INPUT_DIR']
+                del os.environ['LUMENWING_INPUT_DIR']
 
     def test_wheel_notches_become_lines_and_a_fine_wheel_accumulates(self):
         self.assertEqual(viewer.wheel_lines(0, 120), (3, 0))
@@ -189,7 +189,7 @@ class Runtime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             viewer.write_click(folder, 1, 'left-down', 10.5, 20, 7)
             viewer.write_click(folder, 2, 'left-down', 1, 2, 99)                               # No such window yet.
-            os.environ['MACRUN_INPUT_DIR'] = str(Path(folder) / 'input')
+            os.environ['LUMENWING_INPUT_DIR'] = str(Path(folder) / 'input')
             try:
                 kernel = self.kernel()
                 self.assertEqual(window_input.poll_input(kernel), 1)
@@ -199,29 +199,29 @@ class Runtime(unittest.TestCase):
                 kernel.input_next_poll = 0
                 self.assertEqual(window_input.poll_input(kernel), 0)                           # The log itself is not a click.
             finally:
-                del os.environ['MACRUN_INPUT_DIR']
+                del os.environ['LUMENWING_INPUT_DIR']
 
     def test_stale_and_unknown_clicks_are_dropped_and_recorded_not_delivered(self):
         with tempfile.TemporaryDirectory() as folder:
             viewer.write_click(folder, 1, 'left-down', 1, 2, 99)                               # No such window yet.
             stale = Path(folder) / 'input' / '00000000000000000000-000000.json'
             stale.write_text(json.dumps(dict(event='left-down', x=1, y=2, window=7, at=time.time() - window_input.STALE_SECONDS - 60)))
-            os.environ['MACRUN_INPUT_DIR'] = str(Path(folder) / 'input')
+            os.environ['LUMENWING_INPUT_DIR'] = str(Path(folder) / 'input')
             try:
                 kernel = self.kernel()
                 self.assertEqual(window_input.poll_input(kernel), 0)
                 self.assertEqual(kernel.launchd.windowserver.posted, [])
                 self.assertEqual(sorted(event['action'] for event in kernel.events), ['dropped click: no such window yet', 'dropped stale click'])
             finally:
-                del os.environ['MACRUN_INPUT_DIR']
+                del os.environ['LUMENWING_INPUT_DIR']
 
     def test_without_the_setting_nothing_is_read(self):
-        os.environ.pop('MACRUN_INPUT_DIR', None)
+        os.environ.pop('LUMENWING_INPUT_DIR', None)
         self.assertEqual(window_input.poll_input(self.kernel()), 0)
 
     def test_old_or_untagged_frame_input_cannot_target_replacement_xcode_window(self):
         from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'MACRUN_INPUT_DIR':str(Path(folder)/'input')}):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'LUMENWING_INPUT_DIR':str(Path(folder)/'input')}):
             kernel=self.kernel();kernel.guest_pid=101;kernel.task_start_ns=789;kernel.main_path='/Applications/Xcode.app/Contents/MacOS/Xcode'
             viewer.write_click(folder,1,'left-down',1,2,7,source_token='100:788')
             viewer.write_click(folder,2,'left-up',1,2,7) # Legacy data is refused only for strict source targets.
@@ -242,7 +242,7 @@ class Runtime(unittest.TestCase):
 
     def test_restored_same_task_refuses_input_from_old_host_epoch(self):
         from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'MACRUN_INPUT_DIR':str(Path(folder)/'input')}):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'LUMENWING_INPUT_DIR':str(Path(folder)/'input')}):
             kernel=self.kernel();kernel.guest_pid=101;kernel.task_start_ns=789;kernel.main_path='/Applications/Xcode.app/Contents/MacOS/Xcode'
             viewer.write_click(folder,1,'left-down',1,2,7,source_token='101:789',source_epoch=os.getpid()+1)
             viewer.write_click(folder,2,'left-up',1,2,7,source_token='101:789')

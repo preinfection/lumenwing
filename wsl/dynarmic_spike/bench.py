@@ -114,9 +114,9 @@ def _worker_unicorn(mode: str, iters: int, runs: int) -> dict:
     sys.path.insert(0, "/root/macrun-tools/arm64-deps")
     if mode == "unicorn_fast_vtlb":
         sys.path.insert(0, str(WSL_DIR))
-        os.environ["MACRUN_FAST_MEMORY"] = "1"
+        os.environ["LUMENWING_FAST_MEMORY"] = "1"
     else:
-        os.environ.pop("MACRUN_FAST_MEMORY", None)
+        os.environ.pop("LUMENWING_FAST_MEMORY", None)
 
     from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_PROT_ALL, UC_PROT_READ, UC_PROT_EXEC, UC_PROT_WRITE
     from unicorn.arm64_const import (
@@ -322,7 +322,7 @@ def _spawn_worker(mode: str, iters: int, runs: int) -> dict:
     env = os.environ.copy()
     if mode == "stock_unicorn":
         env.pop("LIBUNICORN_PATH", None)
-        env.pop("MACRUN_FAST_MEMORY", None)
+        env.pop("LUMENWING_FAST_MEMORY", None)
     elif mode in ("unicorn_fast", "unicorn_fast_vtlb"):
         env["LIBUNICORN_PATH"] = "/root/macrun-tools/unicorn-fast"
     proc = subprocess.run(
@@ -378,7 +378,7 @@ def main() -> int:
 
     print(f"ARM64 JIT Microbenchmark ({args.iters:,} iterations/loop, median of {args.runs} warm runs + 1 cold run)")
     print(f"  (a) Stock Unicorn : {stock['library']}")
-    print(f"  (b) unicorn-fast  : {ufast_vtlb['library']} (+ MACRUN_FAST_MEMORY=1 virtual-TLB; bare shown in notes)")
+    print(f"  (b) unicorn-fast  : {ufast_vtlb['library']} (+ LUMENWING_FAST_MEMORY=1 virtual-TLB; bare shown in notes)")
     print(f"  (c) Dynarmic      : {dyn['library']} (azahar-emu/dynarmic, 64 GiB mmap/SIGSEGV fastmem)")
     print()
 
@@ -430,7 +430,7 @@ def main() -> int:
 
     print()
     print(
-        f"Note — bare unicorn-fast (without MACRUN_FAST_MEMORY=1 virtual-TLB): "
+        f"Note — bare unicorn-fast (without LUMENWING_FAST_MEMORY=1 virtual-TLB): "
         f"Int loop = {fmt_ms(ufast_bare['int_loop']['warm_median_s'])} ({ufast_bare['int_loop']['mips_median']:,.0f} MIPS), "
         f"Mem loop = {fmt_ms(ufast_bare['mem_loop']['warm_median_s'])} ({ufast_bare['mem_loop']['mips_median']:,.0f} MIPS, "
         f"{ufast_bare['mem_loop']['mem_ops_per_sec_m']:,.1f} Mops/s)."

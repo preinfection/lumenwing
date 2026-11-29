@@ -129,7 +129,7 @@ Compiled with `clang-15 -target arm64-apple-macos11 -O2`. Across `100,000` loop 
 
 | Measurement | Latency / Call | Total (`100k` calls) | Relative Speedup |
 | --- | ---: | ---: | ---: |
-| Standard `macrun` guest-traced `uc_emu_start(_objc_msgSend, sentinel)` | `9,065.79 ns` | `0.9066 s` | `1.00×` |
+| Standard `Lumenwing` guest-traced `uc_emu_start(_objc_msgSend, sentinel)` | `9,065.79 ns` | `0.9066 s` | `1.00×` |
 | Unhooked C `uc_emu_start(_objc_msgSend, sentinel)` (toy stub, zero hooks) | `2,515.97 ns` | `0.2516 s` | `3.60×` |
 | Pre-Unicorn C thunk + 7-register caller/callee `uc_reg_*` FFI (`0` TCG insns) | `2,264.39 ns` | `0.2264 s` | `4.00×` |
 | **Raw in-process Darling x86-64 `objc_msgSend` (`libobjc.A.dylib` cache hit)** | **`2.59 ns`** | **`0.00026 s`** | **`3,500×` (vs traced) / `971.27×` (vs unhooked Unicorn)** |

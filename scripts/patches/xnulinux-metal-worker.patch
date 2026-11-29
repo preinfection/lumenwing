@@ -4,7 +4,7 @@
              }
          }
          let mut opts = DeviceOptions::default();
-+        if std::env::var_os("MACRUN_METAL_WORKER").as_deref() == Some(std::ffi::OsStr::new("1")) {
++        if std::env::var_os("LUMENWING_METAL_WORKER").as_deref() == Some(std::ffi::OsStr::new("1")) {
 +            opts.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
 +        }
          if let Some(loader) = cstr_opt(loader_path) {

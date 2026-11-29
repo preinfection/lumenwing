@@ -14,7 +14,7 @@ static volatile uint64_t g_cm_log_count = 0;
 static bool cm_should_log(void) {
     int st = __atomic_load_n(&g_cm_log_enabled, __ATOMIC_ACQUIRE);
     if (st < 0) {
-        const char *e1 = getenv("MACRUN_CM_LOG");
+        const char *e1 = getenv("LUMENWING_CM_LOG");
         const char *e2 = getenv("STUB_VERBOSE");
         st = ((e1 && e1[0] && strcmp(e1, "0") != 0) ||
               (e2 && e2[0] && strcmp(e2, "0") != 0)) ? 1 : 0;

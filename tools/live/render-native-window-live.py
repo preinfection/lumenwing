@@ -10,10 +10,10 @@ while True:
     time.sleep(.5)
 print('Attaching verified actual Xcode source to native Windows presenter',header['source_epoch'],flush=True)
 command=['python3','-u','/mnt/c/Users/ekfb2/projects/macrun/scripts/probe-quartzcore-metal.py',
-    '--scout',str(root/'metal-scout.aLdEY5'),'--bridge-library',os.environ['MACRUN_RENDER_BRIDGE'],
+    '--scout',str(root/'metal-scout.aLdEY5'),'--bridge-library',os.environ['LUMENWING_RENDER_BRIDGE'],
     '--source',str(source),'--source-pid',str(header['source_epoch']),'--out',str(out),
     '--width','480','--height','632','--changed-frames-only','--inline-metal-calls','--damage-only',
-    '--native-window','--metal-remote-descriptor',os.environ['MACRUN_METAL_REMOTE_DESCRIPTOR'],'--wall-seconds','180']
+    '--native-window','--metal-remote-descriptor',os.environ['LUMENWING_METAL_REMOTE_DESCRIPTOR'],'--wall-seconds','180']
 with (root/(out.name+'.log')).open('w') as log:result=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT)
 print('Native Windows direct renderer exit',result.returncode,flush=True)
 raise SystemExit(result.returncode)

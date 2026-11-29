@@ -1,12 +1,12 @@
 """Real Apple posix_spawnp/exec and Libnotify polling on a virtual service.
 
-MACRUN_PROCESS_RUNTIME selects the isolated source with owner integration patch.
+LUMENWING_PROCESS_RUNTIME selects the isolated source with owner integration patch.
 Bootstrap lookup is a labelled fixture boundary; notification entry points and
 MIG stubs run Apple's real cached code. No callback/dispatch support is claimed.
 """
 import hashlib,importlib.util,inspect,json,os,pathlib,struct,subprocess,sys,tempfile,unittest
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-WSL=pathlib.Path(os.environ.get('MACRUN_PROCESS_RUNTIME',ROOT/'wsl'));sys.path.insert(0,str(WSL))
+WSL=pathlib.Path(os.environ.get('LUMENWING_PROCESS_RUNTIME',ROOT/'wsl'));sys.path.insert(0,str(WSL))
 spec=importlib.util.spec_from_file_location('process_experiment',WSL/'arm64-experiment.py')
 runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
 from arm64_process import ProcessSupport,NotifyService,run_exec_chain,NDR
@@ -44,8 +44,8 @@ def run(path,view,process=None,**options):
         return run_exec_chain(runtime.run_image,path,process=process,library_root=view,host_bridge=True,shared_cache=CACHE,
                               unsigned_pac=True,instructions=10**11,timeout_us=120000000,memory_mb=2048,native_runtime=True,**options)
     except runtime.ExecutionBlocked as error:
-        if os.environ.get('MACRUN_PROCESS_TRACE'):
-            pathlib.Path(os.environ['MACRUN_PROCESS_TRACE']).write_text(json.dumps(error.result,indent=2))
+        if os.environ.get('LUMENWING_PROCESS_TRACE'):
+            pathlib.Path(os.environ['LUMENWING_PROCESS_TRACE']).write_text(json.dumps(error.result,indent=2))
             print('STOP',json.dumps(error.result.get('blockedContext')))
             print('RECENT',json.dumps(error.result.get('hostCalls',[])[-5:]))
         raise
@@ -98,7 +98,7 @@ class NotifyFixture(ProcessSupport):
             kernel.machine.mem_write(c,struct.pack('<I',port));event['fixture']='notify bootstrap lookup';return 0
         bridge.invoke=invoke
 
-@unittest.skipUnless(getattr(runtime.run_image,'process_support_version',0)>=2,'owner process integration patch not applied; set MACRUN_PROCESS_RUNTIME')
+@unittest.skipUnless(getattr(runtime.run_image,'process_support_version',0)>=2,'owner process integration patch not applied; set LUMENWING_PROCESS_RUNTIME')
 class AppleProcessTests(unittest.TestCase):
     def folder(self,base):
         root=pathlib.Path(base)/'Test.app/Contents/MacOS';root.mkdir(parents=True);return root
@@ -127,7 +127,7 @@ class AppleProcessTests(unittest.TestCase):
             char*argv[]={"device-custom","payload",0},*env[]={"K=value",0};
             SPAWN(&pid,"CHILD",0,&a,argv,env);return 99;}'''.replace('CHILD',str(root/'DeviceHub'))
             support=ProcessSupport();result=run(compile_guest(root,'DevicesTrampoline',source),root,support)
-            if os.environ.get('MACRUN_ATTRIBUTE_DUMP'):print('ATTR',len(support.last_spawn_attributes),hashlib.sha256(support.last_spawn_attributes[2:]).hexdigest())
+            if os.environ.get('LUMENWING_ATTRIBUTE_DUMP'):print('ATTR',len(support.last_spawn_attributes),hashlib.sha256(support.last_spawn_attributes[2:]).hexdigest())
             self.assertEqual(result['exitCode'],42);self.assertEqual(len(result['execTransitions']),1)
             self.assertEqual(result['execTransitions'][0]['pid'],os.getpid())
     def test_execve_real_entry_preserves_fd_position_and_closes_cloexec(self):

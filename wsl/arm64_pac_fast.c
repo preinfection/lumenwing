@@ -1,7 +1,7 @@
 #include <stdlib.h>
 /* Optional register-only PACGA helper. Uses the same BLAKE2b parameters as
  * arm64_pac.py. Build: cc -O3 -shared -fPIC arm64_pac_fast.c -lcrypto -pthread -o libmacrun_pac.so
- * Add -DMACRUN_PAC_FIXED_INPUT for the matching fixed-input implementation;
+ * Add -DLUMENWING_PAC_FIXED_INPUT for the matching fixed-input implementation;
  * keep the OpenSSL build as a separate comparison/checkpoint library. */
 #include <stdint.h>
 #include <stddef.h>
@@ -10,7 +10,7 @@
 #include <openssl/params.h>
 #include <pthread.h>
 #include <time.h>
-#ifdef MACRUN_PAC_FIXED_INPUT
+#ifdef LUMENWING_PAC_FIXED_INPUT
 #include "arm64_pac_blake2b.h"
 #endif
 
@@ -32,7 +32,7 @@ typedef struct {
     void *service_state;
 } pac_hook;
 int macrun_interrupt_abi(void) { return 3; }
-#ifndef MACRUN_PAC_FIXED_INPUT
+#ifndef LUMENWING_PAC_FIXED_INPUT
 static pthread_key_t mac_context_key;
 static pthread_once_t mac_context_once = PTHREAD_ONCE_INIT;
 static int mac_context_key_error;
@@ -64,7 +64,7 @@ int macrun_pacga(void *engine, reg_access read_reg, reg_access write_reg,
     unsigned rm = (instruction >> 16) & 31;
     if (rn != 31 && read_reg(engine, registers[rn], &input[0])) return 1;
     if (read_reg(engine, rm == 31 ? sp : registers[rm], &input[1])) return 1;
-#ifdef MACRUN_PAC_FIXED_INPUT
+#ifdef LUMENWING_PAC_FIXED_INPUT
     result = (uint64_t)pac_blake_fixed(key, input) << 32;
 #else
     EVP_MAC_CTX *ctx = mac_context();
@@ -103,8 +103,8 @@ void macrun_pac_interrupt(void *engine, uint32_t number, void *opaque) {
             }
             /* Force the existing kernel/poll/scheduler path at least every
              * millisecond of guest clock reads, including the first read. */
-            static uint64_t poll_ns = 0;  /* MACRUN_HOST_POLL_NS: how often guest clock reads take the kernel/poll path (default 1 ms) */
-            if (!poll_ns) { const char *v = getenv("MACRUN_HOST_POLL_NS"); poll_ns = v ? strtoull(v, 0, 10) : 1000000u; if (poll_ns < 100000u || poll_ns > 20000000u) poll_ns = 1000000u; }
+            static uint64_t poll_ns = 0;  /* LUMENWING_HOST_POLL_NS: how often guest clock reads take the kernel/poll path (default 1 ms) */
+            if (!poll_ns) { const char *v = getenv("LUMENWING_HOST_POLL_NS"); poll_ns = v ? strtoull(v, 0, 10) : 1000000u; if (poll_ns < 100000u || poll_ns > 20000000u) poll_ns = 1000000u; }
             hook->clock_deadline = now + poll_ns;
         }
     }

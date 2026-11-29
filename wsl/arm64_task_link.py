@@ -291,7 +291,7 @@ class TaskWorld:
             live=[link for link in self.links if not link.closed]
             if not live:return idle()
             # Measured, r78: with a real service alive beside real Xcode, this wait was the only idle path, and a click sat in the input folder unread.
-            if os.environ.get('MACRUN_INPUT_DIR'):
+            if os.environ.get('LUMENWING_INPUT_DIR'):
                 from arm64_window_input import poll_input
                 if poll_input(k):return
             now=time.monotonic_ns();waits=[t.deadline for t in k.threads.values() if t.state=='blocked' and t.deadline is not None]

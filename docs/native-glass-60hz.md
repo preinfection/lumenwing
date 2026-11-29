@@ -1,6 +1,6 @@
 # Native Glass and 60 Hz validation
 
-Macrun captures transactions from an Apple `NSGlassEffectView` fixture and Xcode 27.2. The experimental Metal path draws a visible Glass view over the fixture's changing backdrop and renders the captured Xcode license window on the Intel Iris Xe. Macrun's normal software path draws the fixture as a plain backdrop. Stable 60 FPS in Xcode remains unverified.
+Lumenwing captures transactions from an Apple `NSGlassEffectView` fixture and Xcode 27.2. The experimental Metal path draws a visible Glass view over the fixture's changing backdrop and renders the captured Xcode license window on the Intel Iris Xe. Lumenwing's normal software path draws the fixture as a plain backdrop. Stable 60 FPS in Xcode remains unverified.
 
 ## Native frame path
 
@@ -22,15 +22,15 @@ Each color test rendered 620 changing Apple CALayer frames, one native pass per 
 
 In a separate short A/B run, the same three small plain-color commits produced identical hashes with the old poll settings and the new defaults. The two post-startup intervals went from 77.08/73.92 ms to 50.63/22.17 ms on stock Unicorn. The Glass replay's later native render-to-marker phase took 20.84 ms on its own, above the complete 60 Hz frame budget.
 
-The WSL Vulkan inventory currently exposes llvmpipe, a CPU device. Macrun's companion uses QuartzCore's software callbacks. GPU-backed rendering of the actual Glass material remains a separate milestone. A Windows display trace is required to verify actual presentation cadence. [DXGI frame latency and presentation](https://learn.microsoft.com/en-us/windows/uwp/gaming/reduce-latency-with-dxgi-1-3-swap-chains)
+The WSL Vulkan inventory currently exposes llvmpipe, a CPU device. Lumenwing's companion uses QuartzCore's software callbacks. GPU-backed rendering of the actual Glass material remains a separate milestone. A Windows display trace is required to verify actual presentation cadence. [DXGI frame latency and presentation](https://learn.microsoft.com/en-us/windows/uwp/gaming/reduce-latency-with-dxgi-1-3-swap-chains)
 
 The Windows viewer's GDI check copied all 320 × 228 RGB pixels from the saved native replay correctly. That check uses an offscreen Windows bitmap that does not measure display timing.
 
 ## Fresh Xcode startup
 
-The first default-appearance Xcode 27.2 launch stopped in libmalloc with `pointer range initial reservation failed`. Cocoa's allocator requested a 24 GiB inaccessible address range while Macrun was charging virtual reservations to the 4 GiB memory budget. The separate reservation budget fixed that crash.
+The first default-appearance Xcode 27.2 launch stopped in libmalloc with `pointer range initial reservation failed`. Cocoa's allocator requested a 24 GiB inaccessible address range while Lumenwing was charging virtual reservations to the 4 GiB memory budget. The separate reservation budget fixed that crash.
 
-The subsequent 80-second capture ended while Xcode was discovering SDKs. The 165-second capture reached the Apple TV, Watch, and XR SDK build specifications. Both timed out before WindowServer request `30263`, which creates a window. The last request was `30208`, which sets event coalescing. Neither capture contained a Core Animation commit, so the companion had no frame to render. This describes the isolated default-appearance launches. Earlier Macrun runs captured Xcode windows.
+The subsequent 80-second capture ended while Xcode was discovering SDKs. The 165-second capture reached the Apple TV, Watch, and XR SDK build specifications. Both timed out before WindowServer request `30263`, which creates a window. The last request was `30208`, which sets event coalescing. Neither capture contained a Core Animation commit, so the companion had no frame to render. This describes the isolated default-appearance launches. Earlier Lumenwing runs captured Xcode windows.
 
 Guest C-string reads now copy up to 256 bytes at a time within the current memory page. The guard-page regression checks that a path ending at the last readable byte still works. A 200-byte path in Unicorn took one bridge read instead of 201, with a median of 2.34 µs instead of 348.44 µs over five batches of 2,000 reads. A separate 165-second Xcode run reached another platform specification but still had no commits. The microbenchmark measures only path copying.
 
@@ -43,11 +43,11 @@ To rerun the cold-start check from the repository in the provisioned Ubuntu envi
 ```bash
 run=$(mktemp -d)
 tools=/root/macrun-tools
-env -u MACRUN_EXTRA_ROOT -u MACRUN_INPUT_DIR -u MACRUN_CHECKPOINT \
+env -u LUMENWING_EXTRA_ROOT -u LUMENWING_INPUT_DIR -u LUMENWING_CHECKPOINT \
   PYTHONPATH="$tools/arm64-deps" LIBUNICORN_PATH="$tools/unicorn-fast" \
-  MACRUN_FAST_MEMORY=1 MACRUN_CACHE_MAP_WHOLE=1 \
-  MACRUN_WRITABLE_ROOT="$run/home" MACRUN_CA_CAPTURE_DIR="$run/ca-commits" \
-  MACRUN_LIVE_DIR="$run/live" MACRUN_PROGRESS=1 \
+  LUMENWING_FAST_MEMORY=1 LUMENWING_CACHE_MAP_WHOLE=1 \
+  LUMENWING_WRITABLE_ROOT="$run/home" LUMENWING_CA_CAPTURE_DIR="$run/ca-commits" \
+  LUMENWING_LIVE_DIR="$run/live" LUMENWING_PROGRESS=1 \
   python3 wsl/arm64-experiment.py /root/macrun-apps/Xcode27_2/Xcode.app/Contents/MacOS/Xcode \
   --native-runtime --host-bridge --unsigned-pac --memory-mb 4096 \
   --wall-seconds 420 --timeout-us 420000000 --trace "$run/trace.json" \
@@ -76,15 +76,15 @@ The Windows viewer now responds to directory-change notifications when available
 
 In WSL, append `--stream-frames /mnt/c/path/to/stream.json` to the companion command. Use a fresh, user-local descriptor filename and keep `--out` on the Linux filesystem. On Windows, run the viewer with `--directory C:\path\to\run --stream-descriptor C:\path\to\stream.json`. The descriptor is removed when the companion closes. The viewer consumes the newest complete frame, so a slow viewer can skip older frames.
 
-XNULinux runs its hosted kernel on ARM64 Linux. Its published GPU bridge uses the virtio-gpu Venus driver, and its DGX Spark run uses CPU rendering. The Macrun test host reports x86_64 under WSL. XNULinux's Metal-to-Vulkan code is a reference for a separate renderer backend. [XNULinux architecture and requirements](https://github.com/AFK-surf/xnulinux#how-it-works)
+XNULinux runs its hosted kernel on ARM64 Linux. Its published GPU bridge uses the virtio-gpu Venus driver, and its DGX Spark run uses CPU rendering. The Lumenwing test host reports x86_64 under WSL. XNULinux's Metal-to-Vulkan code is a reference for a separate renderer backend. [XNULinux architecture and requirements](https://github.com/AFK-surf/xnulinux#how-it-works)
 
 ### Hardware path and upstream tests
 
-An isolated Mesa Dozen 26.3.1 installation exposed the physical Intel Iris Xe to Vulkan through D3D12. Macrun's two Metal shim render-and-readback tests passed on that device. The driver was extracted to a separate directory and selected with `VK_DRIVER_FILES` and `LD_LIBRARY_PATH` for these tests. The distribution's graphics packages were left in place. [Kisak Mesa package archive](https://launchpad.net/~kisak/+archive/ubuntu/kisak-mesa)
+An isolated Mesa Dozen 26.3.1 installation exposed the physical Intel Iris Xe to Vulkan through D3D12. Lumenwing's two Metal shim render-and-readback tests passed on that device. The driver was extracted to a separate directory and selected with `VK_DRIVER_FILES` and `LD_LIBRARY_PATH` for these tests. The distribution's graphics packages were left in place. [Kisak Mesa package archive](https://launchpad.net/~kisak/+archive/ubuntu/kisak-mesa)
 
 The upstream metal2vulkan CLI compiled four render pipelines and six compute entry points from Xcode 27.2's original DTGanacheImageViewer shader library. The emitted SPIR-V passed validation. The shaders belong to Xcode's image viewer. Actual QuartzCore Glass pipelines and their pixels require separate verification. [metal2vulkan](https://github.com/steelbrain/metal2vulkan/tree/fc9c999)
 
-Apple's `MTLCreateSystemDefaultDevice` calls SkyLight's display accelerator query. Macrun now handles that request and reports that there is no Darwin accelerator attached to its guest display. The Linux GPU is available to Macrun's host Vulkan code. The guest accelerator and the host device are distinct interfaces.
+Apple's `MTLCreateSystemDefaultDevice` calls SkyLight's display accelerator query. Lumenwing now handles that request and reports that there is no Darwin accelerator attached to its guest display. The Linux GPU is available to Lumenwing's host Vulkan code. The guest accelerator and the host device are distinct interfaces.
 
 The isolated XNULinux prototype cross-compiled its Objective-C++ plugin for the ARM64 guest and built its Rust Metal bridge as an x86-64 Linux library. The plugin's private bridge calls use typed marshalling across the guest boundary. They opened a real Iris Xe device and queue from the QuartzCore guest, outside the default runtime. QuartzCore's first GPU draw accepted the captured Xcode license-window transaction and entered the renderer with an Iris Xe render target. The bridge created the command buffer and render encoder after translating the attachment handles. QuartzCore then reached the unwired viewport call before submitting a draw or producing pixels. [XNULinux Metal plugin](https://github.com/AFK-surf/xnulinux/tree/803cfe0/gpu/xnu-cpu-metal)
 
@@ -121,7 +121,7 @@ scout=/root/macrun-prof/metal-scout.aLdEY5
 mesa=/root/macrun-prof/dozen-86x44cze
 export PYTHONPATH=/root/macrun-tools/arm64-deps
 export LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast
-export MACRUN_FAST_MEMORY=1 MACRUN_CACHE_MAP_WHOLE=1
+export LUMENWING_FAST_MEMORY=1 LUMENWING_CACHE_MAP_WHOLE=1
 export VK_DRIVER_FILES="$mesa/dzn.json"
 export LD_LIBRARY_PATH="$mesa/sdk/usr/lib/x86_64-linux-gnu:/usr/lib/wsl/lib"
 run=$(mktemp -d)
@@ -139,7 +139,7 @@ python3 scripts/check-native-frame-cadence.py "$run/metal" --min-intervals 100
 
 Actual Xcode 27.2 now produces changing scroll frames using its own AppKit
 preferences `-NSScrollViewUseLegacyScrolling YES -NSScrollAnimationEnabled NO`
-(pass these through `MACRUN_GUEST_ARGS`). Liquid Glass remains enabled. This
+(pass these through `LUMENWING_GUEST_ARGS`). Liquid Glass remains enabled. This
 is an immediate-scrolling compatibility workaround; animated scrolling still
 needs a working display-link timing path.
 
@@ -152,7 +152,7 @@ intervals after the first three frames had a median of 219.29 ms. This does
 not satisfy the 60 FPS target.
 
 The opt-in native PACGA helper in `wsl/arm64_pac_fast.c` preserves the Python
-BLAKE2b hash. Build instructions are in the source. Set `MACRUN_PAC_LIBRARY`
+BLAKE2b hash. Build instructions are in the source. Set `LUMENWING_PAC_LIBRARY`
 to the compiled library and run `tests/arm64-pac-fast-check.py`. Ten thousand
 random register cases matched, including SP and the zero register. The measured
 100,000-call comparison was 3.55 to 3.77 times faster. The existing real native
@@ -170,18 +170,18 @@ live Xcode or Windows scan-out evidence. The original emulator library remains
 available unchanged at `/root/macrun-tools/unicorn-fast/libunicorn.so.2`.
 
 The native helper now optionally owns PACGA interrupt dispatch with
-`MACRUN_NATIVE_PAC_INTERRUPT=1`; other faults and syscalls retain Unicorn's
+`LUMENWING_NATIVE_PAC_INTERRUPT=1`; other faults and syscalls retain Unicorn's
 Python exception guard. Ten thousand random register cases also passed when
 executed as actual guest instructions. Its reusable OpenSSL contexts are local
 to each host thread and reinitialized with the guest's key for each operation.
 
-`MACRUN_NATIVE_CLOCK=1` is a separate experimental option. It reads Linux's real
+`LUMENWING_NATIVE_CLOCK=1` is a separate experimental option. It reads Linux's real
 monotonic clock in the native interrupt callback and forces the normal clock
 trap path at least once per millisecond of clock reads for host polling and
 scheduling. `tests/arm64-native-clock-check.py` checked 200,000 guest reads,
 including both clock trap numbers: 199,987 were handled natively, 13 reached
 the normal callback, and return values stayed within real monotonic bounds.
-The real dispatch timer regression passed. `MACRUN_CLOCK_FAST=1` separately
+The real dispatch timer regression passed. `LUMENWING_CLOCK_FAST=1` separately
 enables bounded clock polling when native clock dispatch is off.
 
 An actual Xcode run with diagnostic AppKit tracing off received 600 wheel
@@ -207,7 +207,7 @@ Use the project's existing Ubuntu and Apple cache, and a new output directory.
 ```bash
 export PYTHONPATH=/root/macrun-tools/arm64-deps
 export LIBUNICORN_PATH=/root/macrun-tools/unicorn-fast
-export MACRUN_FAST_MEMORY=1 MACRUN_CACHE_MAP_WHOLE=1
+export LUMENWING_FAST_MEMORY=1 LUMENWING_CACHE_MAP_WHOLE=1
 export PYTHONDONTWRITEBYTECODE=1
 out=$(mktemp -d)
 python3 tests/probe-native-liquid-glass.py --out "$out/source"
@@ -226,8 +226,8 @@ The throughput check is independent of the Glass fixture:
 
 ```bash
 out=$(mktemp -d)
-MACRUN_CA_BENCH_FRAMES=620 MACRUN_CA_BENCH_WIDTH=320 MACRUN_CA_BENCH_HEIGHT=228 \
-  MACRUN_COMPANION_TEST_OUT="$out" python3 tests/arm64-ca-companion-test.py
+LUMENWING_CA_BENCH_FRAMES=620 LUMENWING_CA_BENCH_WIDTH=320 LUMENWING_CA_BENCH_HEIGHT=228 \
+  LUMENWING_COMPANION_TEST_OUT="$out" python3 tests/arm64-ca-companion-test.py
 python3 scripts/check-native-frame-cadence.py "$out/companion"
 ```
 
@@ -279,18 +279,18 @@ Unicorn binding. Both options retain their existing default-off behavior.
 These options are experiments and do not establish sustained live 60 FPS.
 Keep the original emulator and host bridge libraries alongside each new build.
 
-`MACRUN_NATIVE_THREAD_CONTEXT=1` saves scheduler CPU state through reusable
+`LUMENWING_NATIVE_THREAD_CONTEXT=1` saves scheduler CPU state through reusable
 Unicorn contexts. It does not save or restore guest memory. Detached register
 access remains available for kernel return values and restartable PC changes.
 
-`MACRUN_METAL_SAMPLE_CACHE=1` caches eligible shader-read-only linear buffer
+`LUMENWING_METAL_SAMPLE_CACHE=1` caches eligible shader-read-only linear buffer
 textures as GPU images. Each entry owns a retained native buffer clone and
 compares its current CPU bytes before reusing an upload. Render attachments,
 explicit texture writes and buffer bindings invalidate the corresponding
 entries. This requires `scripts/patches/xnulinux-metal-buffer-clone.patch` in
 the isolated C ABI bridge. The cache bounds retained snapshots to 64 MiB.
 
-`MACRUN_METAL_NATIVE_SETTERS=/absolute/path/helper.so` dispatches supported
+`LUMENWING_METAL_NATIVE_SETTERS=/absolute/path/helper.so` dispatches supported
 encoder calls inside the native SVC callback. Build its helper with:
 
 ```bash
@@ -302,7 +302,7 @@ ABI 3 checkpoints remain loadable. ABI 4 batches scalar, SIMD and result
 register access without changing the guest call ABI. Resource kinds,
 retained handles, mirror copies, scalar arguments, SIMD arguments and indexed
 draw stack arguments follow the guarded Python path's ABI. Unsupported calls
-return to that path. `MACRUN_METAL_NATIVE_OPERATIONS` optionally selects an
+return to that path. `LUMENWING_METAL_NATIVE_OPERATIONS` optionally selects an
 explicit comma-separated subset of full `_xm2v_...` symbol names; an empty
 value selects none and unknown names are rejected. Some combined-path replays
 have six early frames with small pixel differences; other repetitions match
@@ -310,7 +310,7 @@ all 88 reference hashes. This remains unresolved and the option remains off
 by default. Isolated buffer-only, draw-only, setter-only and no-buffer groups
 each matched all 88 reference frames in the recorded operation matrix.
 
-`MACRUN_NATIVE_MEMMOVE=/absolute/path/helper.so` enables a RAM-only platform
+`LUMENWING_NATIVE_MEMMOVE=/absolute/path/helper.so` enables a RAM-only platform
 memmove ABI intrinsic in native-runtime processes, including the source
 application. Build with:
 
@@ -335,7 +335,7 @@ replay evidence, with scheduling timestamps rebased, rather than live FPS.
 ## Direct Windows-to-WSL frame connection
 
 The publisher still binds loopback by default. If Windows localhost forwarding
-is unavailable, `MACRUN_FRAME_BIND=<WSL-private-IPv4-address>` binds the
+is unavailable, `LUMENWING_FRAME_BIND=<WSL-private-IPv4-address>` binds the
 authenticated publisher to that specific WSL address. `hostname -I` supplies
 the current address. The descriptor records it and the Windows viewer reads it
 automatically; omit `--stream-via-wsl` to use direct TCP. Old descriptors without
@@ -353,7 +353,7 @@ FPS or physical scanout.
 
 `scripts/patches/unicorn-cold-exit-spills.patch` applies after the earlier
 exit-helper patches. Build an isolated emulator with
-`-DMACRUN_COLD_EXIT_BUILD`, then enable `MACRUN_COLD_EXIT_TEST=1` explicitly.
+`-DLUMENWING_COLD_EXIT_BUILD`, then enable `LUMENWING_COLD_EXIT_TEST=1` explicitly.
 On x86-64 for an ARM64 guest without indirect globals or delay slots, it tests
 the original exit-request word while preserving the scratch register. Only
 the taken exit branch assigns C call arguments and spills guest globals.
@@ -369,7 +369,7 @@ then was removed. The 16 fast-memory tests and 513-map collision/remap check
 also passed. One 88-frame replay matched every reference hash; its 76.76 ms
 median render time does not demonstrate a performance improvement or 60 FPS.
 
-`MACRUN_DEADLINE_PREEMPT=1` checks timed waits at kernel boundaries at most
+`LUMENWING_DEADLINE_PREEMPT=1` checks timed waits at kernel boundaries at most
 once per millisecond and promptly schedules a newly runnable timed waiter.
 It retains the normal FIFO queue for untimed wakeups and leaves the historical
 slice unchanged. The fast-clock path must return to the scheduler when the
@@ -379,10 +379,10 @@ condition wait completes between 50 and 150 ms while another thread reads
 the clock in a busy loop. Results expose `deadlinePreemptions` and
 `deadlinePreemptionEnabled`. This remains an explicit experiment.
 
-Optional `MACRUN_RENDER_CPU_TIMES=1` adds main-thread CPU time to renderer
+Optional `LUMENWING_RENDER_CPU_TIMES=1` adds main-thread CPU time to renderer
 receipts and encoder-creation diagnostics. An isolated bridge with
 `xm2v_command_buffer_times` (`scripts/patches/xnulinux-command-buffer-times.patch`,
-applied to the cloned external C ABI bridge) enables `MACRUN_METAL_GPU_TIMES=1`; completed command
+applied to the cloned external C ABI bridge) enables `LUMENWING_METAL_GPU_TIMES=1`; completed command
 buffers then report original runtime GPU/kernel times before release.
 The measured driver lacks host-clock calibration, so GPU durations are usable
 but their absolute host-clock placements are approximate. These values are
@@ -392,17 +392,17 @@ neither frame-delivery intervals nor scanout observations.
 
 The separate `build-render-batch` Unicorn build adds explicit opt-ins:
 
-- `MACRUN_TCG_PACGA=1` configures each engine with the existing per-run keyed
+- `LUMENWING_TCG_PACGA=1` configures each engine with the existing per-run keyed
   BLAKE2b contract. PACGA executes as a translated helper, preserving all other
   guest registers, rather than taking an undefined-instruction interrupt.
-- `MACRUN_TCG_MEMMOVE=1`, with RAM-only fast memory, recognizes the verified
+- `LUMENWING_TCG_MEMMOVE=1`, with RAM-only fast memory, recognizes the verified
   platform memmove entry. Contiguous readable RAM and writable non-executable
   destinations use host memmove and return inside translated execution. Copies
   spanning mappings, unsupported mappings, snapshot/COW mode, overflow and copies
-  over 32 MiB retain guest execution. `MACRUN_NATIVE_MEMMOVE_MIN_BYTES` selects the
+  over 32 MiB retain guest execution. `LUMENWING_NATIVE_MEMMOVE_MIN_BYTES` selects the
   explicit threshold; the existing default remains 1024. Code rewrites require
   Unicorn's normal translation-cache invalidation and are checked at translation.
-- `MACRUN_ENV_EXIT_TEST=1`, with the earlier cold-exit build and option enabled,
+- `LUMENWING_ENV_EXIT_TEST=1`, with the earlier cold-exit build and option enabled,
   compares the same exit-request word relative to the fixed environment register.
   The continuing path needs no scratch-register save, absolute-pointer load or
   stack traffic. The exceptional path retains the original precise exit.
@@ -435,7 +435,7 @@ horizontal/vertical letterboxing, repeated resizes and no GDI resource growth.
 
 ## Further CPU research, November 27
 
-`MACRUN_TCG_DYLD=1` and `unicorn-tcg-dyld.patch` add a bounded, per-engine table
+`LUMENWING_TCG_DYLD=1` and `unicorn-tcg-dyld.patch` add a bounded, per-engine table
 for pure loader metadata calls. The installer reads the actual main executable's
 platform, minimum OS and SDK metadata, requires the header mapping to be read-only,
 and leaves dynamic image, selector, callback and TLS APIs on their existing path.
@@ -455,7 +455,7 @@ Those 11 hashes and epochs match, including resumed scrolling; their 358.047 ms
 median interval is partial evidence and cannot support a full-run comparison.
 The native render median was 100.893 ms. Genuine sustained 60 FPS remains unmet.
 
-`MACRUN_TLB_DIRTY_INDEX=1` and `unicorn-indexed-dirty.patch` target a separate
+`LUMENWING_TLB_DIRTY_INDEX=1` and `unicorn-indexed-dirty.patch` target a separate
 CPU profile finding: code translation repeatedly scanned every main TLB slot to
 mark a small virtual range dirty. The opt-in checks only the possible indexed
 slots for a bounded aligned range, retains the original tag tests, and still
@@ -497,7 +497,7 @@ of 11.753. This compares only that graphics portion. It excludes ARM64 guest
 execution and live delivery, and is not an overall FPS claim. Cold native Windows
 pipeline creation also took substantially longer before its shader cache warmed.
 
-`--metal-remote-descriptor` (or `MACRUN_METAL_REMOTE_DESCRIPTOR`) connects the
+`--metal-remote-descriptor` (or `LUMENWING_METAL_REMOTE_DESCRIPTOR`) connects the
 emulated QuartzCore renderer to the native Windows DLL over authenticated local
 TCP. Resource constructors and queries return actual native results. State changes,
 draws and void releases remain ordered in bounded batches; a native refusal ends
@@ -512,7 +512,7 @@ each other and the final frame matching the independent Windows graphics replay.
 The second run's median render-to-marker was 104.372 ms, with 1308 round trips.
 This is still saved-source evidence, with 40 retimed commits, not live FPS.
 
-Optional `MACRUN_METAL_REMOTE_COMMANDS` points to the compiled
+Optional `LUMENWING_METAL_REMOTE_COMMANDS` points to the compiled
 `arm64_metal_remote_queue.cpp`. Sixteen fixed drawing-state operations can then stay
 inside the native Unicorn interrupt service. The single-session queue holds at
 most 8192 commands, preserves scalar and floating-point ABI values, and declines
@@ -535,7 +535,7 @@ preliminary comparison, with the cause of that difference unproven, and does not
 establish a sustained live speedup. `native-windows-transport-comparison.json` in
 the current task outputs records the bounds and measurements.
 
-Optional `MACRUN_METAL_REMOTE_DEFER_ENCODERS=1` lets encoder constructors return
+Optional `LUMENWING_METAL_REMOTE_DEFER_ENCODERS=1` lets encoder constructors return
 pending command-stream identities. Actual native creation executes in order and
 must succeed at the next reply barrier before any frame can be published. This
 changes refusal timing; synchronous constructors remain the default. Combined with
@@ -564,7 +564,7 @@ idle time; no interval met 16.67 ms. Ten frames followed resumed scrolling.
 Saved-sequence development work overlapped source startup, so the two live runs
 do not isolate an end-to-end speedup.
 
-`MACRUN_METAL_REMOTE_DEFER_RESOURCES=1` additionally queues texture, pipeline,
+`LUMENWING_METAL_REMOTE_DEFER_RESOURCES=1` additionally queues texture, pipeline,
 command-buffer, depth/stencil and sampler construction. CPU buffers, function
 queries, device opening and native completion remain checked reply barriers.
 The client validates ownership of the parent kind; actual native construction
@@ -641,7 +641,7 @@ IPC expiry scan (0.336 seconds) and kqueue Mach-port notification scan (0.130
 seconds). These are diagnostic timings with profiling overhead, not FPS.
 
 `scripts/patches/unicorn-incremental-map.patch` adds opt-in
-`MACRUN_INCREMENTAL_MAP=1` for ARM64 engines. It updates a uniquely owned,
+`LUMENWING_INCREMENTAL_MAP=1` for ARM64 engines. It updates a uniquely owned,
 page-aligned plain-RAM leaf in the existing address-space view rather than
 rebuilding every range and radix entry. Its mutable radix retains all levels;
 partial overwrite of a wide leaf preserves every sibling. Removed section
@@ -694,7 +694,7 @@ The workload is the Xcode agreement window, not the complete IDE.
 
 ## Disabled drawing-coalescing experiment
 
-`MACRUN_CA_COALESCE_COMMITS=4` experimentally applies every queued transaction
+`LUMENWING_CA_COALESCE_COMMITS=4` experimentally applies every queued transaction
 in order before drawing, bounded to four transactions and 16.67 ms of application.
 The feed validates complete successor bytes without consuming them; incomplete
 data, epoch boundaries and commit limits force drawing. Frame metadata names the
@@ -709,7 +709,7 @@ not been enabled for live Xcode. It is not accepted performance evidence.
 A 656-sample CPU profile of the saved sequence attributed 8.08% to
 `qemu_ram_block_from_host`; instruction-level samples concentrate on the RAM
 linked-list walk. It includes some teardown, and is not FPS evidence. The
-opt-in `MACRUN_RAM_HOST_CACHE=1` patch adds a bounded 1024-set, four-way cache.
+opt-in `LUMENWING_RAM_HOST_CACHE=1` patch adds a bounded 1024-set, four-way cache.
 Entries validate their host range. Removing a block or adding an overlapping
 host alias invalidates affected entries; unrelated temporary mappings retain
 hot code entries. The original direct cache remains, and default behavior is
@@ -746,7 +746,7 @@ The actual native mouse move/down/up reached the guest after 65.532, 64.233,
 and 45.290 ms. The Xcode application icon remains absent, and this is the
 agreement window rather than the complete IDE.
 
-`MACRUN_NATIVE_QUANTUM=<library>` adds a default-off C++ synchronous scheduling
+`LUMENWING_NATIVE_QUANTUM=<library>` adds a default-off C++ synchronous scheduling
 checkpoint. A separate Unicorn patch emits a counter at ARM64 block entry,
 calling the native clock check every 64 blocks before any guest instruction.
 On expiry the existing runner returns safely, polls actual input/display/capture
@@ -785,13 +785,13 @@ overlapped its later idle period. The icon remains absent and 60 FPS is unmet.
 
 An active renderer profile collected 1495 CPU samples over six seconds. The
 newer `build-incremental-map` configuration had omitted the earlier 16-bit jump
-cache and `MACRUN_COLD_EXIT_BUILD` settings. Isolated `build-coordinated-tuned`
+cache and `LUMENWING_COLD_EXIT_BUILD` settings. Isolated `build-coordinated-tuned`
 combines those settings and host compiler tuning with the newer patches.
 4398 executable-cache observations and full scheduling-state checks still
 match. An initial timing-sensitive gradient capture differed at a few button
 edge pixels by at most two channel levels; it is not exact comparison evidence.
 
-The opt-in `MACRUN_METAL_BINARY_QUEUE=1` path sends the bounded native queue as
+The opt-in `LUMENWING_METAL_BINARY_QUEUE=1` path sends the bounded native queue as
 80-byte drawing commands and its original upload snapshots, avoiding per-command
 Python dictionary/JSON conversion. The Windows server requires a native
 dispatcher DLL explicitly. C++ validates the entire batch's sizes, owned handle
@@ -832,7 +832,7 @@ The original Apple `accessx_np` wrapper fixture and two malformed-table/view
 checks pass. The paused daemon resumed through the existing retry-safe live
 workflow; fresh-source verification and actual icon recovery remain unproven.
 
-An additional default-off `MACRUN_CA_EVENT_WAIT=1` path replaces the render
+An additional default-off `LUMENWING_CA_EVENT_WAIT=1` path replaces the render
 driver's up-to-200-ms publication polling delay with inotify. Notifications only
 wake the driver; the normal complete-transaction checks still decide readiness.
 The host wait respects actual guest timer deadlines and yields to runnable guest
@@ -855,7 +855,7 @@ The old damage-bounds conclusion above needs a correction: original
 CARenderUpdateGetBounds returns the input viewport, not the repaint region.
 Original CARenderUpdateCopyRegion converts its CA::Shape into an owned CGS region;
 CGSGetRegionBounds and CGSReleaseRegion query and release that original region.
-The default-off MACRUN_CA_NATIVE_DAMAGE path uses these original functions.
+The default-off LUMENWING_CA_NATIVE_DAMAGE path uses these original functions.
 An empty geometric region does not prove unchanged animation pixels, so the
 driver retains the full draw in that case. A separate default-off partial clear
 experiment unions the entire bounding rectangle into the original update before
@@ -864,11 +864,11 @@ native texture's y coordinate directly; applying an extra row inversion caused
 large pixel loss and was rejected. The corrected partial experiment still has
 1–2 channel-level differences and is not enabled in live runs.
 
-MACRUN_CA_REPLAY_FRAME_TIME is a diagnostic for saved captures only. It supplies
+LUMENWING_CA_REPLAY_FRAME_TIME is a diagnostic for saved captures only. It supplies
 the recorded transaction time to the original render-update API for repeatable
 pixel comparison. It refuses a live source and is never live FPS evidence.
 
-MACRUN_CA_BATCH_CLEAR, also default off, encodes the same full transparent clear
+LUMENWING_CA_BATCH_CLEAR, also default off, encodes the same full transparent clear
 at the start of QuartzCore's next actual command buffer. Original drawing follows
 in that buffer, with the normal completion/readback barrier. It removes the
 separate clear queue and its intermediate host wait. Refusal, missing submission,
@@ -947,7 +947,7 @@ transactions, phase boundaries and icon availability prevent an isolated
 before/after performance claim. Changed-frame Linux render CPU remains about
 30.225 ms, already above the complete frame budget.
 
-An isolated emulator build adds default-off MACRUN_TCG_FORWARD_TRACE. It forms
+An isolated emulator build adds default-off LUMENWING_TCG_FORWARD_TRACE. It forms
 fall-through traces across forward conditional branches using original lowering
 for every instruction and normal target lookup on side exits. Debug stepping,
 block/edge/count observers retain old boundaries. Thirty-two randomized complete
@@ -1028,7 +1028,7 @@ each successive snapshot, including local-only repairs when the upload shadow
 already matches the source. Queue snapshot/alias/overflow checks and actual
 guest full-register/flags/fallback checks pass. Existing native setter ABI3/4
 libraries remain supported; ABI5 staging additionally requires the explicit
-MACRUN_METAL_SPARSE_STAGE=1 switch and a matching isolated queue library.
+LUMENWING_METAL_SPARSE_STAGE=1 switch and a matching isolated queue library.
 
 Saved runs reduced local copies from about 1.84 GB of bound source bytes to
 15.94 MB of changed pages. However, render medians did not establish a repeatable

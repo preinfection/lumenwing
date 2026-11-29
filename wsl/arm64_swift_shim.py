@@ -1754,7 +1754,7 @@ def _load_native_module():
         import importlib.util
 
         digest = hashlib.sha256((_CFFI_CDEF + _CFFI_SOURCE).encode('utf-8')).hexdigest()[:16]
-        cache_dir = Path(os.environ.get('MACRUN_HELPER_DIR') or (Path.home() / '.cache' / 'macrun'))
+        cache_dir = Path(os.environ.get('LUMENWING_HELPER_DIR') or (Path.home() / '.cache' / 'macrun'))
         cache_dir.mkdir(parents=True, exist_ok=True)
         mod_name = f'_macrun_swift_shim_{digest}'
 
@@ -2572,12 +2572,12 @@ def register_swift_thunks() -> bool:
     """Idempotently hook HostBridge / CacheBridge initialization so any guest run
     created after importing `arm64_swift_shim` (or `arm64_thunks_init`) routes
     Swift runtime calls through the native x86-64 C shim unless disabled via
-    `MACRUN_SWIFT_SHIM=0`.
+    `LUMENWING_SWIFT_SHIM=0`.
     """
     global _BRIDGE_HOOK_INSTALLED
     if _BRIDGE_HOOK_INSTALLED:
         return True
-    if os.environ.get('MACRUN_SWIFT_SHIM') == '0':
+    if os.environ.get('LUMENWING_SWIFT_SHIM') == '0':
         return False
 
     try:
@@ -2591,7 +2591,7 @@ def register_swift_thunks() -> bool:
 
     def _wrapped_host_init(self, machine, streams, environment=None, *args, **kwargs):
         orig_host_init(self, machine, streams, environment, *args, **kwargs)
-        if os.environ.get('MACRUN_SWIFT_SHIM') == '0':
+        if os.environ.get('LUMENWING_SWIFT_SHIM') == '0':
             return
         # CacheBridge.__init__ calls super().__init__ before setting self.cache / self.native_runtime;
         # defer CacheBridge installation until CacheBridge.__init__ finishes.
@@ -2601,7 +2601,7 @@ def register_swift_thunks() -> bool:
 
     def _wrapped_cache_init(self, machine, streams, cache, pager, *args, **kwargs):
         orig_cache_init(self, machine, streams, cache, pager, *args, **kwargs)
-        if os.environ.get('MACRUN_SWIFT_SHIM') == '0':
+        if os.environ.get('LUMENWING_SWIFT_SHIM') == '0':
             return
         install_swift_shim(machine, bridge=self, cache=cache, hook_shared_cache=True)
 

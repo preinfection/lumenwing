@@ -1,4 +1,4 @@
-"""Opt-in fast guest memory: MACRUN_FAST_MEMORY=1. Stock Unicorn 2.1.4, no rebuild.
+"""Opt-in fast guest memory: LUMENWING_FAST_MEMORY=1. Stock Unicorn 2.1.4, no rebuild.
 
 Measured on bare Unicorn (work of Nov 9, scratch benchmarks): arithmetic runs at about 2,700 MIPS, but
   - every guest store took about 38 ns: with the MMU off each page counts as executable, and Unicorn never marks an
@@ -25,7 +25,7 @@ from unicorn import (UcError,UC_ERR_EXCEPTION,UC_MEM_FETCH,UC_MEM_WRITE,UC_ERR_F
                      UC_HOOK_MEM_FETCH_PROT,UC_HOOK_MEM_READ_PROT,UC_HOOK_MEM_WRITE_PROT,UC_HOOK_TLB_FILL,UC_MEM_FETCH_UNMAPPED,
                      UC_MEM_READ_UNMAPPED,UC_MEM_WRITE_UNMAPPED,UC_TLB_VIRTUAL)
 
-def enabled():return os.environ.get('MACRUN_FAST_MEMORY')=='1'
+def enabled():return os.environ.get('LUMENWING_FAST_MEMORY')=='1'
 
 class Record(ctypes.Structure):
     _fields_=[('address',ctypes.c_uint64),('fills',ctypes.c_uint64),('type',ctypes.c_int32),('fault',ctypes.c_int32),('mem_read',ctypes.c_void_p)]
@@ -34,7 +34,7 @@ SOURCE=os.path.join(os.path.dirname(os.path.abspath(__file__)),'arm64_tlb_fill.c
 def helper():
     """The compiled fill, built once per source version into a private cache folder."""
     with open(SOURCE,'rb') as stream:digest=hashlib.sha256(stream.read()).hexdigest()[:16]
-    folder=os.environ.get('MACRUN_HELPER_DIR') or os.path.join(os.path.expanduser('~'),'.cache','macrun')
+    folder=os.environ.get('LUMENWING_HELPER_DIR') or os.path.join(os.path.expanduser('~'),'.cache','macrun')
     path=os.path.join(folder,f'tlb-fill-{digest}.so')
     if not os.path.exists(path):
         os.makedirs(folder,exist_ok=True);partial=f'{path}.{os.getpid()}'
@@ -57,7 +57,7 @@ class FastMemory:
                    ctypes.cast(ctypes.pointer(self.record),ctypes.c_void_p),ctypes.c_uint64(1),ctypes.c_uint64(0))
         if status:raise ValueError(f'Cannot install the TLB fill: Unicorn error {status}')
         self.inner_add=machine.hook_add;self.inner_del=machine.hook_del
-        self.sync_faults=getattr(binding.uclib,'uc_macrun_sync_faults',None) is not None and os.environ.get('MACRUN_SYNC_FAULTS','1')=='1'
+        self.sync_faults=getattr(binding.uclib,'uc_macrun_sync_faults',None) is not None and os.environ.get('LUMENWING_SYNC_FAULTS','1')=='1'
         machine.hook_add=self.hook_add;machine.hook_del=self.hook_del;machine.fast_memory=self
     def hook_add(self,htype,callback,user_data=None,begin=1,end=0,*args,**kwargs):
         if htype&UNMAPPED:
@@ -76,7 +76,7 @@ class FastMemory:
     def handle(self,error):
         """After emu_start failed. True when a fault handler mapped the page, so the guest can resume at its pc. A fault nobody maps
         is raised as the unmapped-access error Unicorn would have given with hooks."""
-        if os.environ.get('MACRUN_FAST_DEBUG'):
+        if os.environ.get('LUMENWING_FAST_DEBUG'):
             from unicorn.arm64_const import UC_ARM64_REG_PC
             pc=self.machine.reg_read(UC_ARM64_REG_PC)
             try:word=bytes(self.machine.mem_read(pc,4)).hex()
@@ -100,5 +100,5 @@ class FastMemory:
         raise UcError(failure) from None
 
 def install(machine):
-    """On when asked for by MACRUN_FAST_MEMORY=1. Before any hook or mapping. Returns the FastMemory, or None when off."""
+    """On when asked for by LUMENWING_FAST_MEMORY=1. Before any hook or mapping. Returns the FastMemory, or None when off."""
     return FastMemory(machine) if enabled() else None

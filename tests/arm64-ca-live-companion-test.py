@@ -8,11 +8,11 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 class LiveNative(unittest.TestCase):
     def test_changed_commits_arrive_after_prior_frame_in_one_native_context(self):
-        output=os.environ.get('MACRUN_COMPANION_TEST_OUT');temp=None if output else tempfile.TemporaryDirectory()
+        output=os.environ.get('LUMENWING_COMPANION_TEST_OUT');temp=None if output else tempfile.TemporaryDirectory()
         out=Path(output or temp.name);out.mkdir(parents=True,exist_ok=True)
         producer_out=out/'producer';receiver_out=out/'companion'
-        env=dict(os.environ,MACRUN_COMPANION_TEST_OUT=str(producer_out),MACRUN_COMPANION_TEST_PRODUCER_ONLY='1',
-                 MACRUN_COMPANION_TEST_FRAME_GATE=str(receiver_out))
+        env=dict(os.environ,LUMENWING_COMPANION_TEST_OUT=str(producer_out),LUMENWING_COMPANION_TEST_PRODUCER_ONLY='1',
+                 LUMENWING_COMPANION_TEST_FRAME_GATE=str(receiver_out))
         producer_log=(out/'producer.log').open('wb');receiver_log=(out/'companion.log').open('wb')
         producer=subprocess.Popen([sys.executable,str(ROOT/'tests/arm64-ca-companion-test.py')],env=env,stdout=producer_log,stderr=subprocess.STDOUT)
         receiver=None

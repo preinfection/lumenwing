@@ -1447,7 +1447,7 @@ class SwiftShimEquivalenceTests(unittest.TestCase):
     @unittest.skipUnless(CACHE_PATH.exists(), 'Apple dyld_shared_cache_arm64e not provisioned')
     def test_18_real_apple_dyld_shared_cache_libswiftcore_differential(self):
         """Run identical guest code against real macOS 27.2 libswiftCore.dylib:
-        once fully emulated (`MACRUN_SWIFT_SHIM=0`), once thunked (`MACRUN_SWIFT_SHIM=1`).
+        once fully emulated (`LUMENWING_SWIFT_SHIM=0`), once thunked (`LUMENWING_SWIFT_SHIM=1`).
         """
         from dyld_cache import Cache
         spec = importlib.util.spec_from_file_location('experiment', WSL_DIR / 'arm64-experiment.py')
@@ -1621,10 +1621,10 @@ int main(void) {
             )
 
             outputs = {}
-            old_shim_env = os.environ.get('MACRUN_SWIFT_SHIM')
+            old_shim_env = os.environ.get('LUMENWING_SWIFT_SHIM')
             try:
                 for label, flag in (('emulated', '0'), ('thunked', '1')):
-                    os.environ['MACRUN_SWIFT_SHIM'] = flag
+                    os.environ['LUMENWING_SWIFT_SHIM'] = flag
                     res = experiment.run_image(
                         root / 'main',
                         library_root=root,
@@ -1640,9 +1640,9 @@ int main(void) {
                     outputs[label] = res['stdout'].strip().splitlines()
             finally:
                 if old_shim_env is None:
-                    os.environ.pop('MACRUN_SWIFT_SHIM', None)
+                    os.environ.pop('LUMENWING_SWIFT_SHIM', None)
                 else:
-                    os.environ['MACRUN_SWIFT_SHIM'] = old_shim_env
+                    os.environ['LUMENWING_SWIFT_SHIM'] = old_shim_env
 
             self.assertEqual(len(outputs['emulated']), 19)
             self.assertEqual(outputs['thunked'], outputs['emulated'])
@@ -1721,18 +1721,18 @@ int main(void) {
 
     def test_22_env_disable_flag_skips_registration(self):
         import arm64_swift_shim
-        old_env = os.environ.get('MACRUN_SWIFT_SHIM')
+        old_env = os.environ.get('LUMENWING_SWIFT_SHIM')
         old_flag = arm64_swift_shim._BRIDGE_HOOK_INSTALLED
         try:
-            os.environ['MACRUN_SWIFT_SHIM'] = '0'
+            os.environ['LUMENWING_SWIFT_SHIM'] = '0'
             arm64_swift_shim._BRIDGE_HOOK_INSTALLED = False
             self.assertFalse(arm64_swift_shim.register_swift_thunks())
         finally:
             arm64_swift_shim._BRIDGE_HOOK_INSTALLED = old_flag
             if old_env is None:
-                os.environ.pop('MACRUN_SWIFT_SHIM', None)
+                os.environ.pop('LUMENWING_SWIFT_SHIM', None)
             else:
-                os.environ['MACRUN_SWIFT_SHIM'] = old_env
+                os.environ['LUMENWING_SWIFT_SHIM'] = old_env
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 # Project history
 
-This is the evidence archive of the macrun Xcode experiment, moved into the repository so the history sits next to the code. Every entry was written from the project records of the day: run logs, test output and saved frames. Observed results, inferences and open questions are kept apart, and nothing here is rounded up.
+This is the evidence archive of the Lumenwing Xcode experiment, moved into the repository so the history sits next to the code. Every entry was written from the project records of the day: run logs, test output and saved frames. Observed results, inferences and open questions are kept apart, and nothing here is rounded up.
 
 Records cover 2026-11-03 to 2026-11-26. Later work (the Dynarmic backend and the live-window speed runs) is summarised in [Later work](#later-work-27-to-29-november) at the end, from the project notes. Bugs and their fixes are in [issues.md](issues.md).
 
@@ -92,7 +92,7 @@ An early test app showed a real red AppKit box and text in a Windows window, che
 
 <img src="images/IMG-02.jpg" alt="Test window in the Windows viewer" width="480">
 
-<sub>IMG-02: A Windows window titled "macrun: AppKitClient | surface 1 | window 1" showing a red AppKit box with the text "Hello from a native Mac (AppKit) app on Windows". A black band sits where the Mac title bar would be. Screenshot of the viewer (JPEG). The outer title bar is Windows'; the Mac title bar area is blank. Test program, not Xcode.</sub>
+<sub>IMG-02: A Windows window titled "Lumenwing: AppKitClient | surface 1 | window 1" showing a red AppKit box with the text "Hello from a native Mac (AppKit) app on Windows". A black band sits where the Mac title bar would be. Screenshot of the viewer (JPEG). The outer title bar is Windows'; the Mac title bar area is blank. Test program, not Xcode.</sub>
 
 Related: [BUG-06](issues.md#bug-06)
 

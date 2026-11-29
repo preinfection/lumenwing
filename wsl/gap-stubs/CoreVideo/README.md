@@ -5,7 +5,7 @@ Self-contained C11 implementation providing **100% standalone coverage** (`86/86
 ## Implemented Subsystems (`199` Defined Dynamic Symbols: `110` Functions + `89` Constants)
 
 - **Diagnostic Call Logger & Monotonic Host Clock (`additions.c`):**
-  - Atomic call counter (`CVAdditionsGetLoggedCallCount`), last-function tracker, and `MACRUN_CV_LOG=1` / `CVAdditionsSetLogStderr` trace output.
+  - Atomic call counter (`CVAdditionsGetLoggedCallCount`), last-function tracker, and `LUMENWING_CV_LOG=1` / `CVAdditionsSetLogStderr` trace output.
   - `CVGetCurrentHostTime`, `CVGetHostClockFrequency` (1 GHz `CLOCK_MONOTONIC`), `CVGetHostClockMinimumTimeDelta`, `kCVZeroTime`, and `kCVIndefiniteTime`.
 - **Polymorphic `CVBuffer` & Selective Attachment Propagation (`additions.c`):**
   - Thread-safe refcounting (`CVBufferRetain`, `CVBufferRelease`), 32-slot attachment table (`CVBufferSetAttachment`, `GetAttachment`, `CopyAttachment`, `CopyAttachments`, `RemoveAttachment`, `RemoveAllAttachments`), and `CVBufferPropagateAttachments` honoring `kCVAttachmentMode_ShouldPropagate` vs `kCVAttachmentMode_ShouldNotPropagate`.
