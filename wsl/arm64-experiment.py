@@ -282,7 +282,10 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
                 if os.path.exists(real) and os.listdir(real) and not os.environ.get('LUMENWING_WRITABLE_ROOT_SHARED'):raise ValueError(f'LUMENWING_WRITABLE_ROOT {real} is not empty: each run starts a fresh home')
                 # Inferred: the folder libSystem computes for root, measured in r39; a real dirhelper would make it.
                 # private/var/root/Library/Containers: real FinderKit asks for it (r75), and a real Mac's home has it, made there by containermanagerd, which does not run here. Empty.
-                for name in ('Library/Preferences','private/var/root','private/var/root/Library/Containers','private/tmp','private/var/tmp','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0'):os.makedirs(os.path.join(real,name),exist_ok=True)
+                # private/var/root/Library/Preferences(/ByHost): a real account has them from its creation. Without them every preference write of
+                # real Xcode was refused ("No write access to parent directory", 52 rejected writes in the 2026-11-29 project run) until something
+                # happened to create the folder late.
+                for name in ('Library/Preferences','private/var/root','private/var/root/Library/Containers','private/var/root/Library/Preferences/ByHost','private/tmp','private/var/tmp','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0'):os.makedirs(os.path.join(real,name),exist_ok=True)
                 if not os.environ.get('LUMENWING_WRITABLE_ROOT_SHARED'):os.symlink('private/var',os.path.join(real,'var'));os.symlink('private/tmp',os.path.join(real,'tmp')) # A child uses its parent's.
                 kernel.writable_root=real;roots=[real,*roots];result['writableRoot']=real
             kernel.file_roots=([Path(r) for r in roots],apps[-1] if apps else None) # Same outermost bundle as the Loader.
