@@ -309,7 +309,16 @@ def read_points(watch):
         return
     known = watch.__dict__.setdefault('points', set())
     for text, label in json.loads(path.read_text()):
-        address = int(text, 16)
+        if '+' in text:
+            # "Image+0xoffset": relative to an image's load address, which can differ from run to run. Waits until that image is loaded.
+            name, offset = text.split('+', 1)
+            loader = watch.loader()
+            image = next((i for i in getattr(loader, 'images', []) if str(getattr(i, 'path', '')).endswith('/' + name)), None) if loader else None
+            if image is None or getattr(image, 'slide', None) is None:
+                continue
+            address = image.slide + int(offset, 16)
+        else:
+            address = int(text, 16)
         if address in known:
             continue
         known.add(address)

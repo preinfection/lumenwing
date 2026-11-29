@@ -41,15 +41,18 @@ def allowed(launchd,name):
 
 def daemon_plist(kernel,name):
     """The real launchd plist claiming this Mach name, or None. Usually the file has the name's own name. The real icon agent's does not: com.apple.iconservices is claimed by com.apple.iconservices.iconservicesagent.plist, so the folder is read as launchd reads it, by what each plist claims."""
-    folder=kernel.host_path('/System/Library/LaunchDaemons')
-    if folder is None or not os.path.isdir(folder):return None
-    named=os.path.join(folder,f'{name}.plist')
-    if os.path.isfile(named):return named
-    for entry in sorted(os.listdir(folder)):
-        if not entry.endswith('.plist'):continue
-        path=os.path.join(folder,entry)
-        with open(path,'rb') as stream:job=plistlib.load(stream)
-        if name in job.get('MachServices',{}):return path
+    # Both folders real launchd loads system daemons from: Apple's own, and /Library/LaunchDaemons, where installed software puts its daemons
+    # (real CoreSimulator names that folder for simdiskimaged, 2026-11-29).
+    for guest in ('/System/Library/LaunchDaemons','/Library/LaunchDaemons'):
+        folder=kernel.host_path(guest)
+        if folder is None or not os.path.isdir(folder):continue
+        named=os.path.join(folder,f'{name}.plist')
+        if os.path.isfile(named):return named
+        for entry in sorted(os.listdir(folder)):
+            if not entry.endswith('.plist'):continue
+            path=os.path.join(folder,entry)
+            with open(path,'rb') as stream:job=plistlib.load(stream)
+            if name in job.get('MachServices',{}):return path
     return None
 
 
