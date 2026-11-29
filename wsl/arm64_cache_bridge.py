@@ -468,7 +468,12 @@ class CacheBridge(HostBridge):
             found=self.objc_cache_objects(kind,label)
             if not found: return 0
             from arm64_callbacks import Invocation,LazyCalls,Sequence
-            invoke=struct.unpack('<Q',self.read(b+16,8))[0]; stop=self.alloc(bytes(8)); sequence=Sequence([],result=0)
+            # The walk's bool *stop. A ring of 256 permanent slots, reused and cleared per walk: a fresh permanent slot per call filled the bridge's
+            # data area during real Xcode's save panel (2026-11-29, ~25k commits). Walks nest only through their own callbacks, never 256 deep.
+            ring=self.__dict__.get('objc_walk_stops')
+            if ring is None: ring=self.objc_walk_stops=[self.alloc(bytes(256*8)),0]  # reserved once, on the first walk
+            stop=ring[0]+8*(ring[1]%256); ring[1]+=1; self.write(stop,bytes(8))
+            invoke=struct.unpack('<Q',self.read(b+16,8))[0]; sequence=Sequence([],result=0)
             def halt_if_stopped():
                 if self.read(stop,1)!=b'\0': sequence.calls.clear()
             title=f'{name} {label.decode("utf8","replace")}'

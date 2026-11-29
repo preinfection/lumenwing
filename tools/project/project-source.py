@@ -12,6 +12,7 @@ for name in ('input', 'live'): (run / name).mkdir()
 if os.environ.get('LUMENWING_PROJECT_WATCH') == '1': (run / 'watch-on').touch()  # guest os_log/XPC/exception watch from the first instruction
 env = dict(os.environ)
 for key in ('LUMENWING_EXTRA_ROOT', 'LUMENWING_CHECKPOINT', 'LUMENWING_WRITABLE_ROOT_SHARED', 'LUMENWING_SCOUT', 'LUMENWING_GUEST_ARGS'): env.pop(key, None)
+if os.environ.get('LUMENWING_PROJECT_GUEST_ARGS'): env['LUMENWING_GUEST_ARGS'] = os.environ['LUMENWING_PROJECT_GUEST_ARGS']  # e.g. -NSUseRemoteSavePanel NO
 env.update(LUMENWING_WRITABLE_ROOT=env.get('LUMENWING_PROJECT_HOME', str(run / 'home')), LUMENWING_CA_CAPTURE_DIR=str(run / 'capture'),
            LUMENWING_LIVE_DIR=str(run / 'live'), LUMENWING_PROGRESS='0', LUMENWING_INPUT_DIR=str(run / 'input'))
 command = [sys.executable, '-u', str(repo / 'wsl/arm64-experiment.py'), '/root/macrun-apps/Xcode27_2/Xcode.app/Contents/MacOS/Xcode',
