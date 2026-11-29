@@ -6,3 +6,42 @@ __pycache__/
 *.whl
 tests/.fixture-cache/
 tests/fixtures/
+.ruff_cache/
+
+# Apple software is never committed: bring your own Xcode and macOS files.
+wsl/air/fixtures/apple/
+*.app/
+*.xip
+*.dmg
+*.ipsw
+*.pkg
+*.metallib
+dyld_shared_cache*
+*.car
+
+# Build outputs
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.lib
+*.obj
+*.pdb
+wsl/gap-stubs/**/test_additions
+build/
+build-*/
+
+# Run output and local state
+*.log
+*.pid
+*.stdout.txt
+*.stderr.txt
+*.pstats
+*.bak
+*.bak-*
+*.before-*
+.env
+.env.*
