@@ -11,3 +11,14 @@ python3 $D/pkgextract.py $P/MobileDeviceDevelopment.pkg $R Library/Apple
 python3 $D/pkgextract.py $P/XcodeSystemResources.pkg $R /
 cp -a /root/macrun-tools/license-root/Library/Preferences $R/Library/
 find $R -maxdepth 4 | head -30; du -sh $R
+# simdiskimaged's launchd job. Not found in any package or image available here; real CoreSimulator names /Library/LaunchDaemons for it and
+# looks the daemon up by its Mach name. RECONSTRUCTED in the standard launchd plist format: label = Mach name, program = the real binary in
+# CoreSimulator.framework/Resources/bin.
+mkdir -p $R/Library/LaunchDaemons
+python3 - $R/Library/LaunchDaemons/com.apple.CoreSimulator.simdiskimaged.plist <<'P'
+import plistlib,sys
+plistlib.dump({'Label':'com.apple.CoreSimulator.simdiskimaged',
+ 'ProgramArguments':['/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/simdiskimaged'],
+ 'MachServices':{'com.apple.CoreSimulator.simdiskimaged':True},'RunAtLoad':False},open(sys.argv[1],'wb'))
+P
+ls -la $R/Library/LaunchDaemons
