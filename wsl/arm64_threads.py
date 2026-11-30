@@ -41,7 +41,7 @@ MAX_PTHREAD_SIZE = 64 * 1024
 # KEVENT: 27.2 libdispatch stops at init without it ("BUG IN LIBDISPATCH: Missing Kevent WORKQ support"), yet plain
 # dispatch_async uses only the workqueue. Every kqueue entry point (kqueue, kevent, kevent64, kevent_qos, kevent_id)
 # stops by name below, so a program that needs kqueue stops instead of being answered falsely.
-PTHREAD_FEATURES = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80 | 0x40000000
+PTHREAD_FEATURES = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80 | 0x100 | 0x40000000  # 0x100: the cooperative workqueue (WQOPS_QUEUE_REQTHREADS2)
 KQUEUE_CALLS = {362: 'kqueue', 363: 'kevent', 369: 'kevent64', 374: 'kevent_qos', 375: 'kevent_id'}
 BSDTHREAD_CTL_QOS_OVERRIDE_START, BSDTHREAD_CTL_QOS_OVERRIDE_END, BSDTHREAD_CTL_SET_SELF = 0x40, 0x80, 0x100
 BSDTHREAD_CTL_QOS_OVERRIDE_RESET, BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH, BSDTHREAD_CTL_QOS_MAX_PARALLELISM = 0x200, 0x400, 0x800
@@ -73,6 +73,10 @@ ENOTSUP = 45
 WQOPS_THREAD_RETURN, WQOPS_QUEUE_NEWSPISUPP, WQOPS_QUEUE_REQTHREADS = 0x004, 0x010, 0x020
 WQOPS_THREAD_KEVENT_RETURN, WQOPS_SET_EVENT_MANAGER_PRIORITY, WQOPS_THREAD_WORKLOOP_RETURN = 0x040, 0x080, 0x100
 WQOPS_SHOULD_NARROW, WQOPS_SETUP_DISPATCH = 0x200, 0x400
+# Read 2026-11-29 from real 27.2 libpthread: _pthread_workqueue_add_cooperativethreads calls workq_kernreturn(48, NULL, count, priority) with no feature
+# check, and _pthread_wqthread turns start flag 0x1000000 into priority flag 0x08000000 (the cooperative pool, where Swift concurrency's global
+# executor runs its tasks). Answering EINVAL left every Swift task unstarted: real simdiskimaged never ran performInitialScanAndMount.
+WQOPS_QUEUE_REQTHREADS2, WQ_FLAG_THREAD_COOPERATIVE, PRIORITY_COOPERATIVE_FLAG = 0x030, 0x1000000, 0x08000000
 WQ_FLAG_THREAD_PRIO_QOS, WQ_FLAG_THREAD_OVERCOMMIT, WQ_FLAG_THREAD_REUSE = 0x4000, 0x10000, 0x20000
 WQ_FLAG_THREAD_NEWSPI, WQ_FLAG_THREAD_TSD_BASE_SET = 0x40000, 0x200000
 WQ_FLAG_THREAD_KEVENT, WQ_FLAG_THREAD_WORKLOOP, WQ_FLAG_THREAD_EVENT_MANAGER = 0x80000, 0x400000, 0x100000
@@ -94,7 +98,7 @@ class GuestThread:
         self.pthread = None
         self.on_timeout = None
         self.qos = 0                 # THREAD_QOS_POLICY tier; 0 = no QoS policy
-        self.overcommit = False
+        self.overcommit = False; self.cooperative = False
         self.on_resume = None        # called when a woken thread is put back on the CPU
         self.suspend_count = 0       # user suspend count, independent of IPC waits
 
@@ -490,6 +494,15 @@ class ThreadedMachVM(MachVM):
             event.update(requested=count, qos=qos)
             self.workq_service()
             return self.bsd_return(pc, event, 0)
+        if options == WQOPS_QUEUE_REQTHREADS2:  # workq_reqthreads for the cooperative pool: arg2 = count, arg3 = priority with the cooperative flag
+            count, priority = signed(arg2), arg3
+            qos = self.priority_qos(priority)
+            if wq is None or count <= 0 or count > 0xffff or qos == 0 or priority & (PRIORITY_OVERCOMMIT_FLAG | PRIORITY_EVENT_MANAGER_FLAG):
+                return self.bsd_return(pc, event, 0, EINVAL)
+            for _ in range(count): wq['requests'].append(dict(qos=qos, overcommit=False, cooperative=True))
+            event.update(requested=count, qos=qos, cooperative=True)
+            self.workq_service()
+            return self.bsd_return(pc, event, 0)
         if options == WQOPS_SET_EVENT_MANAGER_PRIORITY:
             if wq is None: return self.bsd_return(pc, event, 0, EINVAL)
             wq['manager_priority'] = max(wq['manager_priority'], arg2)
@@ -572,7 +585,9 @@ class ThreadedMachVM(MachVM):
                 self.record(dict(kind='thread', action='wake', thread=thread.ident, value='workqueue reuse'))
                 continue
             live = [t for t in wq['threads'] if t.state != 'exited']
-            constrained = [t for t in live if not t.overcommit]
+            cooperative = bool(request.get('cooperative'))
+            # The cooperative pool has its own width (xnu wq_cooperative_queue_has_space), apart from the constrained pool.
+            constrained = [t for t in live if not t.overcommit and getattr(t, 'cooperative', False) == cooperative]
             if len(live) >= WQ_MAX_THREADS or (not request['overcommit'] and not request.get('manager') and len(constrained) >= WQ_MAX_CONSTRAINED): return
             wq['requests'].popleft(); self.workq_create_thread(request)
 
@@ -597,6 +612,7 @@ class ThreadedMachVM(MachVM):
         # workq_setup_and_run: the manager thread carries its own flag instead of a QoS.
         flags = WQ_FLAG_THREAD_NEWSPI | (WQ_FLAG_THREAD_EVENT_MANAGER if manager else request['qos'] | WQ_FLAG_THREAD_PRIO_QOS)
         if request['overcommit']: flags |= WQ_FLAG_THREAD_OVERCOMMIT
+        if request.get('cooperative'): flags |= WQ_FLAG_THREAD_COOPERATIVE
         if not first_use: flags |= WQ_FLAG_THREAD_REUSE
         workloop = request.get('workloop')
         thread.workloop = workloop
@@ -620,7 +636,7 @@ class ThreadedMachVM(MachVM):
             self.record(dict(kind='thread', action='workloop deliver' if workloop is not None else 'kevent deliver', thread=thread.ident, workloop=hex(workloop.workloop_id) if workloop is not None else None, events=event_count))
         tsd = thread.pthread + self.registration['tsdOffset'] if self.registration['tsdOffset'] else 0
         if first_use and tsd: flags |= WQ_FLAG_THREAD_TSD_BASE_SET  # thread_set_tsd_base succeeded
-        thread.overcommit = request['overcommit'] or manager; thread.upcall_flags = flags; thread.qos = request['qos']
+        thread.overcommit = request['overcommit'] or manager; thread.cooperative = bool(request.get('cooperative')); thread.upcall_flags = flags; thread.qos = request['qos']
         state = {regs.UC_ARM64_REG_PC: self.registration['workqueueThread'], regs.UC_ARM64_REG_SP: stack_top,
                  regs.UC_ARM64_REG_X0: thread.pthread, regs.UC_ARM64_REG_X1: thread.port,
                  regs.UC_ARM64_REG_X2: thread.stack + self.PAGE, regs.UC_ARM64_REG_X3: event_list, regs.UC_ARM64_REG_X4: flags,

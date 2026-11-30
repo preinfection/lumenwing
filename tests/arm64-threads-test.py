@@ -100,7 +100,7 @@ int main(void){
         # libSystem's real initializer registered; the kernel took its TSD layout from the copied-in data.
         registration = calls(result, 366)[0]['registration']
         self.assertEqual(registration['tsd_offset'], 224)
-        self.assertEqual(calls(result, 366)[0]['returnValue'], 0x400000df)  # exactly the implemented features, KEVENT and WORKLOOP included
+        self.assertEqual(calls(result, 366)[0]['returnValue'], 0x400001df)  # exactly the implemented features, KEVENT, WORKLOOP and COOPERATIVE_WORKQ included
         created = calls(result, 360)
         self.assertEqual(len(created), 1)
         self.assertTrue(int(created[0]['startFlags'], 16) & arm64_threads.PTHREAD_START_TSD_BASE_SET)
