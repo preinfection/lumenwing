@@ -826,6 +826,41 @@ class IPCKernel(ThreadedMachVM):
         self._expire()
         if number==336:
             args=read_x(self.machine,6)
+            if args[0]==2 and (args[2]==18 or args[2] in (3,13,17,20) and args[1]!=self.guest_pid):
+                # PROC_PIDT_BSDINFOWITHUNIQID, and the same questions about another task of the run (its real host pid, so /proc says whose child it is and
+                # whether it has ended). First needed 2026-11-30: real launchd_sim, about itself and the jobs it starts. Unknown pid: ESRCH.
+                from arm64_codesign import executable_of
+                pid=args[1]&0xffffffff;flavor=args[2];needed={3:136,13:64,17:56,18:192,20:40}[flavor]
+                event=dict(kind='bsd',number=number,pc=hex(pc),call=2,pid=pid,flavor=flavor);self.record(event)
+                path=self.main_path if pid==self.guest_pid else executable_of(pid);parent=self.guest_ppid;group=self.guest_pgid;status=2
+                if path is not None and pid!=self.guest_pid:
+                    try:
+                        with open(f'/proc/{pid}/stat') as stream:fields=stream.read().rsplit(')',1)[1].split()
+                        parent,group=int(fields[1]),int(fields[2]);status=5 if fields[0] in 'ZX' else 2
+                    except OSError:path=None
+                if path is None:return self.bsd_return(pc,event,0,3)
+                if args[5]<needed:return self.bsd_return(pc,event,0,22)
+                if not self.writable_pointer(args[4],needed):return self.bsd_return(pc,event,0,14)
+                name=os.path.basename(path).encode();ids=(os.geteuid(),os.getegid(),os.getuid(),os.getgid(),os.geteuid(),os.getegid())
+                bsd=struct.pack('<12I16s32s5Ii2Q',0x10,status,0,pid,parent,*ids,0,name[:15],name[:31],3,group,0,0xffffffff,0,0,int(self.task_start_ns//1000000000),0)
+                unique=(self.main_uuid() if pid==self.guest_pid else bytes(16))+struct.pack('<QQiiQQ',pid,parent,1,1,0,0)
+                data={3:bsd,13:struct.pack('<IIII16s8I',pid,parent,group,status,name[:15],0,*ids,0),17:unique,18:bsd+unique,20:bytes(40)}[flavor]
+                self.machine.mem_write(args[4],data);return self.bsd_return(pc,event,needed,0)
+            if args[0]==1 and args[1]==6: # PROC_INFO_CALL_LISTPIDS, PROC_PPID_ONLY (proc_listchildpids): the run's tasks whose parent is the pid asked about.
+                from arm64_codesign import executable_of
+                event=dict(kind='bsd',number=number,pc=hex(pc),call=1,list=6,parent=args[2]);self.record(event);found=[]
+                for entry in os.listdir(os.environ['LUMENWING_PROC_REGISTRY']) if os.environ.get('LUMENWING_PROC_REGISTRY') else ():
+                    if not entry.isdigit():continue
+                    try:
+                        with open(f'/proc/{entry}/stat') as stream:parent=int(stream.read().rsplit(')',1)[1].split()[1])
+                    except OSError:continue
+                    if parent==args[2]&0xffffffff:found.append(int(entry))
+                data=struct.pack(f'<{len(found)}i',*found)
+                if args[4]:
+                    data=data[:args[5]&~3]
+                    if data and not self.writable_pointer(args[4],len(data)):return self.bsd_return(pc,event,0,14)
+                    if data:self.machine.mem_write(args[4],data)
+                return self.bsd_return(pc,event,len(data),0)
             if args[0]==2 and args[2] in (2,3): # PROC_PIDTBSDINFO, and PROC_PIDTASKALLINFO, which is that then proc_taskinfo; this virtual task only.
                 needed=136 if args[2]==3 else 232
                 event=dict(kind='bsd',number=number,pc=hex(pc),call=2,pid=args[1],flavor=args[2]);self.record(event)
@@ -1066,6 +1101,24 @@ class IPCKernel(ThreadedMachVM):
         if port['kind']=='task' and message==4817:
             from arm64_memory_entry import make_entry
             return make_entry(self,bits,body)
+        if port['kind']=='task' and message==3403: # mach_ports_register(task,ports,count), xnu ipc_tt.c: up to three send rights a task's children inherit.
+            # 27.2's routine carries three port descriptors, COPY_SEND, and nothing else (measured 2026-11-30: real launchd_sim, its own service port in slot 0).
+            if len(body)!=40 or struct.unpack_from('<I',body)[0]!=3 or any(body[4+12*i+10]!=19 or body[4+12*i+11] for i in range(3)):raise ValueError(f'Malformed mach_ports_register request: {body.hex()}')
+            ndr=bytes((0,0,0,0,1,0,0,0));names=[struct.unpack_from('<I',body,4+12*i)[0] for i in range(3)]
+            for value in names:
+                if value and not self._has_send(self._port(value)):return False,ndr+struct.pack('<i',17)
+            for value in self.__dict__.get('registered_ports',()):
+                if value and value in self.ports and self.ports[value].get('special_refs'):self.ports[value]['special_refs']-=1
+            for value in names:
+                if value:self.ports[value]['special_refs']=self.ports[value].get('special_refs',0)+1
+            self.registered_ports=names;return False,ndr+struct.pack('<i',0)
+        if port['kind']=='task' and message==3404: # mach_ports_lookup(task,&ports,&count): all three slots, null where none is registered.
+            ndr=bytes((0,0,0,0,1,0,0,0));names=[]
+            for value in (list(self.__dict__.get('registered_ports',()))+[0,0,0])[:3]:
+                item=self.ports.get(value)
+                if item is None or item['kind']=='dead':names.append(0);continue
+                item['urefs']+=1;item['send']=True;names.append(value)
+            return True,struct.pack('<I',3)+b''.join(struct.pack('<IIHBB',value,0,0,17,0) for value in names) # INFERENCE: the same three port descriptors as 3403
         if port['kind']=='task' and message==3457: # task_create_identity_token(task,&token), xnu osfmk/mach/task.defs
             if len(body)>8:raise ValueError('Malformed task_create_identity_token request')
             # Each call makes a new token naming this task. Using a token stops by name until something implements it.

@@ -157,8 +157,13 @@ class ProcessSupport:
         if 0 not in self.files:self.files[0]=dict(path='/dev/null',host=os.devnull,directory=False,position=0,handle=open(os.devnull,'rb'),access=0) # self.files: attach hands these to the kernel just after this.
         if self.parent_link is not None:
             # The bootstrap port is inherited, so a child's launchd is the same one as its parent's.
-            sock,launchd=self.parent_link;self.parent_link=None;link=self.world.add(sock,'parent')
+            sock,launchd,registered=self.parent_link;self.parent_link=None;link=self.world.add(sock,'parent')
             if launchd:kernel.special_ports[4]=link.bring(('mine',launchd,17)).name;kernel._copyout_right(Right(kernel.special_ports[4],17,17))
+            names=[]
+            for name in registered: # mach_ports_register's rights are inherited too.
+                if not name:names.append(0);continue
+                mine=link.bring(('mine',name,17)).name;kernel._copyout_right(Right(mine,17,17));names.append(mine)
+            kernel.registered_ports=names
     @staticmethod
     def host_pipe_end():
         from arm64_mach import HostPipeEnd
@@ -173,7 +178,9 @@ class ProcessSupport:
         for index in range(count):
             at=self.FILE_ACTIONS_HEADER+index*self.FILE_ACTION_SIZE
             kind,fd=struct.unpack_from('<ii',raw,at)
-            if kind==1:actions.append(('close',fd))
+            if kind==0: # addopen, as real posix_spawn_file_actions_addopen (0x180553b38) writes it: fd +4, oflag +8, mode u16 +12, path +14 (1024 bytes).
+                oflag,mode=struct.unpack_from('<iH',raw,at+8);actions.append(('open',fd,raw[at+14:at+1038].split(bytes(1))[0].decode(),oflag,mode))
+            elif kind==1:actions.append(('close',fd))
             elif kind==2:actions.append(('dup2',fd,struct.unpack_from('<i',raw,at+8)[0]))
             elif kind==3:actions.append(('inherit',fd))
             else:raise ValueError(f'posix_spawn file action kind {kind} is not implemented')
@@ -187,6 +194,8 @@ class ProcessSupport:
             kind,mask,port,behavior,flavor,which=struct.unpack_from('<6I',raw,8+24*index)
             if kind==1: # An exception port: exceptions are not delivered to ports here, so it is recorded and not kept.
                 self.kernel.record(dict(kind='spawn',action='exception port not kept',mask=hex(mask),port=hex(port)));continue
+            if kind==4:ports.setdefault('registered',[]).append(port);continue # posix_spawnattr_set_registered_ports_np
+            if kind==3:continue # an importance watch port: importance is not modelled
             if kind!=0 or which!=4:raise ValueError(f'posix_spawn port action kind {kind}, special port {which}, is not implemented')
             ports[which]=port
         return ports
@@ -197,11 +206,31 @@ class ProcessSupport:
             if action[0]=='close':
                 if action[1] not in open_now:return 9
                 open_now.discard(action[1])
+            elif action[0]=='open':
+                error=self.open_action(action,check=True)
+                if error:return error
+                open_now.add(action[1])
             elif action[0]=='dup2':
                 if action[1] not in open_now:return 9
                 open_now.add(action[2])
             elif action[1] not in open_now:return 9
         return 0
+    def open_action(self,action,check=False):
+        """An addopen file action: the descriptor entry, or with check only its errno."""
+        k=self.kernel;_,fd,path,oflag,mode=action;host=k.host_path(path)
+        if path in ('/dev/null','/dev/console'):
+            if check:return 0
+            return dict(path=path,host=os.devnull,directory=False,position=0,handle=open(os.devnull,'r+b',buffering=0),access=oflag&3)
+        writing=oflag&3;target=k.writable_host(path) if writing else None
+        if writing and target is None:return 30 if check else None
+        if host is None and not oflag&0x200:return 2
+        if not writing:
+            if check:return 0
+            return dict(path=path,host=host,directory=os.path.isdir(host),position=0,handle=None if os.path.isdir(host) else open(host,'rb'))
+        if check:return 0 if os.path.isdir(os.path.dirname(target)) else 2
+        descriptor,error=k.open_writable(path,target,oflag,mode)
+        if error:raise ValueError(f'posix_spawn open action of {path!r} failed in the child: {error}')
+        return k.files.pop(descriptor)
     def apply_file_actions(self,actions,close_others):
         """In the forked child, in order, as xnu exec_handle_file_actions does. Descriptors sharing one open file share one entry, so a close leaves the others working."""
         k=self.kernel;files=k.files;keep=set()
@@ -210,6 +239,8 @@ class ProcessSupport:
             if entry and entry['handle'] is not None and not any(other is entry for other in files.values()):entry['handle'].close()
         for action in actions:
             if action[0]=='close':release(action[1])
+            elif action[0]=='open':
+                entry=self.open_action(action);release(action[1]);files[action[1]]=entry;keep.add(action[1])
             elif action[0]=='dup2':
                 source,target=action[1],action[2]
                 if source!=target:
@@ -275,7 +306,7 @@ class ProcessSupport:
                         # With child tasks on, the signal fields real NSTask sets are read and blanked first: sigdefault at +4, sigmask at +8, by the values real posix_spawnattr_set* wrote (measured with hooks).
                         checked=bytearray(attributes)
                         if self.spawn_children and size==256:
-                            child_signals=struct.unpack_from('<II',attributes,4);checked[4:12]=bytes(8);checked[200:216]=bytes(16);checked[36:40]=bytes(4);event.update(childSignalMask=hex(child_signals[1]))
+                            child_signals=struct.unpack_from('<II',attributes,4);checked[4:12]=bytes(8);checked[200:216]=bytes(16);checked[36:40]=bytes(4);checked[88:92]=bytes(4);checked[16:32]=bytes(16);checked[112:128]=bytes([255])*16;event.update(childSignalMask=hex(child_signals[1]))
                         if size!=256 or hashlib.sha256(bytes(checked[2:])).hexdigest()!='cd617177687efd270817e7aea1e0e5dc6be176002981f925b76b5b7f19669d67':
                             raise ValueError('posix_spawn nondefault or unrecognized attributes are not implemented: nonzero bytes '+repr([(i,b) for i,b in enumerate(checked) if b][:40]))
                 if not flags&SETEXEC and not self.spawn_children:raise ValueError('posix_spawn child creation is not implemented; no child PID was synthesized')
@@ -313,7 +344,7 @@ class ProcessSupport:
         # previous address space. A successful SETEXEC must never return to libc.
         request=ExecRequest(host,path,values,env)
         if number==244:
-            if any(name not in k.ports for name in special_ports.values()):return 0,22
+            if any(name and name not in k.ports for value in special_ports.values() for name in (value if isinstance(value,list) else [value])):return 0,22
             request.special_ports=special_ports
             if flags&SETEXEC:
                 if flags&0x8 and child_signals:self.signal_mask=k.signal_mask=child_signals[1]
@@ -331,10 +362,13 @@ class ProcessSupport:
         if pid_pointer and not k.writable_pointer(pid_pointer,4):return 0,14
         parent=k.guest_pid;group=k.guest_pgid;reader,writer=os.pipe();ours,theirs=socket.socketpair()
         launchd=(request.special_ports or {}).get(4) or k.special_ports.get(4)
+        registered=(request.special_ports or {}).get('registered')
+        if registered is None:registered=k.__dict__.get('registered_ports',())
+        registered=[name if (k.ports.get(name) or {}).get('kind') in ('guest','service') else 0 for name in registered]
         pid=os.fork()
         if pid==0:
             os.close(reader);ours.close()
-            self.world.close_sockets();self.world=None;self.parent_link=(theirs,launchd)
+            self.world.close_sockets();self.world=None;self.parent_link=(theirs,launchd,registered)
             for child in self.children.values():os.close(child['pipe'])
             if self.child_report is not None:os.close(self.child_report)
             self.children={};self.finished_children=[];self.child_report=writer
@@ -347,10 +381,11 @@ class ProcessSupport:
             raise request
         os.close(writer);os.set_blocking(reader,False);theirs.close()
         link=self.world.add(ours,f'child {pid}')
-        if launchd:
-            # What the child's inherited bootstrap right is: one send, held there until it lets go.
-            k._port(launchd);port=k.ports[launchd];port['transit_refs']=port.get('transit_refs',0)+1;port['send_transit']=port.get('send_transit',0)+1
-            link.exported.setdefault(launchd,[0,0])[0]+=1
+        for name in [launchd,*registered]:
+            if not name:continue
+            # What the child's inherited bootstrap (or registered) right is: one send, held there until it lets go.
+            k._port(name);port=k.ports[name];port['transit_refs']=port.get('transit_refs',0)+1;port['send_transit']=port.get('send_transit',0)+1
+            link.exported.setdefault(name,[0,0])[0]+=1
         self.children[pid]=dict(pipe=reader,data=b'',path=request.guest_path)
         from arm64_codesign import TaskPaths;k.other_task_paths=getattr(k,'other_task_paths',None) or TaskPaths();k.other_task_paths[pid]=request.guest_path
         if pid_pointer:k.machine.mem_write(pid_pointer,struct.pack('<i',pid))
@@ -439,7 +474,9 @@ class ProcessSupport:
             entry=self.files.pop(fd,None)
             if entry and entry['handle'] is not None and not any(other is entry for other in self.files.values()):entry['handle'].close()
         self.cloexec.clear();self.transitions.append(dict(path=request.guest_path,argv=list(request.argv),pid=self.kernel.guest_pid))
-        if request.special_ports and self.world is not None:k.special_ports.update(request.special_ports)
+        if request.special_ports and self.world is not None:
+            if 4 in request.special_ports:k.special_ports[4]=request.special_ports[4]
+            if 'registered' in request.special_ports:k.registered_ports=list(request.special_ports['registered'])
         if self.world is not None:self.carried_world=self.world.carry();self.world=None
         self.kernel=None
     def close(self):

@@ -268,7 +268,7 @@ class MachVM:
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
     BSD_SYSCALLS=frozenset((60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
-    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479}
+    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,90}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -1878,6 +1878,18 @@ class MachVM:
             if entry is None:return 0,9
             if (entry.get('guard') or (0,0))[1]&2:return 0,1 # EPERM: GUARD_DUP.
             descriptor=self.lowest_descriptor();self.files[descriptor]=entry;return descriptor,0
+        if number==90: # dup2(from,to): xnu kern_descrip.c. `to` is closed first; the two then share one open file. First asked 2026-11-30 by real launchd_sim, /dev/null over 0, 1 and 2.
+            source,target=args[0]&0xffffffff,args[1]&0xffffffff;entry=self.files.get(source);streams=self.__dict__.get('captured_streams')
+            if entry is None and source in (1,2) and streams is not None:
+                entry=self.files.setdefault(source,dict(path=f'(captured stream {source})',host=None,directory=False,position=0,handle=CapturedStream(streams[source]),access=1,append=False,writable=True,pipe=True))
+            if entry is None or target>=245760:return 0,9
+            if (entry.get('guard') or (0,0))[1]&2:return 0,1
+            if source!=target:
+                old=self.files.get(target)
+                if old is not None and (old.get('guard') or (0,0))[0]:return 0,1 # guarded descriptors cannot be closed this way
+                self.files[target]=entry
+                if old is not None and old['handle'] is not None and not any(other is old or other.get('handle') is old['handle'] for other in self.files.values()):old['handle'].close()
+            event.update(source=source,target=target);return target,0
         if number in (3,396,153,414): # read, read_nocancel, pread, pread_nocancel
             entry=self.files.get(args[0]&0xffffffff)
             if entry is None or entry.get('access')==1:return 0,9 # EBADF, also for a write-only descriptor.
@@ -2231,8 +2243,8 @@ class MachVM:
             previous=self.special_ports.get(which,0)
             if previous:
                 old=self.ports.get(previous)
-                if old is None:raise ValueError('Replacing a dead special-port reference is not implemented')
-                old['special_refs']-=1
+                # A port whose task ended, or an inherited bootstrap port (held from the start by this kernel, not by a set), has no count to drop.
+                if old is not None and old.get('special_refs'):old['special_refs']-=1
             self.special_ports[which]=value
             return False,ndr+struct.pack('<i',0)
 
