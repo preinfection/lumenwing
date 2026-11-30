@@ -268,7 +268,7 @@ class MachVM:
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
     BSD_SYSCALLS=frozenset((60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
-    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474}
+    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -783,10 +783,25 @@ class MachVM:
         identity={24:os.getuid,25:os.geteuid,39:lambda:self.guest_ppid,43:os.getegid,47:os.getgid}.get(number)
         if identity is not None: # The real identity of the process the guest runs in.
             event.update(returnValue=identity());self.bsd_finish(pc,identity());return
-        if number==266: # shm_open: this kernel holds no shared memory objects.
-            name=self.c_string(args[0]);flags=args[1]&0xffffffff;event.update(name=name,flags=flags)
-            if flags&0x200:raise ValueError(f'shm_open creating {name!r} is not implemented') # O_CREAT
-            event.update(returnValue=2);self.bsd_finish(pc,2,True);return # ENOENT
+        if number in (266,267): # shm_open(name,oflag,mode), shm_unlink(name): POSIX shared memory, xnu posix_shm.c.
+            # Each object is a host file under the run's shared writable home, so every task of the run maps the same bytes: a writer's MAP_SHARED
+            # mapping is the host file itself (as for any writable file here) and a reader maps it read-only. First needed 2026-11-30: the iOS
+            # notifyd publishes its state in apple.shm.notification_center and aborts without it. Without a writable home, none exist (as before).
+            name=self.c_string(args[0]);flags=args[1]&0xffffffff if number==266 else 0;event.update(name=name,flags=flags)
+            root=self.__dict__.get('writable_root')
+            if root is None:
+                if flags&0x200:raise ValueError(f'shm_open creating {name!r} without a writable home is not implemented')
+                event.update(returnValue=2);self.bsd_finish(pc,2,True);return # ENOENT
+            if not name or len(name)>=32:event.update(returnValue=63);self.bsd_finish(pc,63,True);return # ENAMETOOLONG: PSHMNAMLEN 31
+            folder=os.path.join(root,'.posix-shm');os.makedirs(folder,exist_ok=True)
+            host=os.path.join(folder,name.replace('%','%25').replace('/','%2F'))
+            if number==267:
+                try:os.unlink(host);self.bsd_finish(pc,0,False)
+                except OSError:self.bsd_finish(pc,2,True)
+                return
+            if not flags&0x200 and not os.path.exists(host):event.update(returnValue=2);self.bsd_finish(pc,2,True);return
+            descriptor,error=self.open_writable('/posix-shm/'+name,host,flags&~0x400 if os.path.exists(host) and not flags&0x400 else flags,args[2]&0o7777)
+            event.update(returnValue=error or descriptor);self.bsd_finish(pc,error if error else descriptor,bool(error));return
         if number==54: # ioctl: only the terminal query behind isatty.
             descriptor,request=args[0]&0xffffffff,args[1]&0xffffffff
             if request not in (0x4004667a,0x40487413):raise ValueError(f'ioctl request {request:#x} on descriptor {descriptor} is not implemented') # FIODTYPE, TIOCGETA

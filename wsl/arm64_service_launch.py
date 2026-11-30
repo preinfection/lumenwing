@@ -92,6 +92,8 @@ def launch_daemon(launchd,name):
     if runtime is not None:
         arguments=[runtime.rstrip('/')+arguments[0]]+list(arguments[1:])
         job.setdefault('EnvironmentVariables',{})['DYLD_ROOT_PATH']=runtime.rstrip('/')
+        from arm64_launchd import SIM_LAUNCHD_NAME
+        job['EnvironmentVariables']['XPC_SIMULATOR_LAUNCHD_NAME']=SIM_LAUNCHD_NAME # its launchd requests come to this launchd
     host=k.host_path(arguments[0])
     if host is None or not os.path.isfile(host):raise ValueError(f'daemon {name}: no executable at {arguments[0]}')
     # A job's other names: real launchd holds a receive right for each before the job runs, and runs the job once. Real lsd's plist claims 13. Each is taken when the job checks in to that name, and clients may look any of them up meanwhile.

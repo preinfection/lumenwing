@@ -4,6 +4,10 @@ Wire shape measured from 27.2 bootstrap_look_up; no daemon completion invented.
 import os,re,struct
 from dataclasses import dataclass
 MAGIC=0x40585043
+# The iOS 27.2 simulator's libxpc writes the same XPC v5 layout under another magic, bytes '?cpx' (measured 2026-11-30, the iOS notifyd's
+# check-in, routine 206). A reply goes back in the magic its request came in: requests are handled one at a time, so the last one decoded names it.
+SIM_MAGIC=0x7870633f
+_reply_magic=[MAGIC]
 
 @dataclass(frozen=True)
 class MachSend:
@@ -37,10 +41,11 @@ def dictionary_content(values):
     return content
 def encode_dictionary(values):
     content=dictionary_content(values)
-    return struct.pack('<4I',MAGIC,5,0xf000,len(content))+content
+    return struct.pack('<4I',_reply_magic[0],5,0xf000,len(content))+content
 def decode_dictionary(blob,descriptors=()):
-    if len(blob)<20 or struct.unpack_from('<III',blob)!=(MAGIC,5,0xf000):
+    if len(blob)<20 or struct.unpack_from('<I',blob)[0] not in (MAGIC,SIM_MAGIC) or struct.unpack_from('<II',blob,4)!=(5,0xf000):
         raise ValueError('Bootstrap message is not a measured XPC-v5 dictionary')
+    _reply_magic[0]=struct.unpack_from('<I',blob)[0]
     ports=iter(descriptors)
     def value(key,kind,cursor):
         if kind in (0x3000,0x4000):return struct.unpack_from('<q' if kind==0x3000 else '<Q',blob,cursor)[0],cursor+8
@@ -117,6 +122,7 @@ def services_on_disk(path):
                     break
             else:raise ValueError(f'XPC service {folder}/{entry} has no Info.plist')
     return found
+SIM_LAUNCHD_NAME='com.apple.xpc.sim.launchd.macrun' # this launchd, as the simulator launchd of runtime daemons (LUMENWING_RUNTIME_DAEMONS)
 class Launchd:
     def __init__(self,kernel):self.kernel=kernel;self.services={};self.requests=[];self.per_pid_services={}
     def caller(self):
@@ -185,7 +191,7 @@ class Launchd:
                 ool=[d for d in message['descriptors'] if d.get('kind')=='ool']
                 raw=bytes(ool[0]['data']) if ool and not message['body'] else bytes(message['body'])
                 try:decoded=decode_dictionary(raw,[d for d in message['descriptors'] if d.get('kind')!='ool'])
-                except Exception as problem:decoded=f'undecoded: {problem!r}'
+                except Exception as problem:decoded=f'undecoded: {problem!r}; body {raw.hex()}'
                 with open(os.environ['LUMENWING_LAUNCHD_LOG'],'a') as log:
                     log.write(_json.dumps(dict(at=round(__import__('time').time(),3),pid=os.getpid(),id=hex(message['id']),request=decoded,bytes=len(raw)),default=lambda v:v.hex() if isinstance(v,(bytes,bytearray)) else repr(v))+'\n')
             except Exception:pass
@@ -436,6 +442,11 @@ class Launchd:
         audit=struct.pack('<8I',0xffffffff,0,0,0,0,1,0,1)
         name=self.kernel.new_port('service',send=True,handler=self.handle,bootstrap=True,audit=audit)
         self.kernel._port(name);self.kernel.special_ports[4]=name
+        if os.environ.get('LUMENWING_RUNTIME_DAEMONS'):
+            # A simulator process's libxpc sends its launchd requests to the service named by XPC_SIMULATOR_LAUNCHD_NAME (a device's launchd_sim
+            # on a Mac). Read 2026-11-30: the iOS 27.2 libxpc holds that name, and the iOS notifyd's bootstrap_check_in failed (141) with none set,
+            # without sending anything. A daemon taken from the runtime (arm64_service_launch) is given this name, which is this launchd itself.
+            self.services[SIM_LAUNCHD_NAME]=name
         from arm64_windowserver import WindowServer
         self.windowserver=WindowServer(self.kernel)
         self.services.update({key:self.windowserver.port for key in ('com.apple.windowserver.active','com.apple.windowserver')})
