@@ -98,6 +98,11 @@ class Link:
             port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
             if port['urefs']<=0 and port['transit_refs']<=0:self.kernel.remove_port(name,port)
             return ('token',)
+        if port['kind']=='task_name' and right.kind==17:
+            # A task name right only names a task, so it crosses as that task's pid. First sent 2026-11-30 by the iOS UserEventAgent, its own.
+            pid=port['pid'];port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
+            if port['urefs']<=0 and port['transit_refs']<=0 and k.__dict__.get('task_name_port')!=name:k.remove_port(name,port)
+            return ('task_name',pid)
         if port['kind'] not in ('guest','service'):raise ValueError(f"Cross-task transfer of a {port['kind']} right is not implemented, for {name:#x}: role {port.get('role')!r}, size {port.get('size')}, fields {sorted(port)}, kind {right.kind}, sending to {self.label!r}")
         self.exported.setdefault(name,[0,0])[right.kind==18]+=1
         return ('mine',name,right.kind)
@@ -191,6 +196,15 @@ class Link:
             name=k.new_port('task_id_token',from_task=self.label);port=k.ports[name]
             port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
             return Right(name,17,17)
+        if form=='task_name':
+            # One name port per task here, as a Mac has one; what it is used for later stops by name if it needs the other task.
+            pid=token[1];names=k.__dict__.setdefault('foreign_task_names',{});name=names.get(pid) if pid!=k.guest_pid else k.__dict__.get('task_name_port')
+            if name is None or (k.ports.get(name) or {}).get('kind')!='task_name':
+                name=k.new_port('task_name',pid=pid,**({'task':k.SELF} if pid==k.guest_pid else {}));k.ports[name]['urefs']=0
+                if pid==k.guest_pid:k.task_name_port=name
+                else:names[pid]=name
+            port=k.ports[name];port['transit_refs']=port.get('transit_refs',0)+1;port['send_transit']=port.get('send_transit',0)+1
+            return Right(name,17,17)
         if form=='memory':
             name=k.new_port('memory_object',**token[1]);port=k.ports[name]
             port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
@@ -240,7 +254,7 @@ class Link:
         reply=self.bring(fields['reply']);descriptors=[]
         for d in fields['descriptors']:
             if d['kind']=='ool':descriptors.append(dict(kind='ool',data=d['data'],right=None));continue
-            right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name,disposition=right.kind,right=right))
+            right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name if right else 0,disposition=right.kind if right else d.get('disposition',17),right=right))
         if fields['destination_type']==18:
             held=self.exported.get(target)
             if held:held[1]-=1

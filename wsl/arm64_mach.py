@@ -2132,6 +2132,11 @@ class MachVM:
         import arm64_guest_watch;arm64_guest_watch.poll(self,os.path.join(folder,'input'))
         if os.path.exists(os.path.join(folder,'threads-dump-request')):
             from arm64_window_input import dump_threads;dump_threads(self,os.path.join(folder,'input'))
+        if os.path.exists(os.path.join(folder,'state-dump-request')):
+            os.unlink(os.path.join(folder,'state-dump-request'))
+            try:
+                import importlib,arm64_state_dump;importlib.reload(arm64_state_dump).dump(self,folder)
+            except Exception as problem:self.record(dict(kind='state-dump',error=repr(problem))) # a failed question must not stop the task
     def poll_host_events(self,value=None):
         """Poll actual host events outside CPU execution, without changing guest registers."""
         if value is None:value=time.monotonic_ns()

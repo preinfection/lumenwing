@@ -235,7 +235,7 @@ class KQueue:
             ext[0]=address;ext[1]=needed
             if status==0x10004004:data=member
             fflags=status
-        else:data=actual;fflags=kn.sfflags
+        else:data=actual;fflags=0 # the result, not the options asked for (0x8000): real libdispatch (0x1e6749784) takes only 0 or a receive error here
         kn.active=self.machport_ready(kn.ident)
         if flags&EV_DISPATCH:kn.disabled=True
         if flags&EV_ONESHOT:self.finish_oneshot(kn)
