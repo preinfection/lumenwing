@@ -290,7 +290,7 @@ class Cache:
                     if raw>>63 and not unsigned_auth: raise ValueError('Authenticated cache pointers require explicit unsigned-emulation mode')
                     target=mapping.slide.value_add+(raw&((1<<34)-1))
                     if not raw>>63: target|=((raw>>34)&255)<<56
-                    if aliases: target=aliases.get(target,target)
+                    if aliases: target=aliases(target) if callable(aliases) else aliases.get(target,target) # callable: a simulator process's host-library translation (sim_cache)
                     struct.pack_into('<Q',data,offset,target)
                     if not next_delta: break
                     offset+=next_delta*8

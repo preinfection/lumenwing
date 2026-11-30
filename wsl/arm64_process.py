@@ -454,6 +454,7 @@ def simulator_options(options,env):
     if host is None:raise ValueError(f'Simulator process: DYLD_ROOT_PATH {guest!r} is under no library root')
     cache=os.path.join(host,SIM_CACHE)
     if not os.path.isfile(cache):raise ValueError(f'Simulator process: no simulator shared cache at {cache!r}')
+    os.environ.setdefault('LUMENWING_HOST_SHARED_CACHE',str(options.get('shared_cache'))) # the Mac's cache, for the libraries the simulator cache leaves out (sim_cache)
     options.update(shared_cache=cache,library_root=[host])
     os.environ['LUMENWING_SIM_ROOT']=host # for code that must tell a simulator process from a Mac one
 

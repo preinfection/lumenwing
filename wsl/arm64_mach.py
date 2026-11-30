@@ -783,6 +783,8 @@ class MachVM:
             if request not in (0x4004667a,0x40487413):raise ValueError(f'ioctl request {request:#x} on descriptor {descriptor} is not implemented') # FIODTYPE, TIOCGETA
             error=25 if descriptor in (1,2) else 9 # Captured streams are not terminals: ENOTTY, else EBADF.
             event.update(returnValue=error);self.bsd_finish(pc,error,True);return
+        if number==33 and not args[0]: # access(NULL, mode): xnu copyinstr fails, EFAULT. Measured 2026-11-30 from the iOS 27.2 simulator's libSystem initializer.
+            return self.bsd_return(pc,event,0,14)
         if number==33: # access(path,mode) on the guest's read-only filesystem view.
             path=self.c_string(args[0]);mode=args[1]&0xffffffff;host=self.host_path(path);event.update(path=path,mode=mode)
             if mode&~7:error=22

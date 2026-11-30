@@ -241,6 +241,18 @@ class CacheBridge(HostBridge):
             if self.native_runtime and name.startswith('_macho_'): continue # Static Mach-O utilities: native code.
             if any(vm<=address<vm+size and prot&4 for vm,size,_,_,prot in image.segments):
                 self.calls[address]=name; self.aliases.append(dict(library=image.name,symbol=name,address=hex(address)))
+        host=getattr(cache,'host',None)
+        if host is not None:
+            # A simulator process (sim_cache.SimHostCache) also holds the host Mac's own libdyld, slid: the host libraries it uses call it directly
+            # (measured 2026-11-30: host libsystem_platform -> host libdyld __dyld_call_with_writable_tpro_memory read dyld's API table, NULL here).
+            # Its functions become the same named bridge calls as the simulator's own libdyld.
+            from sim_cache import HOST_SLIDE
+            host_image=host.image('/usr/lib/system/libdyld.dylib')
+            for name,record in (host_image.own_exports.items() if host_image else ()):
+                address=record.get('address')
+                if address is None or name in bridged or (self.native_runtime and name.startswith('_macho_')):continue
+                if any(vm<=address<vm+size and prot&4 for vm,size,_,_,prot in host_image.segments) and address+HOST_SLIDE not in self.calls:
+                    self.calls[address+HOST_SLIDE]=name; self.aliases.append(dict(library='host '+host_image.name,symbol=name,address=hex(address+HOST_SLIDE)))
     def build_version(self,header):
         """(platform, minimum OS, SDK) from a loaded image's own load commands."""
         magic,_,_,_,count,size=struct.unpack('<6I',self.read(header,24))
@@ -308,9 +320,16 @@ class CacheBridge(HostBridge):
         details=self.build_version(header); event.update(platform=platform,version=hex(version),imageVersion=hex(details[field]))
         if platform==0xffffffff:
             # A version set names a calendar release, 0xYYYYMMDD-style: fall 2020 is 0x07e40901.
-            if details[0]!=1: raise ValueError(f'dyld version-set comparison for platform {details[0]} is not implemented')
-            return int(self.macos_fall_set(details[field])>=version)
+            if details[0]==1: return int(self.macos_fall_set(details[field])>=version)
+            if details[0] in (2,7): return int(self.ios_fall_set(details[field])>=version) # iOS and the iOS Simulator (measured 2026-11-30: a 27.2 simulator binary)
+            raise ValueError(f'dyld version-set comparison for platform {details[0]} is not implemented')
         return int(details[0]==platform and details[field]>=version)
+    @staticmethod
+    def ios_fall_set(version):
+        """Fall release set of an iOS version, as macos_fall_set: by major version only. iOS 14 shipped in 2020; after iOS 18 (2024), iOS 26 (2025)."""
+        major=version>>16
+        year=major+1999 if major>=26 else major+2006
+        return year<<16|0x0901
     @staticmethod
     def macos_fall_set(version):
         """Fall release set of a macOS version. By major version only, so it never overstates."""

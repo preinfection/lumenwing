@@ -230,7 +230,8 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             if shared_cache:
                 from dyld_cache import Cache,Pager
                 from arm64_cache_bridge import CacheBridge
-                cache=Cache(shared_cache); pager=Pager(cache,machine,memory_limit-total,unsigned_pac)
+                from sim_cache import open_cache
+                cache=open_cache(shared_cache); pager=Pager(cache,machine,memory_limit-total,unsigned_pac) # a simulator process gets the runtime's cache plus the host's own libraries
                 heap_region=None
                 if guest_heap_mb:
                     # Charged to the same budget as cache pages; never mapped lazily.

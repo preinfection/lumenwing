@@ -4,7 +4,7 @@ and chained pointer formats 2 and 6. Pointer authentication, reexports,
 initializers, TLS and ObjC/Swift registration are not implemented.
 This is a probe loader, not a replacement for macOS dyld.
 """
-import importlib.util,mmap,struct
+import importlib.util,mmap,os,struct
 from pathlib import Path
 spec=importlib.util.spec_from_file_location('arm64_audit',Path(__file__).with_name('xcode-audit.py'))
 audit=importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
@@ -675,7 +675,9 @@ class Loader:
         self.last_error=f'dlopen({name}, 0x{mode:04X}): {reason}'; return 0
     def open_native(self,name,caller,mode):
         """dyld's dlopen_from: cached images by install name or alias, then files in the view."""
-        if self.SYSTEM not in self.cached_images or self.cached_images[self.SYSTEM].path not in self.initialized:
+        if (self.SYSTEM not in self.cached_images or self.cached_images[self.SYSTEM].path not in self.initialized) and not os.environ.get('LUMENWING_SIM_ROOT'):
+            # A simulator process is exempt: the iOS 27.2 simulator's libSystem initializer itself dlopens /usr/lib/system/libsystem_notify.dylib,
+            # which its cache does not link to libSystem (measured 2026-11-30); real dyld allows dlopen from an initializer.
             raise ValueError(f'dlopen of {name} while libSystem is initializing is not implemented')
         if '/' not in name:
             # A leaf name: Apple's dyld2.cpp searches the fallback paths, /usr/local/lib then /usr/lib. The current directory it tries first is / here, which holds no libraries. Measured asker: real diskarbitrationd's optional libCoreStorage.dylib; its code takes NULL.
