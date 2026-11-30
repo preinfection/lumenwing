@@ -45,6 +45,21 @@ def signature(host_path):
     return result
 
 
+def slice_offset(host_path):
+    """Offset of the arm64 slice in a fat file, 0 for a thin one (CS_OPS_PIDOFFSET)."""
+    try:
+        with open(host_path, 'rb') as stream: data = stream.read(4096)
+    except OSError: return 0
+    magic = struct.unpack_from('>I', data, 0)[0]
+    if magic not in (0xcafebabe, 0xcafebabf): return 0
+    count = struct.unpack_from('>I', data, 4)[0]; wide = magic == 0xcafebabf; slices = []
+    for index in range(count):
+        if wide: cputype, subtype, offset, size = struct.unpack_from('>iiQQ', data, 8 + index * 32)
+        else: cputype, subtype, offset, size = struct.unpack_from('>iiII', data, 8 + index * 20)
+        if cputype == 0x0100000c: slices.append(((subtype & 0xff) != 2, offset))
+    return sorted(slices)[0][1] if slices else 0
+
+
 def _thin(data):
     magic = struct.unpack_from('>I', data, 0)[0]
     if magic in (0xcafebabe, 0xcafebabf):  # fat: the arm64 slice (cputype 0x0100000c), arm64e first if both

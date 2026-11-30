@@ -268,7 +268,7 @@ class MachVM:
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
     BSD_SYSCALLS=frozenset((60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
-    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267}
+    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -962,6 +962,16 @@ class MachVM:
             # AF_UNIX only, and no network family: 1,1 is real Security's check_system_keychain 0x184f6c6dc, r73, which logs "Can't get socket" and carries on at 0x184f6c770.
             if (domain,kind) not in ((1,2),(1,1)):raise ValueError(f'socket domain={domain} type={kind} is not implemented')
             event.update(returnValue=47);self.bsd_finish(pc,47,True);return # EAFNOSUPPORT
+        if number==479: # openbyid_np(fsid,objid,oflags): xnu vfs_syscalls.c, open by volume and file id. Only ids this kernel handed out (a binary's,
+            # in a responsibility attribution) are known; anything else is ENOENT. Read-only opens only.
+            fsid=struct.unpack('<2I',bytes(self.read(args[0],8)));objid=args[1];flags=args[2]&0xffffffff
+            event.update(fsid=list(fsid),objid=objid,flags=hex(flags))
+            host=self.__dict__.get('file_ids',{}).get((fsid[0],objid))
+            if host is None or not os.path.isfile(host):event.update(returnValue=2);self.bsd_finish(pc,2,True);return
+            if flags&3:raise ValueError(f'openbyid_np for writing ({flags:#x}) is not implemented')
+            descriptor=self.lowest_descriptor()
+            self.files[descriptor]=dict(path=host,host=host,directory=False,position=0,handle=open(host,'rb'),cloexec=bool(flags&0x01000000),clofork=bool(flags&0x08000000))
+            event.update(returnValue=descriptor);self.bsd_finish(pc,descriptor,False);return
         if number==381: # __mac_syscall(policy,call,arg): this kernel has no MAC policies.
             policy=self.c_string(args[0]);call=args[1]&0xffffffff
             if policy=='Sandbox' and os.environ.get('LUMENWING_FILE_EXTENSIONS')=='1':
@@ -984,6 +994,42 @@ class MachVM:
             # u64 pointer to an out u64, u64 the fourth argument. INFERENCE: nothing here records responsibility, so a process is its own responsible
             # process, as a Mac's is until something sets one; its token is this kernel's own form with that pid and pid version. A pid outside the
             # run is ESRCH. Measured 2026-11-30: real tccd failed with ENOPOLICY and could not attribute SimulatorTrampoline's request.
+            if policy=='Quarantine' and call==182 and not struct.unpack_from('<Q',bytes(self.read(args[2]+16,8)))[0]:
+                # The attribution form (no out-token): responsibility_get_attribution_for_audittoken (real libquarantine 0x1be3937b0), read 2026-11-30.
+                # A 200-byte block of pointers; each buffer has a length word the kernel sets (ERANGE with the needed length when a buffer is short, and
+                # libquarantine grows the entitlement buffer and asks again). Filled from the process's real code signature, as csops is: its
+                # executable path, signing identifier and XML entitlements; platform-binary; no team id, hosted path or persistent identifier.
+                import arm64_codesign
+                block=struct.unpack('<25Q',bytes(self.read(args[2],200)))
+                pid=block[0]&0xffffffff;target=pid
+                path=self.main_path if target==self.guest_pid else getattr(self,'other_task_paths',{}).get(target)
+                if path is None:event.update(policy=policy,call=call,pid=pid,returnValue=3);self.bsd_finish(pc,3,True);return
+                signed=arm64_codesign.signature(path) or {}
+                xml=(signed.get('entitlements') or b'')[8:] # the blob's own 8-byte header is not part of the plist
+                def put_text(length_pointer,buffer,data):
+                    capacity=struct.unpack('<Q',bytes(self.read(length_pointer,8)))[0]
+                    self.machine.mem_write(length_pointer,struct.pack('<Q',len(data)))
+                    if len(data)>capacity:return 34
+                    if data:self.machine.mem_write(buffer,data)
+                    return 0
+                error=0
+                for length_pointer,buffer,data in ((block[3],block[4],str(path).encode()+bytes(1)),(block[8],block[9],(signed.get('identity') or '').encode()+bytes(1) if signed.get('identity') else b''),
+                                                   (block[6],block[7],b''),(block[14],block[15],b''),(block[22],block[23],b''),(block[12],block[13],xml)):
+                    if length_pointer:error=put_text(length_pointer,buffer,data) or error
+                status=(0x1|0x20000000|0x4000000) if signed else 0
+                # The binary's device and file id, read 2026-11-30 from real responsibility_identity_open_binary_fd: openbyid_np(fsid {dev,0}, objid)
+                # from identity +112 (block slot 20) and +96 (slot 21), when the byte at +124 (slot 24) is set. The host file's own numbers; openbyid_np
+                # below maps them back to this file.
+                try:host_stat=os.stat(path);dev,ino=host_stat.st_dev&0xffffffff,host_stat.st_ino
+                except OSError:dev=ino=0
+                if ino:self.__dict__.setdefault('file_ids',{})[(dev,ino)]=str(path)
+                for pointer,value,size in ((block[5],0,8),(block[11],1 if signed else 0,8),(block[17],1,4),(block[18],0,4),(block[19],status,8),(block[20],dev,4),(block[21],ino,8)):
+                    if pointer:self.machine.mem_write(pointer,value.to_bytes(size,'little'))
+                if block[10]:self.machine.mem_write(block[10],bytes(16))
+                if block[16]:self.machine.mem_write(block[16],bytes(32))
+                if block[24]:self.machine.mem_write(block[24],bytes((1 if signed else 0,)))
+                event.update(policy=policy,call=call,pid=pid,returnValue=error,attribution=True)
+                self.bsd_finish(pc,error,bool(error));return
             if policy=='Quarantine' and call==182:
                 block=bytes(self.read(args[2],48));pid,version,out_token,out_word,extra=struct.unpack_from('<5Q',block)
                 pid&=0xffffffff;known=pid==self.guest_pid or pid in getattr(self,'other_task_paths',{})
@@ -1004,6 +1050,8 @@ class MachVM:
                 event.update(policy=policy,call=call,returnValue=0,note='quarantine accepted, not enforced')
                 self.bsd_finish(pc,0,False);return
             event.update(policy=policy,call=call,returnValue=103)
+            import arm64_scout
+            if arm64_scout.enabled():arm64_scout.note(self,'mac policy',f'{policy} call {call}','errno 103 (ENOPOLICY)',pc) # silent until now: no stop, so never listed
             self.bsd_finish(pc,103,True);return # ENOPOLICY
         if number==339: # fstat64(descriptor,buffer): captured output streams behave as pipes.
             descriptor,buffer=args[0]&0xffffffff,args[1]
@@ -1172,6 +1220,11 @@ class MachVM:
                         elif not self.writable_pointer(address,len(blob)):error=14
                         else:self.machine.mem_write(address,blob)
                 elif operation==14:error=22 # CS_OPS_TEAMID: Apple platform binaries carry no team id
+                elif operation==6: # CS_OPS_PIDOFFSET: the executable's offset in its file, u64 (a fat slice's offset). Asked by real tccd.
+                    offset=arm64_codesign.slice_offset(path)
+                    if size<8:error=34
+                    elif not self.writable_pointer(address,8):error=14
+                    else:self.machine.mem_write(address,struct.pack('<Q',offset))
                 else:raise ValueError(f'csops operation={operation} is not implemented (LUMENWING_CODESIGN)')
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
         if number in (169,170): # csops / csops_audittoken; kern_proc.c validation order.
