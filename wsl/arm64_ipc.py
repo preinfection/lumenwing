@@ -73,7 +73,11 @@ class IPCKernel(ThreadedMachVM):
             if not service:return 4 # mach_port_construct rejects a null service name.
             if service!=0xfffffffe:
                 parent=self.ports.get(service)
-                if not parent or (parent['kind']!='service' and not parent.get('checked_in') and parent.get('link') is None): # link: a service whose receive right is in another task.
+                # A daemon's own service port, checked in from launchd in another task, arrives here as a plain receive right: launchd's process holds
+                # the checked_in mark. INFERENCE: a receive right this task holds is a service port's when a connection port is made under it; xnu
+                # would refuse a port that is no service port, which this task cannot tell apart here. Measured 2026-11-30: real tccd, launched for
+                # com.apple.tccd.system, made its connection port under its checked-in right.
+                if not parent or (parent['kind']!='service' and not parent.get('checked_in') and parent.get('link') is None and not (parent['kind']=='guest' and parent.get('receive'))): # link: a service whose receive right is in another task.
                     raise ValueError(f'Connection-port service label is unavailable for {service:#x}')
         result=super().port_construct(task,options,context,pointer)
         if result==0:
@@ -573,7 +577,11 @@ class IPCKernel(ThreadedMachVM):
             elif not port:value=15
             elif not port.get('receive'):value=17
             elif port.get('guard') is not None and port['guard']!=guard:
-                raise ValueError(f'mach_port_destruct guard mismatch for {name:#x}')
+                # xnu mach_port_destruct: a wrong guard raises a guard exception (not fatal unless the guard is strict) and answers
+                # KERN_INVALID_ARGUMENT, leaving the port. Measured 2026-11-30 with real tccd: held 0x10000046f6a0, given 0x7480c7c280 on a
+                # connection port; how the held guard went stale here is not found yet, so each case is recorded.
+                if port.get('strict_guard'):raise ValueError(f"mach_port_destruct strict guard mismatch for {name:#x}: held {port['guard']:#x}, given {guard:#x}")
+                event.update(guardMismatch=dict(held=hex(port['guard']),given=hex(guard),flags=hex(port.get('flags',0))));value=4
             elif delta>0 or port['urefs']+delta<0:value=18
             else:
                 port['urefs']+=delta
@@ -1184,7 +1192,11 @@ class IPCKernel(ThreadedMachVM):
             target=struct.unpack_from('<I',body,8)[0];context=struct.unpack_from('<Q',body,len(body)-8)[0];item=self.ports.get(target)
             error=17 if target in (0,0xffffffff) else 15 if item is None else 17 if not item.get('receive') else 4 if item.get('strict_guard') else 0
             ndr=bytes((0,0,0,0,1,0,0,0))
-            if not error:item['context']=context
+            if not error:
+                item['context']=context
+                # In xnu a guard is the port's context (ip_context): setting the context of a non-strict guarded port moves its guard too. Measured
+                # 2026-11-30: real tccd set the context of a guarded connection port, then destructed it with that new value as the guard.
+                if item.get('guard') is not None:item['guard']=context
             return False,ndr+struct.pack('<i',error)
         if port['kind']=='task' and message==3228: # mach_port_get_context
             if len(body)!=12:raise ValueError('Malformed mach_port_get_context request')

@@ -99,7 +99,7 @@ class ProcessSupport:
         if not hasattr(self,'task_identity'):self.task_identity=kernel.guest_identity()
         kernel.task_identity=self.task_identity # exec replaces the image, not the task.
         if self.spawn_children:self.attach_world(kernel)
-        kernel.other_task_paths=getattr(self,'other_task_paths',{})
+        from arm64_codesign import TaskPaths;kernel.other_task_paths=TaskPaths(getattr(self,'other_task_paths',{})) # falls back to the run's registry
         kernel.files=self.files;kernel.next_descriptor=self.next_descriptor;kernel.signal_mask=self.signal_mask
         original=kernel.bsd_trap if 'bsd_trap' in vars(kernel) else (lambda number,pc,k=kernel:type(k).bsd_trap(k,number,pc))
         kernel.BSD_SYSCALLS=kernel.BSD_SYSCALLS|{59,244}|({7,400} if self.spawn_children else set())
@@ -331,7 +331,7 @@ class ProcessSupport:
             k._port(launchd);port=k.ports[launchd];port['transit_refs']=port.get('transit_refs',0)+1;port['send_transit']=port.get('send_transit',0)+1
             link.exported.setdefault(launchd,[0,0])[0]+=1
         self.children[pid]=dict(pipe=reader,data=b'',path=request.guest_path)
-        k.other_task_paths=getattr(k,'other_task_paths',{});k.other_task_paths[pid]=request.guest_path
+        from arm64_codesign import TaskPaths;k.other_task_paths=getattr(k,'other_task_paths',None) or TaskPaths();k.other_task_paths[pid]=request.guest_path
         if pid_pointer:k.machine.mem_write(pid_pointer,struct.pack('<i',pid))
         event.update(childPid=pid,childPath=request.guest_path)
         return 0,0

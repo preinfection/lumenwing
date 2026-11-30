@@ -82,3 +82,18 @@ def _parse(data):
     entitlements = found.get(5) if found.get(5) and struct.unpack_from('>I', found[5], 0)[0] == MAGIC_ENTITLEMENTS else None
     der = found.get(7) if found.get(7) and struct.unpack_from('>I', found[7], 0)[0] == MAGIC_DER else None
     return dict(identity=identity, entitlements=entitlements, der=der)
+
+
+class TaskPaths(dict):
+    """A task's known executable paths of other tasks (pid -> path), falling back to the run's registry, so a task can ask about any task of the
+    run, as on a Mac. Measured 2026-11-30: real tccd's proc_pidpath_audittoken() of the SimulatorTrampoline service failed "No such process",
+    and tccd could not attribute its request. Paths are the host paths each task's kernel knows its executable by, as main_path is."""
+    def __missing__(self, pid):
+        path = executable_of(pid)
+        if path is None: raise KeyError(pid)
+        return path
+    def __contains__(self, pid):
+        return dict.__contains__(self, pid) or executable_of(pid) is not None
+    def get(self, pid, default=None):
+        try: return self[pid]
+        except KeyError: return default
