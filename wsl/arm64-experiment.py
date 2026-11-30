@@ -441,8 +441,9 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             if reason:
                 try:text=bytes(uc.mem_read(reason,512)).split(b'\0')[0].decode('utf8','replace')
                 except Exception as problem:text=f'(reason string unreadable: {problem!r})'
-            result['guestAbort']=[dict(namespace=ns,code=code,payload_size=size,message=text)]+crash_messages()
-            raise ValueError(f'Guest called abort_with_payload: namespace {ns} code {code:#x}: {text[:900]}')
+            frames=[f['caller'] for f in stack_frames(uc)]
+            result['guestAbort']=[dict(namespace=ns,code=code,payload_size=size,message=text,lr=hex(uc.reg_read(UC_ARM64_REG_LR)),frames=frames)]+crash_messages()
+            raise ValueError(f'Guest called abort_with_payload: namespace {ns} code {code:#x}: {text[:700]} | lr {uc.reg_read(UC_ARM64_REG_LR):#x} frames {frames[:24]}')
         if number==328 and uc.reg_read(UC_ARM64_REG_X1)&0xffffffff==6 and bridge is not None and native_runtime:
             # __pthread_kill(thread, SIGABRT): abort() ending the process, with the guest's own reason. Other signals still stop as unsupported.
             result['guestAbort']=crash_messages()
