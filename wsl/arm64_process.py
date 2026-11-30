@@ -42,6 +42,7 @@ class ExecRequest(ValueError):
     guest_path:str
     argv:tuple
     env:dict
+    special_ports:dict=None # posix_spawn port actions: which special port -> this task's name for it
     def __str__(self):return f'exec-in-place requested: {self.guest_path}'
 
 def child_environment(pid):
@@ -177,6 +178,18 @@ class ProcessSupport:
             elif kind==3:actions.append(('inherit',fd))
             else:raise ValueError(f'posix_spawn file action kind {kind} is not implemented')
         return actions
+    def port_actions(self,size,pointer):
+        """posix_spawn port actions, as real posix_spawnattr_setspecialport_np (0x180553b08) and posix_spawn (0x18054ef88) build them: {u32 alloc, u32 count},
+        then 24 bytes each: {type, mask, port, behavior, flavor, which}. Type 0 is a special port; only the bootstrap port (4) means something here."""
+        raw=bytes(self.kernel.read(pointer,size));count=struct.unpack_from('<i',raw,4)[0];ports={}
+        if count<0 or size<8+count*24:raise ValueError(f'posix_spawn port actions of {size} bytes for {count} actions differ from the read layout')
+        for index in range(count):
+            kind,mask,port,behavior,flavor,which=struct.unpack_from('<6I',raw,8+24*index)
+            if kind==1: # An exception port: exceptions are not delivered to ports here, so it is recorded and not kept.
+                self.kernel.record(dict(kind='spawn',action='exception port not kept',mask=hex(mask),port=hex(port)));continue
+            if kind!=0 or which!=4:raise ValueError(f'posix_spawn port action kind {kind}, special port {which}, is not implemented')
+            ports[which]=port
+        return ports
     def check_file_actions(self,actions):
         """The error real posix_spawn would return, in the parent, before any child exists. EBADF for a descriptor not open at that action."""
         open_now=set(self.kernel.files)|{1,2} # The captured output streams are open without an entry here.
@@ -236,17 +249,18 @@ class ProcessSupport:
             return 0,0
         try:
             if number==244:
-                _,path_pointer,descriptor,argv,envp=args[:5];flags=0;actions=[];child_signals=None
+                _,path_pointer,descriptor,argv,envp=args[:5];flags=0;actions=[];child_signals=None;special_ports={}
                 if descriptor:
                     # 27.2 __posix_spawn descriptor: nine LP64 size/pointer pairs.
                     fields=struct.unpack('<18Q',bytes(k.read(descriptor,144)))
                     size,attr=fields[:2]
                     # Index 6 and 7: the MAC-policy record real NSTask sets with posix_spawnattr_setmacpolicyinfo_np. This kernel has no MAC policies, and such a record only ever narrows what the child may do, so it is not read; the trace says so.
-                    allowed=(2,3,6,7) if self.spawn_children else ()
+                    allowed=(2,3,4,5,6,7) if self.spawn_children else ()
                     extra=[index for index,value in enumerate(fields) if index>=2 and value and index not in allowed]
                     if extra:raise ValueError(f'posix_spawn file/port/credential actions are not implemented: descriptor fields {extra}')
                     if fields[6] or fields[7]:event.update(macPolicyRecordIgnored=True)
                     if fields[3]:actions=self.file_actions(fields[2],fields[3])
+                    if fields[5]:special_ports=self.port_actions(fields[4],fields[5])
                     if size:
                         if not attr or size<2:return 0,22
                         if size>4096:raise ValueError('posix_spawn attribute block exceeds implementation budget')
@@ -261,14 +275,14 @@ class ProcessSupport:
                         # With child tasks on, the signal fields real NSTask sets are read and blanked first: sigdefault at +4, sigmask at +8, by the values real posix_spawnattr_set* wrote (measured with hooks).
                         checked=bytearray(attributes)
                         if self.spawn_children and size==256:
-                            child_signals=struct.unpack_from('<II',attributes,4);checked[4:12]=bytes(8);checked[208:216]=bytes(8);event.update(childSignalMask=hex(child_signals[1]))
+                            child_signals=struct.unpack_from('<II',attributes,4);checked[4:12]=bytes(8);checked[200:216]=bytes(16);checked[36:40]=bytes(4);event.update(childSignalMask=hex(child_signals[1]))
                         if size!=256 or hashlib.sha256(bytes(checked[2:])).hexdigest()!='cd617177687efd270817e7aea1e0e5dc6be176002981f925b76b5b7f19669d67':
                             raise ValueError('posix_spawn nondefault or unrecognized attributes are not implemented: nonzero bytes '+repr([(i,b) for i,b in enumerate(checked) if b][:40]))
                 if not flags&SETEXEC and not self.spawn_children:raise ValueError('posix_spawn child creation is not implemented; no child PID was synthesized')
                 # 0x2 SETPGROUP, 0x4 SETSIGDEF, 0x8 SETSIGMASK, as real NSTask asks. No signals are delivered here, so SETSIGDEF changes nothing; the mask is kept and a new group is the child's own.
                 child_flags=CLOEXEC_DEFAULT|0x8|0x4|0x2
-                if flags!=SETEXEC and (flags&~child_flags or (flags and not self.spawn_children)):raise ValueError(f'posix_spawn attributes {flags:#x} are not implemented')
-                if flags==SETEXEC and actions:raise ValueError('posix_spawn SETEXEC with file actions is not implemented')
+                if flags!=SETEXEC and (flags&~(child_flags|SETEXEC) or (flags and not self.spawn_children)):raise ValueError(f'posix_spawn attributes {flags:#x} are not implemented')
+                if flags&SETEXEC and (actions or flags&0x2):raise ValueError('posix_spawn SETEXEC with file actions or a new group is not implemented')
             else:path_pointer,argv,envp=args[:3]
             path=k.c_string(path_pointer);event['path']=path
             host=k.host_path(path)
@@ -298,6 +312,12 @@ class ProcessSupport:
         # Replacement is executed only after leaving emu_start and disposing the
         # previous address space. A successful SETEXEC must never return to libc.
         request=ExecRequest(host,path,values,env)
+        if number==244:
+            if any(name not in k.ports for name in special_ports.values()):return 0,22
+            request.special_ports=special_ports
+            if flags&SETEXEC:
+                if flags&0x8 and child_signals:self.signal_mask=k.signal_mask=child_signals[1]
+                if flags&CLOEXEC_DEFAULT:self.apply_file_actions((),True)
         if number==244 and not flags&SETEXEC:
             error=self.check_file_actions(actions)
             if error:return 0,error
@@ -310,7 +330,7 @@ class ProcessSupport:
         k=self.kernel
         if pid_pointer and not k.writable_pointer(pid_pointer,4):return 0,14
         parent=k.guest_pid;group=k.guest_pgid;reader,writer=os.pipe();ours,theirs=socket.socketpair()
-        launchd=k.special_ports.get(4)
+        launchd=(request.special_ports or {}).get(4) or k.special_ports.get(4)
         pid=os.fork()
         if pid==0:
             os.close(reader);ours.close()
@@ -419,6 +439,7 @@ class ProcessSupport:
             entry=self.files.pop(fd,None)
             if entry and entry['handle'] is not None and not any(other is entry for other in self.files.values()):entry['handle'].close()
         self.cloexec.clear();self.transitions.append(dict(path=request.guest_path,argv=list(request.argv),pid=self.kernel.guest_pid))
+        if request.special_ports and self.world is not None:k.special_ports.update(request.special_ports)
         if self.world is not None:self.carried_world=self.world.carry();self.world=None
         self.kernel=None
     def close(self):

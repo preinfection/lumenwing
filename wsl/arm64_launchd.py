@@ -348,6 +348,13 @@ class Launchd:
                 if launched['checked_in']:raise ValueError(f"Second bootstrap_check_in of launched service {request['name']!r} is not implemented")
                 launched['checked_in']=True;port=launched['port']
                 return self.success({'error':0,'port':MachRecv(port)},[dict(name=port,disposition=16)])
+            if request.get('flags')==1 and self.kernel.__dict__.get('task_world') is not None:
+                # BOOTSTRAP_PER_PID_SERVICE: real launchd makes a service of any name in the caller's own per-pid namespace. First needed 2026-11-30: real
+                # launchd_sim_trampoline's holding tank, com.apple.xpc.sim.launchd.rendezvous, found by its parent with bootstrap_look_up2(target pid).
+                key=(struct.unpack('<8I',self.caller())[5],request['name'])
+                if key in self.per_pid_services:raise ValueError(f"Second per-pid check-in of {key} is not implemented")
+                port=self.kernel.new_port('guest',receive=True,send=True,checked_in=True);self.kernel._port(port);self.per_pid_services[key]=port
+                return self.success({'error':0,'port':MachRecv(port)},[dict(name=port,disposition=16)])
             return dict(id=0x20000000,body=encode_dictionary({'error':1102}))
         if message['id']==0x400002cc:
             # Routine 716, real libxpc launch_extension_check_in_live_4UIKit 0x184b7eaf8: {type 5, handle = own pid, self true}, from real ExtensionFoundation's _EXExtensionPingLaunchdAfterEvent run-loop observer, r76. Real code reads only whether it failed. This launchd keeps no liveness state, so it is simply received.
@@ -420,6 +427,10 @@ class Launchd:
             if mine is not None and mine.get('pid')==request['handle']:
                 self.kernel.record(dict(kind='bootstrap',action='service asked for itself in its own pid domain: unavailable',name=request['name'],pid=request['handle']))
                 return dict(id=0x20000000,body=encode_dictionary({'error':124}))
+        if message['id']==0x400000cf and request.get('flags')==1 and request.get('targetpid'):
+            name=self.per_pid_services.get((request['targetpid'],request['name']));port=self.kernel.ports.get(name)
+            if port is None or port['kind']=='dead':return dict(id=0x20000000,body=encode_dictionary({'error':124}))
+            return self.success({'error':0,'port':MachSend(name)},[dict(name=name,disposition=20 if port.get('receive') else 19)])
         if request.get('name') in self.services:
             name=self.services[request['name']]
             # A service whose receive right now lives in another task can only be copied, not made here.
