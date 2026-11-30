@@ -17,7 +17,7 @@ NOISE = {b'retain', b'release', b'autorelease', b'alloc', b'init', b'class', b's
 WATCHED = {'libsystem_trace.dylib': ('__os_log_impl', '__os_log_error_impl', '__os_log_fault_impl', '__os_log_debug_impl'),
            'libobjc.A.dylib': ('_objc_exception_throw',),
            'libswiftCore.dylib': ('_swift_willThrow', '_swift_willThrowTypedImpl'),
-           'libxpc.dylib': ('_xpc_connection_create_mach_service',)}
+           'libxpc.dylib': ('_xpc_connection_create_mach_service', '_xpc_connection_create')}
 MESSAGE_SYMBOLS = {'libobjc.A.dylib': ('_objc_msgSend', '_objc_msgSendSuper2')}
 
 
@@ -212,7 +212,9 @@ class Watch:
 
     def on_xpc(self):
         from unicorn.arm64_const import UC_ARM64_REG_X0
-        self.write(f'xpc service {self.cstring(self.machine.reg_read(UC_ARM64_REG_X0)).decode("utf8", "replace")} thread={self.kernel.current.ident} stack={self.stack(8)}')
+        name = self.machine.reg_read(UC_ARM64_REG_X0)
+        if not name: return  # xpc_connection_create(NULL, ...): an anonymous listener, no name to show
+        self.write(f'xpc service {self.cstring(name).decode("utf8", "replace")} thread={self.kernel.current.ident} stack={self.stack(14)}')
 
     def on_message(self):
         from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_X1
@@ -270,7 +272,7 @@ class Watch:
         found = self.find(WATCHED)
         actions = {'__os_log_impl': self.on_log, '__os_log_error_impl': self.on_log, '__os_log_fault_impl': self.on_log, '__os_log_debug_impl': self.on_log,
                    '_objc_exception_throw': self.on_exception, '_swift_willThrow': self.on_swift_throw, '_swift_willThrowTypedImpl': self.on_swift_throw,
-                   '_xpc_connection_create_mach_service': self.on_xpc}
+                   '_xpc_connection_create_mach_service': self.on_xpc, '_xpc_connection_create': self.on_xpc}
         for text, address in found.items():
             self.hooks.append(self.machine.hook_add(UC_HOOK_CODE, self.guarded(actions[text]), begin=address, end=address))
         self.forget_translation(found.values())

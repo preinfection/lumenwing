@@ -161,8 +161,13 @@ def dump_threads(kernel, folder):
         if loader is None:  # The kernel holds no link to it; found once, only for names.
             import gc, arm64_dyld
             loader = next((item for item in gc.get_objects() if isinstance(item, arm64_dyld.Loader)), None)
-        symbols = arm64_progress.Symbols(loader) if loader is not None else None
-        name = symbols.name if symbols is not None else (lambda address: dict(address=hex(address)))
+        try: symbols = arm64_progress.Symbols(loader) if loader is not None else None
+        except Exception: symbols = None  # names are a convenience; the threads are what the dump is for
+        def name(address, lookup=symbols.name if symbols is not None else None):
+            # A frame that cannot be named is still a frame: measured 2026-11-30 in a child task, a lookup raised "operation forbidden on
+            # released memoryview object" and lost the whole dump.
+            try: return lookup(address) if lookup else dict(address=hex(address))
+            except Exception: return dict(address=hex(address))
         for thread in kernel.threads.values():
             if thread.state == 'exited':
                 continue

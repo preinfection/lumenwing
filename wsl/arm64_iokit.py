@@ -116,6 +116,11 @@ class IOKit:
             cls=matching.get('IOProviderClass')
             if cls is None:return []
             if isinstance(cls,str) and cls not in KERNEL_CLASSES|ALWAYS_PRESENT_NAMES|{'IOSurfaceRoot'}:return []
+        # Media by device number, as for 'BSD Name' above: no disk media here, so none. Measured asker 2026-11-30: real Security code-signing
+        # validation in simulator-trampoline ({'BSD Major': 0, 'BSD Minor': 2096}, the device of the file it checks).
+        if set(matching)<={'BSD Major','BSD Minor','IOProviderClass'} and {'BSD Major','BSD Minor'}<=set(matching):
+            cls=matching.get('IOProviderClass')
+            if cls is None or (isinstance(cls,str) and cls not in KERNEL_CLASSES|ALWAYS_PRESENT_NAMES|{'IOSurfaceRoot'}):return []
         raise ValueError(f'IOKit matching {matching!r} needs implementation')
     def iterator(self,items):
         return self.kernel.new_port('iokit_iterator',items=list(items),position=0)
