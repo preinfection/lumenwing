@@ -351,6 +351,16 @@ class Launchd:
             asked=self.__dict__.setdefault('service_lookups',{});answer='provided' if request['name'] in self.services else 'not launchable here' if request['name'] in getattr(self,'pid_domain_services',{}) else 'absent'
             entry=asked.setdefault(request['name'],dict(name=request['name'],answer=answer,count=0,routine=hex(message['id'])));entry['count']+=1
             entry['answer']=answer
+        if request.get('name') and request.get('type')==5 and request.get('handle'):
+            # A launched XPC service asking for its own name in its own pid domain. Measured 2026-11-29: real CoreSimulatorService's main, before it
+            # serves anything, calls [SimServiceContext serviceContextForDeveloperDir:connectionType:1], whose SimDiskImageManager kickstart sends a
+            # synchronous request to "com.apple.CoreSimulator.CoreSimulatorService" (isStandaloneForced is false outside Apple's build systems). Answered
+            # with the service's own endpoint, the main thread waits on itself forever. INFERENCE: real launchd cannot hand a process its own unserved
+            # endpoint here either, or every Mac would hang; answered as an unusable service (124), the request fails at once and main carries on.
+            mine=self.__dict__.get('launched_services',{}).get(request['name'])
+            if mine is not None and mine.get('pid')==request['handle']:
+                self.kernel.record(dict(kind='bootstrap',action='service asked for itself in its own pid domain: unavailable',name=request['name'],pid=request['handle']))
+                return dict(id=0x20000000,body=encode_dictionary({'error':124}))
         if request.get('name') in self.services:
             name=self.services[request['name']]
             # A service whose receive right now lives in another task can only be copied, not made here.
