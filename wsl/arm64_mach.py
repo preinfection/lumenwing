@@ -302,7 +302,9 @@ class MachVM:
     COMMPAGE_RO=0xfffff4000
     COMMPAGE_RO_FIELDS={0x84:(4,0)}
     @property
-    def working_directory(self):return getattr(self.__dict__.get('process_support'),'working_directory','') # '' until a chdir: a relative path then resolves to nothing, as before
+    def working_directory(self):
+        # What chdir set; else, in a simulator boot, / : every task there comes from a launchd, which runs its jobs in /. Otherwise unknown, and relative paths resolve to nothing.
+        return getattr(self.__dict__.get('process_support'),'working_directory','') or ('/' if os.environ.get('LUMENWING_SIM_PROCESSES')=='1' else '')
     @property
     def guest_pid(self):return self.guest_identity()[0]
     @property
@@ -331,7 +333,10 @@ class MachVM:
     def bootstrap(self,cache,pager,process=None):
         self.os_version=cache.os_version
         # The build of the OS this cache came from, in the BuildManifest of its restore image. The SDK's plist names a different build.
-        manifest=cache.path.parent.parent/'BuildManifest.plist'
+        # A simulator task asks the Mac's own kernel, so its answer is the host cache's build, not the runtime's.
+        host=os.environ.get('LUMENWING_HOST_SHARED_CACHE') if os.environ.get('LUMENWING_SIM_ROOT') else None
+        from pathlib import Path
+        manifest=(Path(host) if host else cache.path).parent.parent/'BuildManifest.plist'
         if manifest.is_file():
             import plistlib
             with manifest.open('rb') as file:self.os_build=plistlib.load(file).get('ProductBuildVersion')
@@ -503,6 +508,10 @@ class MachVM:
         table['hw.packages']=((6,0x10041),struct.pack('<i',1))
         # Process limits. MIBs from memory of xnu sys/sysctl.h (KERN_MAXPROC 6, KERN_MAXPROCPERUID 30). The values are this stand-in kernel's own
         # limits, chosen generous and not measured from a Mac; nothing here enforces them. Asked 2026-11-30 by real CoreSimulatorService booting a device.
+        with open('/proc/stat') as stream:boot=next(int(l.split()[1]) for l in stream if l.startswith('btime '))
+        table['kern.boottime']=((1,21),struct.pack('<qii',boot,0,0)) # KERN_BOOTTIME, struct timeval: when the machine this guest runs on booted. First asked 2026-11-30 by real iOS logd.
+        with open('/proc/sys/kernel/random/boot_id') as stream:session=stream.read().strip().upper() # this boot's own id. Name only, so a dynamic OID of this kernel's own. First asked by real iOS logd.
+        table['kern.bootsessionuuid']=((1,0x10051),session.encode()+bytes(1))
         table['kern.maxproc']=((1,6),struct.pack('<i',8000))
         table['kern.maxprocperuid']=((1,30),struct.pack('<i',5333))
         table['kern.maxfiles']=((1,7),struct.pack('<i',245760))        # KERN_MAXFILES; also this kernel's own generous choice
@@ -623,6 +632,7 @@ class MachVM:
     def at_path(self,descriptor,path):
         """The guest path an *at call names: (path, errno). An absolute path ignores the descriptor. AT_FDCWD with a relative path stops by name: this kernel keeps no working directory."""
         if path.startswith('/'):return path,0
+        if descriptor==0xfffffffe and self.working_directory:return os.path.join(self.working_directory,path),0
         if descriptor==0xfffffffe:raise ValueError(f'BSD call relative to the current directory is not implemented: {path}')
         entry=self.files.get(descriptor)
         if entry is None:return path,9 # EBADF
@@ -859,6 +869,7 @@ class MachVM:
             if flag&0x2000:raise ValueError(f'faccessat AT_RESOLVE_BENEATH is not implemented: {path}')
             if mode&~7:raise ValueError(f'faccessat mode {mode:#x} is not implemented: {path}')
             error=0
+            if directory==0xfffffffe and self.working_directory:path=os.path.join(self.working_directory,path)
             if not path.startswith('/'): # An absolute path ignores the descriptor, as openat.
                 if directory==0xfffffffe:raise ValueError(f'faccessat relative to the current directory is not implemented: {path}') # AT_FDCWD
                 entry=self.files.get(directory)
@@ -1524,6 +1535,7 @@ class MachVM:
             number,args=463,(args[0],args[1],args[2],args[5])
         if number in (463,464): # openat(fd,path,flags,mode), openat_nocancel: xnu vfs_syscalls.c openat_internal
             directory=args[0]&0xffffffff;path=self.c_string(args[1])
+            if directory==0xfffffffe and self.working_directory:path=os.path.join(self.working_directory,path)
             if not path.startswith('/'): # An absolute path ignores the descriptor.
                 if directory==0xfffffffe:raise ValueError(f'openat relative to the current directory is not implemented: {path}') # AT_FDCWD
                 entry=self.files.get(directory)
@@ -1571,6 +1583,7 @@ class MachVM:
         return False
     def open_path(self,path,flags,event,mode=0o644):
         """open on the read-only view: (descriptor, errno)."""
+        if not path.startswith('/') and self.working_directory:path=os.path.normpath(os.path.join(self.working_directory,path)) # what F_GETPATH then answers
         if True:
             event.update(path=path,flags=hex(flags))
             if path=='/dev/null': # A real Mac's null device, which no view holds: real NSTask opens it before every launch. Reads end at once; writes vanish.
@@ -1961,13 +1974,14 @@ class MachVM:
             if entry is None:return 0,9
             offset=args[1]-((1<<64) if args[1]>>63 else 0);whence=args[2]&0xffffffff
             if whence not in (0,1,2):raise ValueError(f'lseek whence {whence} is not implemented')
-            base=(0,entry['position'],os.path.getsize(entry['host']))[whence]
+            base=(0,entry['position'],os.fstat(entry['handle'].fileno()).st_size if entry.get('handle') is not None else os.path.getsize(entry['host']) if whence==2 else 0)[whence]
             if base+offset<0:return 0,22
             entry['position']=base+offset;return entry['position'],0
         if number==470: # fstatat64(fd,path,buffer,flag), xnu vfs_syscalls.c fstatat64
             directory=args[0]&0xffffffff;path=self.c_string(args[1]);flag=args[3]&0xffffffff;event.update(path=path,flag=hex(flag))
             if flag&~(0x20|0x200|0x400|0x800|0x2000):return 0,22 # EINVAL: fstatat64's own mask.
             if flag&(0x400|0x2000):raise ValueError(f'fstatat64 flag {flag:#x} is not implemented: {path}') # AT_FDONLY, AT_RESOLVE_BENEATH. AT_REALDEV: this view has one volume.
+            if directory==0xfffffffe and self.working_directory:path=os.path.join(self.working_directory,path)
             if not path.startswith('/'): # An absolute path ignores the descriptor, as openat.
                 if directory==0xfffffffe:raise ValueError(f'fstatat64 relative to the current directory is not implemented: {path}') # AT_FDCWD
                 entry=self.files.get(directory)
@@ -1993,7 +2007,7 @@ class MachVM:
             if number==343 and args[2] and not self.writable_pointer(args[3],8):return 0,14
             if entry.get('pipe'):
                 data=bytearray(144);struct.pack_into('<H',data,4,0o010600);struct.pack_into('<H',data,6,1);payload=bytes(data)
-            else:payload=self.stat_bytes(os.stat(entry['host']))
+            else:payload=self.stat_bytes(os.fstat(entry['handle'].fileno()) if entry.get('handle') is not None else os.stat(entry['host'])) # the open file itself: its name may be gone
             self.machine.mem_write(args[1],payload)
             if number==343 and args[2]:self.machine.mem_write(args[3],struct.pack('<Q',0))
             return 0,0

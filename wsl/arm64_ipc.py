@@ -199,6 +199,12 @@ class IPCKernel(ThreadedMachVM):
                     descriptors.append(dict(kind='ool',data=bytes(self.read(address,length)) if length else b'',right=None,deallocate=(address,length) if deallocate and length else None))
                     cursor+=16;continue
                 if kind!=0:raise ValueError(f'IPC descriptor type {kind} (guarded) is not implemented')
+                dead=self._port(name) if name else None
+                if dead is not None and dead['kind']=='dead' and disposition in (17,18,19): # ipc_right_copyin: a dead name copies in as IP_DEAD; the receiver sees MACH_PORT_DEAD
+                    if disposition!=19 and dead.get('urefs',0)>0:
+                        dead['urefs']-=1
+                        if not dead['urefs']:self.remove_port(name,dead)
+                    descriptors.append(dict(kind='port',name=name,disposition=18 if disposition==18 else 17,right=None,dead=True));cursor+=12;continue
                 right=self._right(name,disposition)
                 descriptors.append(dict(kind='port',name=name,disposition=right.kind if right else 17,right=right));cursor+=12
             payload=payload[cursor:]
@@ -218,7 +224,7 @@ class IPCKernel(ThreadedMachVM):
                         self.machine.mem_write(address,data)
                     body+=struct.pack('<QBBBBI',address,0,1,0,1,len(data))
                     continue
-                right=descriptor['right'];copied=self._copyout_right(right)
+                right=descriptor['right'];copied=0xffffffff if descriptor.get('dead') else self._copyout_right(right)
                 body+=struct.pack('<IIHBB',copied,0,0,right.kind if right else 17,0)
         body+=message.body
         voucher_name=0
@@ -1101,6 +1107,25 @@ class IPCKernel(ThreadedMachVM):
         if port['kind']=='task' and message==4817:
             from arm64_memory_entry import make_entry
             return make_entry(self,bits,body)
+        if port['kind']=='task' and message==3402: # task_threads(task,&list,&count): every live thread's port, one send right each, out of line. First asked 2026-11-30: objc4 of the
+            # iOS simulator runtime, before it frees old method caches.
+            ports=[t.port for t in self.threads.values() if t.state!='exited']
+            error,address=self.map_anonymous(0,(4*len(ports)+self.PAGE-1)&~(self.PAGE-1),1,0,3);ndr=bytes((0,0,0,0,1,0,0,0))
+            if error:return False,ndr+struct.pack('<i',error)
+            for value in ports:self.ports[value]['urefs']+=1;self.ports[value]['send']=True
+            self.machine.mem_write(address,struct.pack(f'<{len(ports)}I',*ports))
+            return True,struct.pack('<I',1)+struct.pack('<QBBBBI',address,0,1,17,2,len(ports))+ndr+struct.pack('<I',len(ports))
+        if port['kind']=='thread' and message==3603: # thread_get_state(thread,flavor,&state,&count). ARM_THREAD_STATE64 (6): x0-x28, fp, lr, sp, pc, cpsr, flags.
+            from arm64_threads import CONTEXT
+            from unicorn import arm64_const as regs
+            if len(body)!=16:raise ValueError('Malformed thread_get_state request')
+            flavor,count=struct.unpack_from('<II',body,8);ndr=bytes((0,0,0,0,1,0,0,0))
+            thread=next((t for t in self.threads.values() if t.port==name and t.state!='exited'),None)
+            if thread is None:return False,ndr+struct.pack('<i',4)
+            if flavor!=6:raise ValueError(f'thread_get_state flavor {flavor} is not implemented')
+            if count<68:return False,ndr+struct.pack('<i',4)
+            values=[thread.context[i] if thread.context is not None else self.machine.reg_read(register) for i,register in enumerate(CONTEXT[:34])]
+            return False,ndr+struct.pack('<iI33Q2I',0,68,*values[:33],values[33]&0xffffffff,0)
         if port['kind']=='task' and message==3403: # mach_ports_register(task,ports,count), xnu ipc_tt.c: up to three send rights a task's children inherit.
             # 27.2's routine carries three port descriptors, COPY_SEND, and nothing else (measured 2026-11-30: real launchd_sim, its own service port in slot 0).
             if len(body)!=40 or struct.unpack_from('<I',body)[0]!=3 or any(body[4+12*i+10]!=19 or body[4+12*i+11] for i in range(3)):raise ValueError(f'Malformed mach_ports_register request: {body.hex()}')

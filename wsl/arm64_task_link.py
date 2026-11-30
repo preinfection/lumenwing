@@ -177,14 +177,14 @@ class Link:
         descriptors=[]
         for d in message.descriptors:
             if d.get('kind')=='ool':descriptors.append(dict(kind='ool',data=d['data']))
-            else:descriptors.append(dict(kind='port',token=self.export(d['right'])))
+            else:descriptors.append(dict(kind='port',token=self.export(d['right']),dead=d.get('dead',False)))
         return dict(bits=message.bits,id=message.id,body=bytes(message.body),aux=bytes(message.auxiliary),audit=bytes(message.sender_audit),
                     destination_type=message.destination_type,reply=self.export(message.reply),descriptors=descriptors)
     def unpack(self,target,fields):
         reply=self.bring(fields['reply']);descriptors=[]
         for d in fields['descriptors']:
             if d['kind']=='ool':descriptors.append(dict(kind='ool',data=d['data'],right=None));continue
-            right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name if right else 0,disposition=right.kind if right else d.get('disposition',17),right=right))
+            right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name if right else 0,disposition=right.kind if right else d.get('disposition',17),right=right,dead=d.get('dead',False)))
         return Message(fields['bits'],target,reply.name if reply else 0,None,fields['id'],fields['body'],descriptors,reply,fields['destination_type'],fields['audit'],auxiliary=fields['aux'])
     def sweep(self):
         """A proxy with no rights left: the owner stops counting them. A sender's message is always forwarded before this runs, so no-senders cannot overtake it."""

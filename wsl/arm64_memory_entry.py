@@ -11,6 +11,7 @@ from unicorn import UcError
 
 NDR=bytes((0,0,0,0,1,0,0,0))
 COPY,DATA_ADDR,IS_MASK=0x200000,0x100000,0x40
+NAMED_CREATE,PURGABLE=0x20000,0x40000 # mach/memory_object_types.h
 SHARE=0x400000 # MAP_MEM_VM_SHARE: the entry names the live pages. QuartzCore uses it to hand a backing store to the render server.
 
 def from_bytes(kernel,data):
@@ -32,6 +33,18 @@ def make_entry(kernel,bits,body):
     if body[16:24]!=NDR:raise ValueError('Unsupported memory-entry NDR')
     size,address,permission=struct.unpack_from('<QQI',body,24)
     if parent:raise ValueError('Parent memory-entry extraction is not implemented')
+    if permission&NAMED_CREATE:
+        # MAP_MEM_NAMED_CREATE: a new object of its own, zero-filled, address ignored. MAP_MEM_PURGABLE only allows its pages to be purged under pressure, which
+        # this kernel never does. First asked 2026-11-30 by real iOS backboardd (0x60003).
+        if permission&~(NAMED_CREATE|PURGABLE|7) or permission&4:raise ValueError(f'mach_make_memory_entry permission {permission:#x} is not implemented')
+        span=(size+kernel.PAGE-1)&~(kernel.PAGE-1)
+        if not span:return error(4)
+        if span>64*1024*1024:raise ValueError(f'A named memory object of {span} bytes exceeds the 64 MiB budget')
+        from arm64_mach import HostRegion
+        host=HostRegion(span,False)
+        name=kernel.new_port('memory_object',region=host,region_shift=0,size=span,data_offset=0,protection=permission&3,role='shared memory entry',entry_region_ref=(host,0,span))
+        kernel.record(dict(kind='memory_object',action='create named',name=hex(name),bytes=span))
+        return True,struct.pack('<IIIHBB',1,name,0,0,17,0)+NDR+struct.pack('<Q',span)
     share=bool(permission&SHARE)
     if permission&~(COPY|SHARE|DATA_ADDR|IS_MASK|7) or share==bool(permission&COPY):
         raise ValueError(f'mach_make_memory_entry permission {permission:#x} is not implemented')

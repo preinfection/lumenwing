@@ -490,7 +490,7 @@ class KQueue:
         process=self.kernel.__dict__.get('process_support')
         if kind==EVFILT_PROC and (process is None or kev[5]&~(NOTE_EXIT|NOTE_EXITSTATUS|NOTE_FORK|NOTE_EXEC)):
             raise ValueError(f'kqueue EVFILT_PROC (ident {ident:#x}, fflags {kev[5]:#x}) is not implemented beyond a child task and exit')
-        if kind not in (EVFILT_USER, EVFILT_MEMORYSTATUS, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_PROC, -6, EVFILT_VNODE, -1, -2):
+        if kind not in (EVFILT_USER, EVFILT_MEMORYSTATUS, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_PROC, -6, -9, EVFILT_VNODE, -1, -2):
             raise ValueError(f'kqueue filter EVFILT_{FILTERS.get(kind, kind)} (ident {ident:#x}, flags {flags:#x}) is not implemented')
         key = self.key(ident, kind, flags, kev[4]); kn = self.knotes.get(key)
         if kn is None and not flags & EV_ADD: return fail(ENOENT)
@@ -520,6 +520,8 @@ class KQueue:
                 # so the knote never fires; changes this process makes itself are not reported either.
                 if ident not in getattr(self.kernel,'files',{}):return fail(9)
                 kn.sdata=0;result=False
+            elif kind==-9: # EVFILT_FS, filt_fsattach: interest in mounts. The view has one volume, nothing is mounted or unmounted, so it never fires.
+                kn.flags|=EV_CLEAR;kn.sdata=0;result=False
             elif kind==-6: # filt_sigattach: interest only; no signal was posted.
                 if not 1<=ident<32:return fail(EINVAL)
                 kn.flags|=EV_CLEAR;kn.sdata=0;result=False
@@ -555,7 +557,7 @@ class KQueue:
             import arm64_sockets
             if flags&EV_DISABLE:kn.disabled=True
             entry=arm64_sockets.watchable(self.kernel,ident);result=bool(entry) and arm64_sockets.state(entry,kind)[0]
-        elif kind in (-6,EVFILT_PROC):
+        elif kind in (-6,-9,EVFILT_PROC):
             if flags&EV_DISABLE:kn.disabled=True
             result=kn.active
         elif kind == EVFILT_MEMORYSTATUS:  # filt_memorystatustouch: new interest, keeping the one-shot limit states
