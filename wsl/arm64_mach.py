@@ -964,7 +964,7 @@ class MachVM:
             event.update(returnValue=47);self.bsd_finish(pc,47,True);return # EAFNOSUPPORT
         if number==479: # openbyid_np(fsid,objid,oflags): xnu vfs_syscalls.c, open by volume and file id. Only ids this kernel handed out (a binary's,
             # in a responsibility attribution) are known; anything else is ENOENT. Read-only opens only.
-            fsid=struct.unpack('<2I',bytes(self.read(args[0],8)));objid=args[1];flags=args[2]&0xffffffff
+            fsid=struct.unpack('<2I',bytes(self.read(args[0],8)));objid=struct.unpack('<Q',bytes(self.read(args[1],8)))[0];flags=args[2]&0xffffffff # fsobj_id_t *: by pointer (real responsibility_identity_open_binary_fd passes sp)
             event.update(fsid=list(fsid),objid=objid,flags=hex(flags))
             host=self.__dict__.get('file_ids',{}).get((fsid[0],objid))
             if host is None or not os.path.isfile(host):event.update(returnValue=2);self.bsd_finish(pc,2,True);return
@@ -1034,11 +1034,46 @@ class MachVM:
                 block=bytes(self.read(args[2],48));pid,version,out_token,out_word,extra=struct.unpack_from('<5Q',block)
                 pid&=0xffffffff;known=pid==self.guest_pid or pid in getattr(self,'other_task_paths',{})
                 error=0 if known else 3
+                import arm64_codesign
+                asked=pid;pid=arm64_codesign.responsible_for(pid) # the pid itself until call 181 recorded another
                 if not error and out_token:
-                    token=list(struct.unpack('<8I',self._audit()));token[5]=pid;token[7]=version&0xffffffff
+                    token=list(struct.unpack('<8I',self._audit()));token[5]=pid
+                    if pid==asked:token[7]=version&0xffffffff
                     if not self.writable_pointer(out_token,32):error=14
                     else:self.machine.mem_write(out_token,struct.pack('<8I',*token))
                 if not error and out_word and self.writable_pointer(out_word,8):self.machine.mem_write(out_word,bytes(8))
+                event.update(policy=policy,call=call,pid=pid,returnValue=error)
+                self.bsd_finish(pc,error,bool(error));return
+            # Call 181, responsibility_set_pid_responsible_for_pid (real libquarantine 0x1be3929bc): {s64 pid, s64 responsible pid}. Call 180,
+            # responsibility_get_responsible_for_pid (0x1be392800): {s64 pid, u64 *responsible pid, u64 *unique id, u64 *path length, char *path}.
+            # Recorded for the run, where every task's 180 and 182 read it. INFERENCE: who may set it is not read from the kernel extension; real
+            # tccd checks its caller's entitlement before it asks, and here root may. Measured 2026-11-30: real simulator-trampoline ended at
+            # "failed to set responsibility" because tccd's call 181 was ENOPOLICY.
+            if policy=='Quarantine' and call in (180,181):
+                import arm64_codesign
+                block=struct.unpack('<5q',bytes(self.read(args[2],40))) if call==180 else struct.unpack('<2q',bytes(self.read(args[2],16)))
+                pid=block[0]&0xffffffff;paths=getattr(self,'other_task_paths',{})
+                known=lambda p:p==self.guest_pid or p in paths
+                error=0
+                if not known(pid):error=3 # ESRCH
+                elif call==181:
+                    responsible=block[1]&0xffffffff
+                    if not known(responsible):error=3
+                    elif os.geteuid():error=1 # EPERM
+                    elif not arm64_codesign.set_responsible(pid,responsible):error=45 # no run registry to hold it
+                    event.update(responsible=responsible)
+                else:
+                    responsible=arm64_codesign.responsible_for(pid)
+                    path=str(self.main_path if responsible==self.guest_pid else paths.get(responsible) or '').encode()+bytes(1)
+                    outputs=[(block[1],struct.pack('<Q',responsible)),(block[2],struct.pack('<Q',responsible))] # unique id: this kernel's own number, the pid
+                    if block[3]:
+                        capacity=struct.unpack('<Q',bytes(self.read(block[3],8)))[0];outputs.append((block[3],struct.pack('<Q',len(path))))
+                        if len(path)>capacity:error=34
+                        elif block[4]:outputs.append((block[4],path))
+                    for address,data in outputs:
+                        if not address:continue
+                        if not self.writable_pointer(address,len(data)):error=14
+                        else:self.machine.mem_write(address,data)
                 event.update(policy=policy,call=call,pid=pid,returnValue=error)
                 self.bsd_finish(pc,error,bool(error));return
             # A launched child asking for its own quarantine: it has none, ENOATTR, as libquarantine expects of an unquarantined process. Measured: real iconservicesagent's main takes ENOATTR to mean "start a new one" and exits on anything else, as it did on ENOPOLICY.

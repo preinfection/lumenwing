@@ -112,3 +112,21 @@ class TaskPaths(dict):
     def get(self, pid, default=None):
         try: return self[pid]
         except KeyError: return default
+
+
+def set_responsible(pid, responsible):
+    """Record, for the whole run, that `responsible` answers for `pid` (libquarantine call 181)."""
+    folder = os.environ.get('LUMENWING_PROC_REGISTRY')
+    if not folder: return False
+    path = os.path.join(folder, f'responsible-{pid}')
+    with open(path + '.new', 'w') as stream: stream.write(str(responsible))
+    os.replace(path + '.new', path)
+    return True
+
+
+def responsible_for(pid):
+    """The pid responsible for `pid`: itself until one was recorded."""
+    folder = os.environ.get('LUMENWING_PROC_REGISTRY')
+    try:
+        with open(os.path.join(folder, f'responsible-{pid}')) as stream: return int(stream.read())
+    except (OSError, TypeError, ValueError): return pid
