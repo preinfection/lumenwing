@@ -979,6 +979,22 @@ class MachVM:
             if policy=='Sandbox' and call==2 and os.environ.get('LUMENWING_SANDBOX_UNSANDBOXED'):
                 event.update(policy=policy,call=call,returnValue=0,note='sandbox check passes: no profile')
                 self.bsd_finish(pc,0,False);return
+            # Quarantine call 182: responsibility_get_responsible_audit_token_for_audit_token (real libquarantine 0x1be392748). Argument block, read
+            # there: u64 pid, u64 pid version, u64 out-token pointer (the caller's second argument; real tccd passes a zeroed 32-byte audit token),
+            # u64 pointer to an out u64, u64 the fourth argument. INFERENCE: nothing here records responsibility, so a process is its own responsible
+            # process, as a Mac's is until something sets one; its token is this kernel's own form with that pid and pid version. A pid outside the
+            # run is ESRCH. Measured 2026-11-30: real tccd failed with ENOPOLICY and could not attribute SimulatorTrampoline's request.
+            if policy=='Quarantine' and call==182:
+                block=bytes(self.read(args[2],48));pid,version,out_token,out_word,extra=struct.unpack_from('<5Q',block)
+                pid&=0xffffffff;known=pid==self.guest_pid or pid in getattr(self,'other_task_paths',{})
+                error=0 if known else 3
+                if not error and out_token:
+                    token=list(struct.unpack('<8I',self._audit()));token[5]=pid;token[7]=version&0xffffffff
+                    if not self.writable_pointer(out_token,32):error=14
+                    else:self.machine.mem_write(out_token,struct.pack('<8I',*token))
+                if not error and out_word and self.writable_pointer(out_word,8):self.machine.mem_write(out_word,bytes(8))
+                event.update(policy=policy,call=call,pid=pid,returnValue=error)
+                self.bsd_finish(pc,error,bool(error));return
             # A launched child asking for its own quarantine: it has none, ENOATTR, as libquarantine expects of an unquarantined process. Measured: real iconservicesagent's main takes ENOATTR to mean "start a new one" and exits on anything else, as it did on ENOPOLICY.
             if policy=='Quarantine' and call==84 and os.environ.get('LUMENWING_CHILD_TASK'):
                 event.update(policy=policy,call=call,returnValue=93,note='this process has no quarantine')

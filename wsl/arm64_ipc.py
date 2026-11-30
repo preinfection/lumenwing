@@ -73,12 +73,14 @@ class IPCKernel(ThreadedMachVM):
             if not service:return 4 # mach_port_construct rejects a null service name.
             if service!=0xfffffffe:
                 parent=self.ports.get(service)
+                # A client labels its connection port with a send right to the service it talks to; a daemon its own with its checked-in receive
+                # right (measured 2026-11-30, real tccd both ways: send-only 0x2e03, receive 0x2f03). Either arrives from another task unmarked.
                 # A daemon's own service port, checked in from launchd in another task, arrives here as a plain receive right: launchd's process holds
                 # the checked_in mark. INFERENCE: a receive right this task holds is a service port's when a connection port is made under it; xnu
                 # would refuse a port that is no service port, which this task cannot tell apart here. Measured 2026-11-30: real tccd, launched for
                 # com.apple.tccd.system, made its connection port under its checked-in right.
-                if not parent or (parent['kind']!='service' and not parent.get('checked_in') and parent.get('link') is None and not (parent['kind']=='guest' and parent.get('receive'))): # link: a service whose receive right is in another task.
-                    raise ValueError(f'Connection-port service label is unavailable for {service:#x}')
+                if not parent or (parent['kind']!='service' and not parent.get('checked_in') and parent.get('link') is None and not (parent['kind']=='guest' and (parent.get('receive') or parent.get('send')))): # link: a service whose receive right is in another task.
+                    raise ValueError(f'Connection-port service label is unavailable for {service:#x}: '+(repr({k:(v if isinstance(v,(int,str,bool,type(None))) else type(v).__name__) for k,v in parent.items()})[:400] if parent else 'no such name in this task'))
         result=super().port_construct(task,options,context,pointer)
         if result==0:
             name=struct.unpack('<I',bytes(self.read(pointer,4)))[0]
