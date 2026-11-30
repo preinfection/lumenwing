@@ -662,7 +662,7 @@ class CacheBridge(HostBridge):
         if symtab is None or dysymtab is None: return None
         symoff,nsyms,stroff,strsize=symtab; local_start,local_count,global_start,global_count,*_=dysymtab
         def linkedit(position):
-            vm,span,fileoff,filesize,prot=next(s for s in image.segments if s[2]<=position<s[2]+s[3])
+            vm,span,fileoff,filesize,prot=getattr(image,'linkedit',None) or next(s for s in image.segments if s[2]<=position<s[2]+s[3]) # a cached image's segments lie in several files
             return vm+slide+position-fileoff
         table=linkedit(symoff); pool=linkedit(stroff); best={}
         for first,number,allow_stabs in ((global_start,global_count,True),(local_start,local_count,False)):

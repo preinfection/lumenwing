@@ -5,7 +5,7 @@ general Objective-C/Swift, threads and frameworks are not implemented.
 Unicorn is isolated under /root/macrun-tools/arm64-deps. Unsupported operations
 fail explicitly. This backend is never selected automatically by macrun.
 """
-import argparse, importlib.util, json, os, struct, sys, time
+import argparse, contextlib, importlib.util, json, os, struct, sys, time
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 # Translation cache: opt-in (LUMENWING_TC_CACHE=1). Its Unicorn build carries the same fast-memory patches as unicorn-fast.
@@ -93,6 +93,26 @@ def blocked_context(uc,pager,bridge):
     context['memoryAt']=pointed
     if bridge is not None: context['callbackDepth']=len(bridge.callbacks.frames)
     return context
+
+@contextlib.contextmanager
+def start_slot():
+    """LUMENWING_START_SLOTS=n: at most n tasks of a run link their image at once. Linking waits on no other task, so this cannot deadlock; it keeps a
+    boot that starts dozens of tasks from needing every task's peak memory at the same moment (measured 2026-11-30: 37 at once froze an 8 GB machine)."""
+    count=int(os.environ.get('LUMENWING_START_SLOTS') or 0)
+    if count<1:yield;return
+    import fcntl,tempfile
+    base=os.environ.get('LUMENWING_PROC_REGISTRY') or tempfile.gettempdir()
+    files=[open(f'{base.rstrip("/")}.slot{i}','w') for i in range(count)]
+    try:
+        held=None
+        while held is None:
+            for stream in files:
+                try:fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB);held=stream;break
+                except BlockingIOError:continue
+            if held is None:time.sleep(.05)
+        yield
+    finally:
+        for stream in files:stream.close()
 
 def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host_bridge=False,arguments=None,environment=None,shared_cache=None,unsigned_pac=False,memory_mb=256,guest_heap_mb=None,native_runtime=False,count_blocks=False,instruction_limit=None):
     # Native runtime mode has no per-instruction hook, so far larger budgets are meaningful.
@@ -259,7 +279,8 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         from arm64_dyld import Loader
         loader=Loader(machine,path,library_root or path.parent,total,bridge,cache)
         loader.initializer_arguments=(len(argv),argv_pointer,environment_pointer,apple_pointer,0)
-        loader.initialize(); result['libraries']=loader.library_paths
+        with start_slot():loader.initialize()
+        result['libraries']=loader.library_paths
         from arm64_ipc import IPCKernel as MachVM # Mach VM plus guest threads (bsdthread, ulock, psynch, semaphores)
         reserved_cache=[-1,None]
         def reserved_vm():

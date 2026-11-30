@@ -457,13 +457,14 @@ class CachedImage:
         header=cache.read(address,32); count,length=struct.unpack_from('<II',header,16)
         if length>1024*1024: raise ValueError('Cached Mach-O commands exceed budget')
         commands=cache.read(address+32,length); self.info=audit.thin(io.BytesIO(header+commands),0,32+length)
-        self.segments=[]; self.sections=[]; self.reexport_ordinals=[]; self.routines=0; export_info=None; ordinal=0; offset=0
+        self.segments=[]; self.sections=[]; self.reexport_ordinals=[]; self.routines=0; export_info=None; linkedit=None; ordinal=0; offset=0
         for _ in range(count):
             command,size=struct.unpack_from('<II',commands,offset)
             if command==0x19:
                 vm,span,file_offset,file_size,maxprot,prot,sections=struct.unpack_from('<QQQQIII',commands,offset+24)
                 if size<72+sections*80: raise ValueError('Truncated cached Mach-O sections')
                 self.segments.append((vm,span,file_offset,file_size,prot))
+                if commands[offset+8:offset+24].split(b'\x00',1)[0]==b'__LINKEDIT': linkedit=self.segments[-1]
                 for index in range(sections):
                     section=offset+72+index*80
                     label=commands[section:section+16].split(b'\0',1)[0].decode('ascii')
@@ -476,10 +477,12 @@ class CachedImage:
             elif command in (0x22,0x80000022) and export_info is None: export_info=struct.unpack_from('<II',commands,offset+40)
             elif command==0x1a: self.routines=struct.unpack_from('<Q',commands,offset+8)[0]
             offset+=size
-        self.export_trie=None; self._flat_exports=None
+        self.linkedit=linkedit; self.export_trie=None; self._flat_exports=None
         if export_info and export_info[1]:
             file_offset,size=export_info
-            segment=next((s for s in self.segments if s[2]<=file_offset and file_offset+size<=s[2]+s[3]),None)
+            # Segments of one image lie in different files of a split cache, so their file offsets overlap: the trie is __LINKEDIT's. Found 2026-11-30:
+            # the iOS 27.2 simulator cache's SiriInstrumentation, whose trie was read out of another segment.
+            segment=linkedit if linkedit is not None and linkedit[2]<=file_offset and file_offset+size<=linkedit[2]+linkedit[3] else None
             if segment is None: raise ValueError('Cached export trie is outside its file segments')
             data=cache.read(segment[0]+file_offset-segment[2],size)
             self.export_trie=ExportTrie(data,address)

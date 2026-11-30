@@ -721,7 +721,7 @@ class Loader:
             command,length=struct.unpack_from('<II',commands,offset)
             if command==self.LC_LAZY_LOAD_DYLIB_INFO:
                 dataoff,datasize=struct.unpack_from('<II',commands,offset+8)
-                vm,span,fileoff,filesize,prot=next(s for s in image.segments if s[2]<=dataoff and dataoff+datasize<=s[2]+s[3])
+                vm,span,fileoff,filesize,prot=getattr(image,'linkedit',None) or next(s for s in image.segments if s[2]<=dataoff and dataoff+datasize<=s[2]+s[3]) # a cached image's segments lie in several files
                 blob=read(vm+image.slide+dataoff-fileoff,datasize)
                 path,flag,flags,pointer_format,chain,symbols,table=struct.unpack_from('<IIHHIII',blob)
                 entries.append(dict(path=blob[path:].split(b'\0',1)[0].decode('utf8'),flag=base+flag,weak=bool(flags&1),prebound=bool(flags&2),format=pointer_format,chain=base+chain,
