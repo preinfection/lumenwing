@@ -210,6 +210,21 @@ class Launchd:
             import uuid as _uuid
             handle=UUID(_uuid.uuid5(_uuid.NAMESPACE_OID,'macrun-job-'+request['label']).bytes)
             return self.success({'error':0,'job-handle':handle})
+        if message['id']==0x40000064:
+            # Routine 100, the legacy launch_msg path, read from real libxpc __launch_msg2 0x184b87efc: {handle 0, type 2, request <launch_msg dictionary>}.
+            # Its helper (_launch_msg+0x10c) returns the reply's "response", or, when the reply carries an error, that error as a uint64 object, which
+            # SMJobCopyDictionary takes as "no job". First measured 2026-11-29: real CoreSimulatorService asking GetJob for
+            # com.apple.CoreSimulator.SimDevice.<UUID> of a device it has just created and not booted. No job with that label exists here: ESRCH (3).
+            ool=[d for d in message['descriptors'] if d.get('kind')=='ool']
+            request=decode_dictionary(bytes(ool[0]['data']) if ool and not message['body'] else bytes(message['body']),[d for d in message['descriptors'] if d.get('kind')!='ool'])
+            inner=request.get('request')
+            if set(request)!={'handle','type','request'} or not isinstance(inner,dict) or set(inner)!={'GetJob'}:
+                raise ValueError(f'Launchd routine 100 request is not the measured GetJob shape: {request}')
+            label=inner['GetJob']
+            if label in self.__dict__.get('launched_services',{}) or label in self.services:
+                raise ValueError(f'GetJob of a job this launchd runs ({label!r}) is not implemented')
+            self.kernel.record(dict(kind='bootstrap',action='GetJob of an unknown job',label=label))
+            return dict(id=0x20000000,body=encode_dictionary({'error':3}))
         if message['id'] not in (0x400000cc,0x400000cf,0x40000324,0x4000012d,0x40000322,0x40000320,0x40000323,0x400002c8,0x400000ce,0x4000032c,0x4000032b,0x400002cc) and not (message['id'] in (0x40000325,0x400002ce) and self.kernel.__dict__.get('task_world') is not None):
             import arm64_scout
             # Routine 203 (keys handle, type 7, port, domain-port; no name) first seen 2026-11-19 in r99, the first Xcode run with
