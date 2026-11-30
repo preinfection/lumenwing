@@ -1914,6 +1914,10 @@ class MachVM:
         if os.environ.get('LUMENWING_INPUT_DIR'):
             from arm64_window_input import poll_input
             started=time.monotonic_ns();poll_input(self);timed('input',started)
+        elif os.environ.get('LUMENWING_CHILD_WATCH') and time.monotonic()>=getattr(self,'child_watch_next',0):
+            # A child task has no input folder; its guest watch is polled here, at most once a second, into its own live folder.
+            self.child_watch_next=time.monotonic()+1
+            import arm64_guest_watch;arm64_guest_watch.poll(self,os.path.join(os.environ['LUMENWING_CHILD_WATCH'],'input'))
         if os.environ.get('LUMENWING_NATIVE_CAPTURE_REQUEST') or os.environ.get('LUMENWING_LIVE_DIR'):
             # Explicit route C developer request only. All rendering remains in
             # Apple AppKit/CoreGraphics; no Apple instruction bytes are changed.

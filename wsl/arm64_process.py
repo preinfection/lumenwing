@@ -49,11 +49,18 @@ def child_environment(pid):
     and fork checkpoints of itself. It keeps its own live folder under the parent's, so its stops and reports can be read."""
     os.environ['LUMENWING_CHILD_TASK']='1'
     os.environ['LUMENWING_WRITABLE_ROOT_SHARED']='1' # One filesystem, as on a real system: what a helper records, its client must see. Only the first task of a run starts a fresh home.
+    inbox=os.environ.get('LUMENWING_INPUT_DIR')
+    watched=bool(inbox) and os.path.exists(os.path.join(os.path.dirname(inbox.rstrip('/')),'watch-on'))
     for key in ('LUMENWING_INPUT_DIR','LUMENWING_CHECKPOINT','LUMENWING_CA_VIEW_DIR','LUMENWING_CA_CAPTURE_DIR','LUMENWING_PROGRESS','LUMENWING_NATIVE_CAPTURE_REQUEST'):os.environ.pop(key,None)
     if os.environ.get('LUMENWING_CHILD_PROGRESS')=='1':os.environ['LUMENWING_PROGRESS']='1'
     live=os.environ.get('LUMENWING_LIVE_DIR')
     if live:
         folder=os.path.join(live,f'child-{pid}');os.makedirs(folder,exist_ok=True);os.environ['LUMENWING_LIVE_DIR']=folder
+        if watched:
+            # The parent run watches its guest (watch-on): the child keeps its own guest watch, written to its own live folder, so a launched
+            # service's os_log, exceptions and XPC names can be read apart from its parent's.
+            open(os.path.join(folder,'watch-on'),'w').close();os.environ['LUMENWING_CHILD_WATCH']=folder
+    else:os.environ.pop('LUMENWING_CHILD_WATCH',None)
 
 class ProcessSupport:
     """One virtual process, retaining descriptors/PID across successful execs."""

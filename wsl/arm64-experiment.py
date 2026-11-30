@@ -16,7 +16,7 @@ if os.environ.get('LUMENWING_TC_CACHE')=='1':
     import arm64_translation_cache; arm64_translation_cache.prepare_environment()
 sys.path.insert(0,'/root/macrun-tools/arm64-deps')
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_INTR, UC_PROT_ALL, UcError
-from unicorn.arm64_const import UC_ARM64_REG_PC,UC_ARM64_REG_SP,UC_ARM64_REG_LR,UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_X3,UC_ARM64_REG_X16,UC_ARM64_REG_NZCV,UC_CPU_ARM64_MAX
+from unicorn.arm64_const import UC_ARM64_REG_PC,UC_ARM64_REG_SP,UC_ARM64_REG_LR,UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_X3,UC_ARM64_REG_X4,UC_ARM64_REG_X16,UC_ARM64_REG_NZCV,UC_CPU_ARM64_MAX
 
 if str(HERE) not in sys.path: sys.path.insert(0,str(HERE))
 import arm64_cython; arm64_cython.activate()  # opt-in compiled kernel modules (LUMENWING_CYTHON_DIR)
