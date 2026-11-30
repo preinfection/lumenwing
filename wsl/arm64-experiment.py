@@ -284,8 +284,9 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
                 # private/var/root/Library/Containers: real FinderKit asks for it (r75), and a real Mac's home has it, made there by containermanagerd, which does not run here. Empty.
                 # private/var/root/Library/Preferences(/ByHost): a real account has them from its creation. Without them every preference write of
                 # real Xcode was refused ("No write access to parent directory", 52 rejected writes in the 2026-11-29 project run) until something
-                # happened to create the folder late.
-                for name in ('Library/Preferences','private/var/root','private/var/root/Library/Containers','private/var/root/Library/Preferences/ByHost','private/tmp','private/var/tmp','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0'):os.makedirs(os.path.join(real,name),exist_ok=True)
+                # happened to create the folder late. Library/Developer/CoreSimulator: the writable copy of a folder Xcode's system resources already have,
+                # so real simdiskimaged can create its Images folder in it (it stops otherwise).
+                for name in ('Library/Preferences','Library/Developer/CoreSimulator','private/var/root','private/var/root/Library/Containers','private/var/root/Library/Preferences/ByHost','private/tmp','private/var/tmp','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C','private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0'):os.makedirs(os.path.join(real,name),exist_ok=True)
                 if not os.environ.get('LUMENWING_WRITABLE_ROOT_SHARED'):os.symlink('private/var',os.path.join(real,'var'));os.symlink('private/tmp',os.path.join(real,'tmp')) # A child uses its parent's.
                 kernel.writable_root=real;roots=[real,*roots];result['writableRoot']=real
             kernel.file_roots=([Path(r) for r in roots],apps[-1] if apps else None) # Same outermost bundle as the Loader.
@@ -432,6 +433,16 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             defer(sliced(lambda:kernel.time_trap(number,address)),retry_safe=True);return
         if number==1:
             result['exitCode']=uc.reg_read(UC_ARM64_REG_X0)&255; uc.emu_stop(); return
+        if number==521:
+            # abort_with_payload(namespace, code, payload, payload_size, reason_string, flags), xnu kern_exit.c: the process ends with an OS reason. As for abort()
+            # below, the run stops with the guest's own reason (namespace 18 is OS_REASON_LIBXPC), read from guest memory; nothing is synthesized.
+            ns,code,payload,size,reason=(uc.reg_read(r) for r in (UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_X3,UC_ARM64_REG_X4))
+            text=''
+            if reason:
+                try:text=bytes(uc.mem_read(reason,512)).split(b'\0')[0].decode('utf8','replace')
+                except Exception as problem:text=f'(reason string unreadable: {problem!r})'
+            result['guestAbort']=[dict(namespace=ns,code=code,payload_size=size,message=text)]+crash_messages()
+            raise ValueError(f'Guest called abort_with_payload: namespace {ns} code {code:#x}: {text[:900]}')
         if number==328 and uc.reg_read(UC_ARM64_REG_X1)&0xffffffff==6 and bridge is not None and native_runtime:
             # __pthread_kill(thread, SIGABRT): abort() ending the process, with the guest's own reason. Other signals still stop as unsupported.
             result['guestAbort']=crash_messages()
