@@ -42,25 +42,37 @@ def decode_dictionary(blob,descriptors=()):
     if len(blob)<20 or struct.unpack_from('<III',blob)!=(MAGIC,5,0xf000):
         raise ValueError('Bootstrap message is not a measured XPC-v5 dictionary')
     ports=iter(descriptors)
+    def value(key,kind,cursor):
+        if kind in (0x3000,0x4000):return struct.unpack_from('<q' if kind==0x3000 else '<Q',blob,cursor)[0],cursor+8
+        if kind==0x2000:return bool(struct.unpack_from('<I',blob,cursor)[0]),cursor+4
+        if kind==0xa000:return blob[cursor:cursor+16].hex(),cursor+16
+        if kind==0x9000:
+            size=struct.unpack_from('<I',blob,cursor)[0];cursor+=4;return blob[cursor:cursor+size].rstrip(bytes(1)).decode(),cursor+((size+3)&~3)
+        if kind==0x8000: # data: u32 size, the bytes, padded to 4 (as strings). First in a job submission's dictionary, 2026-11-30.
+            size=struct.unpack_from('<I',blob,cursor)[0];cursor+=4;return blob[cursor:cursor+size],cursor+((size+3)&~3)
+        if kind in (0xd000,0x15000,0x12000):return next(ports)['name'],cursor
+        if kind==0x1000:return None,cursor
+        if kind==0xf000:return dictionary(cursor) # Nested dictionary, measured in routine 802 (paths, environment).
+        if kind==0xe000:return array(cursor)      # Array, as encode_value writes it: a dictionary's layout without keys. Measured 2026-11-30: ProgramArguments.
+        raise ValueError(f'Bootstrap dictionary field {key!r}, type{kind:#x} is not implemented')
+    def bounds(cursor):
+        length,count=struct.unpack_from('<II',blob,cursor);end_at=cursor+4+length
+        # Each entry takes at least 4 bytes (a type word), which bounds the count by the length.
+        if end_at>len(blob) or count*4>length:raise ValueError(f'Malformed bootstrap container bounds: offset {cursor}, length {length}, count {count}, message {len(blob)} bytes')
+        return count,end_at,cursor+8
+    def array(cursor):
+        count,end_at,cursor=bounds(cursor);result=[]
+        for index in range(count):
+            kind=struct.unpack_from('<I',blob,cursor)[0];item,cursor=value(f'[{index}]',kind,cursor+4);result.append(item)
+        if cursor>end_at:raise ValueError('Bootstrap array overruns its stated length')
+        return result,cursor
     def dictionary(cursor):
         # Dictionary payload as measured: u32 byte length (from the count), u32 count, then key/value pairs.
-        length,count=struct.unpack_from('<II',blob,cursor);end_at=cursor+4+length;cursor+=8;result={}
-        # Each entry takes at least 8 bytes (a 4-byte-padded key and a type word), which bounds the count by the length.
-        if end_at>len(blob) or count*8>length:raise ValueError(f'Malformed bootstrap dictionary bounds: offset {cursor-8}, length {length}, count {count}, message {len(blob)} bytes')
+        count,end_at,cursor=bounds(cursor);result={}
         for _ in range(count):
             end=blob.index(0,cursor);key=blob[cursor:end].decode();cursor=(end+4)&~3
-            kind=struct.unpack_from('<I',blob,cursor)[0];cursor+=4
-            if kind in (0x3000,0x4000):value=struct.unpack_from('<q' if kind==0x3000 else '<Q',blob,cursor)[0];cursor+=8
-            elif kind==0x2000:value=bool(struct.unpack_from('<I',blob,cursor)[0]);cursor+=4
-            elif kind==0xa000:value=blob[cursor:cursor+16].hex();cursor+=16
-            elif kind==0x9000:
-                size=struct.unpack_from('<I',blob,cursor)[0];cursor+=4;value=blob[cursor:cursor+size].rstrip(b'\0').decode();cursor+=(size+3)&~3
-            elif kind in (0xd000,0x15000,0x12000):value=next(ports)['name']
-            elif kind==0x1000:value=None
-            elif kind==0xf000:value,cursor=dictionary(cursor) # Nested dictionary, measured in routine 802 (paths, environment).
-            else:raise ValueError(f'Bootstrap dictionary field {key!r}, type{kind:#x} is not implemented')
-            result[key]=value
-        if cursor>end_at:raise ValueError(f'Bootstrap dictionary at {end_at-length-4} overruns its stated length {length}')
+            kind=struct.unpack_from('<I',blob,cursor)[0];result[key],cursor=value(key,kind,cursor+4)
+        if cursor>end_at:raise ValueError(f'Bootstrap dictionary at {end_at} overruns its stated length')
         return result,cursor
     return dictionary(12)[0]
 # Every .xpc bundle in the 27.2 OS image under /System/Library and /usr/lib, with its CFBundleIdentifier (measured; see the
@@ -92,7 +104,7 @@ def services_on_disk(path):
     import glob,plistlib
     parts=path.split('/');bundle=None
     for index,part in enumerate(parts[:-1]):
-        if '.' in part and part.rsplit('.',1)[-1] in ('framework','bundle','app','menu','xpc','ideplugin','xcplugin','dvtplugin','plugin','appex'):bundle='/'.join(parts[:index+1])
+        if '.' in part and part.rsplit('.',1)[-1] in ('framework','bundle','app','menu','xpc','ideplugin','xcplugin','dvtplugin','plugin','appex','simdeviceio'):bundle='/'.join(parts[:index+1])
     if bundle is None:return []
     found=[]
     for folder in (bundle+'/XPCServices',bundle+'/Contents/XPCServices',*sorted(glob.glob(glob.escape(bundle)+'/Versions/*/XPCServices'))):
@@ -218,6 +230,13 @@ class Launchd:
             ool=[d for d in message['descriptors'] if d.get('kind')=='ool']
             request=decode_dictionary(bytes(ool[0]['data']) if ool and not message['body'] else bytes(message['body']),[d for d in message['descriptors'] if d.get('kind')!='ool'])
             inner=request.get('request')
+            if set(request)=={'handle','type','request'} and isinstance(inner,dict) and set(inner)=={'SubmitJob'} and isinstance(inner['SubmitJob'],dict):
+                # Read from libxpc's reply helper (_launch_msg+0x10c, 0x184b7f89c): a reply with an error becomes that error as a uint64 object; one
+                # without "response" becomes error 118. So success carries "response". INFERENCE: 0 as a uint64, the same kind of object an error is.
+                from arm64_service_launch import submit_job
+                submit_job(self,inner['SubmitJob'])
+                self.kernel.record(dict(kind='bootstrap',action='SubmitJob',label=inner['SubmitJob'].get('Label')))
+                return self.success({'error':0,'response':UInt(0)})
             if set(request)!={'handle','type','request'} or not isinstance(inner,dict) or set(inner)!={'GetJob'}:
                 raise ValueError(f'Launchd routine 100 request is not the measured GetJob shape: {request}')
             label=inner['GetJob']

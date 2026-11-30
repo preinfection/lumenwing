@@ -90,6 +90,31 @@ def launch_daemon(launchd,name):
     return port
 
 
+def submit_job(launchd,job):
+    """launchd SubmitJob (legacy launch_msg, routine 100): a job a real client hands launchd, as real CoreSimulatorService does to boot a device
+    (measured 2026-11-30: Label com.apple.CoreSimulator.SimDevice.<UUID>, Program simulator-trampoline, ProgramArguments ending in the runtime's
+    launchd_sim and the device's launchd_bootstrap.plist, one MachService of the label's name). Started at once, as LaunchOnlyOnce with no
+    keep-alive conditions; each MachService is held for the job to check in to, as for a daemon. Only with child tasks enabled."""
+    k=launchd.kernel
+    process=_CURRENT_PROCESS.get()
+    if process is None or not process.spawn_children:raise ValueError(f"SubmitJob {job.get('Label')!r} needs child tasks (LUMENWING_SPAWN_CHILDREN=1)")
+    label=job['Label'];names=list(job.get('MachServices',{})) or [label]
+    arguments=list(job.get('ProgramArguments') or [job['Program']])
+    guest=job.get('Program') or arguments[0]
+    host=k.host_path(guest)
+    if host is None or not os.path.isfile(host):raise ValueError(f'SubmitJob {label}: no executable at {guest}')
+    known=launchd.__dict__.setdefault('launched_services',{})
+    if any(name in known for name in names):raise ValueError(f'SubmitJob {label}: a job already holds one of {names}')
+    launchd.__dict__.setdefault('submitted_jobs',{})[label]=dict(job=job,names=names)
+    for other in names[1:]:
+        port=k.new_port('guest',receive=True,send=True,checked_in=True);k._port(port)
+        known[other]=dict(port=port,path=guest,checked_in=False,xpcservice={});launchd.services[other]=port
+    port=start(launchd,names[0],guest,host,tuple(arguments),dict(job.get('EnvironmentVariables',{})),{})
+    for other in names[1:]:known[other]['pid']=known[names[0]].get('pid')
+    launchd.submitted_jobs[label]['pid']=known[names[0]].get('pid')
+    return port
+
+
 def launch(launchd,name,service):
     """The port a client gets for this service, or None if it cannot be launched here."""
     k=launchd.kernel

@@ -53,6 +53,9 @@ def child_environment(pid):
     watched=bool(inbox) and os.path.exists(os.path.join(os.path.dirname(inbox.rstrip('/')),'watch-on'))
     for key in ('LUMENWING_INPUT_DIR','LUMENWING_CHECKPOINT','LUMENWING_CA_VIEW_DIR','LUMENWING_CA_CAPTURE_DIR','LUMENWING_PROGRESS','LUMENWING_NATIVE_CAPTURE_REQUEST'):os.environ.pop(key,None)
     if os.environ.get('LUMENWING_CHILD_PROGRESS')=='1':os.environ['LUMENWING_PROGRESS']='1'
+    if os.environ.get('LUMENWING_SCOUT'):
+        # Scouting: each task keeps its own list beside the run's, <file>.child-<pid>, so a child's gaps are not written over by its parent's.
+        os.environ['LUMENWING_SCOUT']=os.environ['LUMENWING_SCOUT'].split('.child-')[0]+f'.child-{pid}'
     live=os.environ.get('LUMENWING_LIVE_DIR')
     if live:
         folder=os.path.join(live,f'child-{pid}');os.makedirs(folder,exist_ok=True);os.environ['LUMENWING_LIVE_DIR']=folder

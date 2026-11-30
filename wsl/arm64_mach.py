@@ -2017,6 +2017,14 @@ class MachVM:
             if flavor==12: # HOST_PREFERRED_USER_ARCH, SDK host_info.h: {cpu_type, cpu_subtype}. Measured asker: real trustd. arm64e is what this cache's system code is, and the slice chosen for a real daemon.
                 if count<2:return False,ndr+struct.pack('<i',5)
                 return False,ndr+struct.pack('<ii2i',0,2,0x100000c,2)
+            if flavor==1: # HOST_BASIC_INFO, from memory of SDK host_info.h: max_cpus, avail_cpus, memory_size (natural_t, capped at 2 GiB as xnu does),
+                # cpu_type, cpu_subtype, cpu_threadtype, physical_cpu, physical_cpu_max, logical_cpu, logical_cpu_max, then u64 max_mem: 12 words.
+                # The same answers as hw.ncpu (one emulated CPU), host_info 12 (arm64e) and hw.memsize. Asked 2026-11-30 by a real CoreSimulator helper booting a device.
+                if count<1:return False,ndr+struct.pack('<i',5)
+                memory=os.sysconf('SC_PAGE_SIZE')*os.sysconf('SC_PHYS_PAGES')
+                words=struct.unpack('<12I',struct.pack('<iiIiiiiiiiQ',1,1,min(memory,0x80000000),0x100000c,2,0,1,1,1,1,memory))
+                count=min(count,12)
+                return False,ndr+struct.pack(f'<ii{count}I',0,count,*words[:count])
             if flavor!=5:raise ValueError(f'host_info flavor {flavor} is not implemented; no reply was synthesized')
             if count<8:return False,ndr+struct.pack('<i',5) # KERN_FAILURE
             # HOST_PRIORITY_INFO: kernel, system, server, user, depress, idle, minimum, maximum.
