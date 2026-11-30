@@ -187,7 +187,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
     stack=0x7000000000; stack_size=2*1024*1024; sentinel=0x7fff00000000
     machine.mem_map(stack,stack_size); machine.mem_map(sentinel,PAGE)
     machine.reg_write(UC_ARM64_REG_SP,stack+stack_size-16); machine.reg_write(UC_ARM64_REG_LR,sentinel)
-    if arguments is None and os.environ.get('LUMENWING_GUEST_ARGS'):arguments=os.environ['LUMENWING_GUEST_ARGS'].split() # Opt-in: launch arguments for the main image, such as -Key value settings. A child's come from its own spawn.
+    if arguments is None and os.environ.get('LUMENWING_GUEST_ARGS'):import shlex;arguments=shlex.split(os.environ['LUMENWING_GUEST_ARGS']) # shell quoting, so an argument may hold spaces (simctl boot "iPhone 17") # Opt-in: launch arguments for the main image, such as -Key value settings. A child's come from its own spawn.
     argv=[current_argv0(str(path)),*(arguments or [])]; argument_pointers=[]; position=stack
     if len(argv)>4096: raise ValueError('Argument count exceeds budget')
     for argument in argv:

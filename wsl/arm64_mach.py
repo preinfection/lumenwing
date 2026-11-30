@@ -268,7 +268,7 @@ class MachVM:
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
     BSD_SYSCALLS=frozenset((60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
-    BSD_SYSCALLS=BSD_SYSCALLS|{545}
+    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -499,6 +499,15 @@ class MachVM:
         table['hw.cpufamily']=((6,0x10040),struct.pack('<I',0))
         # One emulated CPU, so one package, as hw.ncpu above. Measured asker: real ASI_NumberOfCPUs, from real DVTLocalComputerLocator, r70.
         table['hw.packages']=((6,0x10041),struct.pack('<i',1))
+        # Process limits. MIBs from memory of xnu sys/sysctl.h (KERN_MAXPROC 6, KERN_MAXPROCPERUID 30). The values are this stand-in kernel's own
+        # limits, chosen generous and not measured from a Mac; nothing here enforces them. Asked 2026-11-30 by real CoreSimulatorService booting a device.
+        table['kern.maxproc']=((1,6),struct.pack('<i',8000))
+        table['kern.maxprocperuid']=((1,30),struct.pack('<i',5333))
+        table['kern.maxfiles']=((1,7),struct.pack('<i',245760))        # KERN_MAXFILES; also this kernel's own generous choice
+        table['kern.maxfilesperproc']=((1,29),struct.pack('<i',122880)) # KERN_MAXFILESPERPROC
+        # kern.num_files, open files system-wide: name only, so a dynamic OID of this kernel's own. The files this process has open, the only
+        # ones this kernel sees; counted at each call.
+        table['kern.num_files']=((1,0x10050),struct.pack('<i',len(self.files)))
         table['kern.hostid']=((1,11),struct.pack('<i',0)) # KERN_HOSTID: 0 until someone sets it, from memory of xnu. Measured asker: real libbsm audit_set_terminal_host, as real authd reads its client's audit token.
         table['security.mac.amfi.qa_root_certs_allowed']=((1,0x10005),struct.pack('<i',0))
         table['security.mac.lockdown_mode_state']=((1,0x10041),struct.pack('<i',0)) # Lockdown Mode is off: true of this system. Measured asker: real code under real NSSavePanel, save-panel-probe.py. Type int: inferred. The OID is this kernel's own.
@@ -1561,6 +1570,22 @@ class MachVM:
                 else:os.unlink(target)
             except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
             return 0,0
+        if number in (57,474): # symlink(target,path), symlinkat(target,fd,path) (474 in xnu syscalls.master; 465 is renameat): xnu vfs_syscalls.c. First asked 2026-11-30 by real CoreSimulatorService booting a device.
+            # The link text is stored as given; an absolute one is read later as the guest's /, as a Mac's is (absolute_link_target).
+            link=self.c_string(args[0]);path=self.c_string(args[2] if number==474 else args[1])
+            if number==474:
+                path,error=self.at_path(args[1]&0xffffffff,path)
+                if error:return 0,error
+            event.update(path=path,link=link)
+            if not path.startswith('/'):raise ValueError(f'symlink at relative path {path!r} is not implemented')
+            if self.host_path(path) is not None or self.link_at(path) is not None:return 0,17 # EEXIST
+            parent=self.host_path(os.path.dirname(path.rstrip('/')) or '/')
+            if parent is None:return 0,2 # ENOENT
+            if not os.path.isdir(parent):return 0,20 # ENOTDIR
+            target=self.writable_host(path)
+            if target is None:return 0,30 # EROFS
+            try:os.symlink(link,target);return 0,0
+            except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
         if number in (136,292,475): # mkdir(path,mode), mkdir_extended(path,uid,gid,mode,xsecurity), mkdirat(fd,path,mode).
             path=self.c_string(args[1] if number==475 else args[0])
             if number==475:
