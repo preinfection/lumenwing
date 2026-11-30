@@ -394,4 +394,7 @@ class Launchd:
         self.services.update({key:self.windowserver.port for key in ('com.apple.windowserver.active','com.apple.windowserver')})
         from arm64_launchservices import LaunchServices # Claude 3: XPC peer stand-in; requests stop by name until derived.
         self.launchservices=LaunchServices(self.kernel);self.services[LaunchServices.LABEL]=self.launchservices.port
+        if os.environ.get('LUMENWING_DISKARBITRATION')=='1': # Opt-in: a DiskArbitration server with no disks (arm64_diskarbitration). Real simdiskimaged stops without one.
+            from arm64_diskarbitration import DiskArbitration
+            self.diskarbitration=DiskArbitration(self.kernel);self.services[DiskArbitration.LABEL]=self.diskarbitration.port
         return name
