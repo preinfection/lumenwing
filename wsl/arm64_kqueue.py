@@ -20,6 +20,7 @@ EV_DISPATCH2 = EV_DISPATCH | EV_UDATA_SPECIFIC
 EVFILT_MACHPORT, EVFILT_USER, EVFILT_MEMORYSTATUS, EVFILT_WORKLOOP, EVFILT_SYSCOUNT = -8, -10, -14, -17, 18
 EVFILT_TIMER = -7
 EVFILT_PROC = -5
+EVFILT_VNODE = -4
 NOTE_EXIT, NOTE_EXITSTATUS = 0x80000000, 0x04000000 # xnu sys/event.h
 # xnu sys/event.h EVFILT_TIMER fflags.
 NOTE_SECONDS, NOTE_USECONDS, NOTE_NSECONDS, NOTE_ABSOLUTE, NOTE_MACHTIME = 0x1, 0x2, 0x4, 0x8, 0x100
@@ -469,7 +470,7 @@ class KQueue:
         process=self.kernel.__dict__.get('process_support')
         if kind==EVFILT_PROC and (process is None or kev[5]&~(NOTE_EXIT|NOTE_EXITSTATUS)):
             raise ValueError(f'kqueue EVFILT_PROC (ident {ident:#x}, fflags {kev[5]:#x}) is not implemented beyond a child task and exit')
-        if kind not in (EVFILT_USER, EVFILT_MEMORYSTATUS, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_PROC, -6):
+        if kind not in (EVFILT_USER, EVFILT_MEMORYSTATUS, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_PROC, -6, EVFILT_VNODE):
             raise ValueError(f'kqueue filter EVFILT_{FILTERS.get(kind, kind)} (ident {ident:#x}, flags {flags:#x}) is not implemented')
         key = self.key(ident, kind, flags, kev[4]); kn = self.knotes.get(key)
         if kn is None and not flags & EV_ADD: return fail(ENOENT)
@@ -487,6 +488,11 @@ class KQueue:
                 ended=process.child_exit_status(ident)
                 if ended is False:return fail(3)
                 kn.sdata=ended or 0;result=ended is not None
+            elif kind==EVFILT_VNODE: # filt_vnodeattach: an open descriptor (EBADF otherwise), interest in sfflags. Measured asker 2026-11-29: real Xcode once
+                # CoreSimulator reached its service. INFERENCE, kept honest: changes made on the host or by another emulated process are not watched here,
+                # so the knote never fires; changes this process makes itself are not reported either.
+                if ident not in getattr(self.kernel,'files',{}):return fail(9)
+                kn.sdata=0;result=False
             elif kind==-6: # filt_sigattach: interest only; no signal was posted.
                 if not 1<=ident<32:return fail(EINVAL)
                 kn.flags|=EV_CLEAR;kn.sdata=0;result=False
@@ -513,6 +519,11 @@ class KQueue:
             if not kn.flags & EV_UDATA_SPECIFIC: kn.udata = kev[4]
             if flags & EV_DISABLE: kn.disabled = True
             result = self.machport_ready(kn.ident)
+        elif kind == EVFILT_VNODE:  # filt_vnodetouch: new interest; still nothing to report
+            kn.sfflags = kev[5]
+            if not kn.flags & EV_UDATA_SPECIFIC: kn.udata = kev[4]
+            if flags & EV_DISABLE: kn.disabled = True
+            result = False
         elif kind in (-6,EVFILT_PROC):
             if flags&EV_DISABLE:kn.disabled=True
             result=kn.active

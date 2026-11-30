@@ -173,6 +173,21 @@ class Launchd:
                 with open(os.environ['LUMENWING_LAUNCHD_LOG'],'a') as log:
                     log.write(_json.dumps(dict(at=round(__import__('time').time(),3),pid=os.getpid(),id=hex(message['id']),request=decoded,bytes=len(raw)),default=lambda v:v.hex() if isinstance(v,(bytes,bytearray)) else repr(v))+'\n')
             except Exception:pass
+        if message['id']==0x400003ed:
+            # Routine 1005, measured 2026-11-29 from real CoreSimulator ("Could not kickstart simdiskimaged" is its failure text): {type 1, handle 0, label}.
+            # INFERENCE from that text and the shape: kickstart a system-domain job by label. A daemon on the launch list whose real (or reconstructed)
+            # plist claims the label as a Mach name is started now, as a lookup would; anything else is ESRCH (3), no such job. Only the error is answered.
+            body_ool=[d for d in message['descriptors'] if d.get('kind')=='ool']
+            request=decode_dictionary(bytes(body_ool[0]['data']) if body_ool and not message['body'] else bytes(message['body']),[d for d in message['descriptors'] if d.get('kind')!='ool'])
+            if set(request)!={'handle','type','label'} or request['type']!=1 or request['handle']!=0:raise ValueError(f'Launchd routine 1005 differs from the measured shape: {request}')
+            launched=None
+            if self.kernel.__dict__.get('task_world') is not None:
+                try:
+                    from arm64_service_launch import launch_daemon
+                    launched=launch_daemon(self,request['label'])
+                except ImportError:launched=None
+            self.kernel.record(dict(kind='bootstrap',action='kickstart',label=request['label'],started=launched is not None))
+            return self.success({'error':0}) if launched is not None else dict(id=0x20000000,body=encode_dictionary({'error':3}))
         if message['id'] not in (0x400000cc,0x400000cf,0x40000324,0x4000012d,0x40000322,0x40000320,0x40000323,0x400002c8,0x400000ce,0x4000032c,0x4000032b,0x400002cc) and not (message['id'] in (0x40000325,0x400002ce) and self.kernel.__dict__.get('task_world') is not None):
             import arm64_scout
             # Routine 203 (keys handle, type 7, port, domain-port; no name) first seen 2026-11-19 in r99, the first Xcode run with

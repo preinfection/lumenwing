@@ -537,7 +537,7 @@ class MachVM:
         self.machine.mem_write(old,value[:capacity])
         return 12 if capacity<len(value) else 0 # ENOMEM: truncated copy, as BSD sysctl reports it.
     # Where a real Mac lets a root process write that real Xcode has been measured asking for (r39). Everything else in the view stays read-only.
-    WRITABLE_PREFIXES=('/private/var/root','/private/tmp','/private/var/tmp','/private/var/folders','/Library/Preferences','/Library/Caches') # Preferences: real DVTLicenseAgreement atomic save. Caches: original iconservicesd's store, redirected into this run's own writable home.
+    WRITABLE_PREFIXES=('/private/var/root','/private/tmp','/private/var/tmp','/private/var/folders','/Library/Preferences','/Library/Caches','/Library/Developer/CoreSimulator') # Preferences: real DVTLicenseAgreement atomic save. Caches: original iconservicesd's store, redirected into this run's own writable home. CoreSimulator: real simdiskimaged creates /Library/Developer/CoreSimulator/Images for runtime disk images and stops when it cannot (2026-11-29); root may write there on a Mac.
     DARWIN_ERRNO={39:66,40:62,36:63} # Linux ENOTEMPTY, ELOOP and ENAMETOOLONG; the others used here have the same numbers.
     def writable_host(self,path):
         """The host path of a guest path inside the opt-in writable home (LUMENWING_WRITABLE_ROOT), else None. /var and /tmp are links on a Mac, so they count; .. cannot climb out."""
