@@ -459,6 +459,16 @@ class KQueue:
                 if kn.flags&EV_DISPATCH:kn.disabled=True
                 if kn.flags&EV_ONESHOT:self.finish_oneshot(kn)
                 continue
+            if kn.filter in (-1,-2):
+                import arm64_sockets
+                entry=arm64_sockets.watchable(self.kernel,kn.ident);ready,count,ended=arm64_sockets.state(entry,kn.filter) if entry else (False,0,False)
+                kn.active=False # poll() makes it active again while the descriptor stays ready: level-triggered, as xnu's filt_soread
+                if not ready:continue
+                events.append(KEVENT_QOS.pack(kn.ident,kn.filter,kn.flags|(0x8000 if ended else 0),kn.qos,kn.udata,0,kn.xflags,count,*kn.ext))
+                if kn.flags&EV_DISPATCH:kn.disabled=True
+                if kn.flags&EV_ONESHOT:self.finish_oneshot(kn)
+                if len(events)==16:break
+                continue
             if kn.filter != EVFILT_WORKLOOP:
                 raise ValueError(f'delivering EVFILT_{FILTERS.get(kn.filter, kn.filter)} events on a workloop is not implemented')
             events.append(KEVENT_QOS.pack(kn.ident, kn.filter, kn.flags, kn.qos, kn.udata, kn.sfflags, kn.xflags, kn.sdata, *kn.ext))
@@ -480,7 +490,7 @@ class KQueue:
         process=self.kernel.__dict__.get('process_support')
         if kind==EVFILT_PROC and (process is None or kev[5]&~(NOTE_EXIT|NOTE_EXITSTATUS|NOTE_FORK|NOTE_EXEC)):
             raise ValueError(f'kqueue EVFILT_PROC (ident {ident:#x}, fflags {kev[5]:#x}) is not implemented beyond a child task and exit')
-        if kind not in (EVFILT_USER, EVFILT_MEMORYSTATUS, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_PROC, -6, EVFILT_VNODE):
+        if kind not in (EVFILT_USER, EVFILT_MEMORYSTATUS, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_PROC, -6, EVFILT_VNODE, -1, -2):
             raise ValueError(f'kqueue filter EVFILT_{FILTERS.get(kind, kind)} (ident {ident:#x}, flags {flags:#x}) is not implemented')
         key = self.key(ident, kind, flags, kev[4]); kn = self.knotes.get(key)
         if kn is None and not flags & EV_ADD: return fail(ENOENT)
@@ -499,6 +509,12 @@ class KQueue:
                 if ended is False:return fail(3)
                 if kn.sfflags&NOTE_EXITSTATUS and ident not in process.children:return fail(13) # EACCES: only a parent may ask for the status, which is not known here for others
                 kn.sdata=ended or 0;result=ended is not None;kn.proc_events=NOTE_EXIT|NOTE_EXITSTATUS if result else 0
+            elif kind in (-1,-2): # EVFILT_READ, EVFILT_WRITE, on a socket or a host pipe
+                import arm64_sockets
+                entry=arm64_sockets.watchable(self.kernel,ident)
+                if entry is None:return fail(9)
+                if entry is False:raise ValueError(f'kqueue filter EVFILT_{FILTERS[kind]} on a descriptor that is neither a socket nor a pipe is not implemented')
+                (self.kernel.kqueue or self).file_notes=True;result=arm64_sockets.state(entry,kind)[0]
             elif kind==EVFILT_VNODE: # filt_vnodeattach: an open descriptor (EBADF otherwise), interest in sfflags. Measured asker 2026-11-29: real Xcode once
                 # CoreSimulator reached its service. INFERENCE, kept honest: changes made on the host or by another emulated process are not watched here,
                 # so the knote never fires; changes this process makes itself are not reported either.
@@ -535,6 +551,10 @@ class KQueue:
             if not kn.flags & EV_UDATA_SPECIFIC: kn.udata = kev[4]
             if flags & EV_DISABLE: kn.disabled = True
             result = False
+        elif kind in (-1,-2):
+            import arm64_sockets
+            if flags&EV_DISABLE:kn.disabled=True
+            entry=arm64_sockets.watchable(self.kernel,ident);result=bool(entry) and arm64_sockets.state(entry,kind)[0]
         elif kind in (-6,EVFILT_PROC):
             if flags&EV_DISABLE:kn.disabled=True
             result=kn.active

@@ -267,7 +267,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((12,37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,90}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
@@ -301,6 +301,8 @@ class MachVM:
     #   +0x084 _COMM_PAGE_DEV_FIRM: 0, because this is not development firmware.
     COMMPAGE_RO=0xfffff4000
     COMMPAGE_RO_FIELDS={0x84:(4,0)}
+    @property
+    def working_directory(self):return getattr(self.__dict__.get('process_support'),'working_directory','') # '' until a chdir: a relative path then resolves to nothing, as before
     @property
     def guest_pid(self):return self.guest_identity()[0]
     @property
@@ -659,6 +661,7 @@ class MachVM:
         """
         if self.main_path is not None and path in (self.main_path,os.path.dirname(self.main_path)):return os.path.realpath(path) # A process can always see its own executable, and the folder it is in.
         # r69: without the folder, real CFBundleGetMainBundle was NULL for a program outside the view, and real IOSurface then read through that NULL on its first connect. Measured: work/claude-2/bundle-probe.py.
+        if not path.startswith('/') and self.working_directory:path=os.path.join(self.working_directory,path)
         if not path.startswith('/') or not self.file_roots:return None
         roots,bundle=self.file_roots
         candidates=self.view_candidates(path)
@@ -796,6 +799,15 @@ class MachVM:
                 with open(f'/proc/{target}/cmdline','rb') as stream:ours=b'arm64-experiment.py' in stream.read() # a registry pid may have been reused by the host
                 if ours:os.kill(target,9)
                 else:error=3
+            event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
+        if number==12: # chdir(path), xnu vfs_syscalls.c. Kept for the task (spawn and exec inherit it); a relative path then resolves from it in host_path.
+            # The host process stays where it is. First needed 2026-11-30: real xpcproxy_sim, for a job's working directory.
+            path=self.c_string(args[0]);event['path']=path;host=self.host_path(path);error=0 if host is not None and os.path.isdir(host) else 20 if host is not None else 2
+            if not error:
+                base=path if path.startswith('/') else os.path.join(self.working_directory,path)
+                support=self.__dict__.get('process_support')
+                if support is None:raise ValueError('chdir outside a process tree is not implemented')
+                support.working_directory=os.path.normpath(base)
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
         if number==147: # setsid, xnu kern_prot.c: EPERM for a process group leader, else a new session and group led by the caller. Kept in the guest's
             # identity only: the host process keeps its own session, so another task's proc_info does not show it yet. First needed 2026-11-30: real xpcproxy_sim.

@@ -111,13 +111,17 @@ class ProcessSupport:
         from arm64_codesign import TaskPaths;kernel.other_task_paths=TaskPaths(getattr(self,'other_task_paths',{})) # falls back to the run's registry
         kernel.files=self.files;kernel.next_descriptor=self.next_descriptor;kernel.signal_mask=self.signal_mask
         original=kernel.bsd_trap if 'bsd_trap' in vars(kernel) else (lambda number,pc,k=kernel:type(k).bsd_trap(k,number,pc))
-        kernel.BSD_SYSCALLS=kernel.BSD_SYSCALLS|{59,244}|({7,400} if self.spawn_children else set())
+        import arm64_sockets
+        kernel.BSD_SYSCALLS=kernel.BSD_SYSCALLS|{59,244}|({7,400}|arm64_sockets.SOCKET_CALLS if self.spawn_children else set())
         from arm64_reg_batch import read_x
         def trap(number,pc):
             args=read_x(kernel.machine,8)  # X0..X7 in one batched read
             if self.spawn_children and number in (3,396) and isinstance(kernel.files.get(args[0]&0xffffffff,{}).get('handle'),self.host_pipe_end()):
                 event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);kernel.record(event)
                 self.pipe_read(args,pc,event)
+            elif self.spawn_children and (number in arm64_sockets.SOCKET_CALLS or kernel.files.get(args[0]&0xffffffff,{}).get('socket') and number in (3,396,92,406,339)):
+                event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);kernel.record(event)
+                arm64_sockets.call(self,number,args,pc,event)
             elif self.spawn_children and number in (7,400):
                 event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);kernel.record(event)
                 self.wait_call(args,pc,event)
@@ -311,10 +315,11 @@ class ProcessSupport:
                         # A fingerprint guard prevents silently ignoring unflagged
                         # binary preferences, roles, QoS or future extension fields.
                         # This is a measured version boundary, not an XNU constant.
+                        # +80: INFERENCE, the QoS clamp (it precedes the Darwin role read at +88 in xnu's struct; real xpcproxy_sim sets 1). There is no QoS scheduling here, so it is noted, not applied.
                         # With child tasks on, the signal fields real NSTask sets are read and blanked first: sigdefault at +4, sigmask at +8, by the values real posix_spawnattr_set* wrote (measured with hooks).
                         checked=bytearray(attributes)
                         if self.spawn_children and size==256:
-                            child_signals=struct.unpack_from('<II',attributes,4);checked[4:12]=bytes(8);checked[200:216]=bytes(16);checked[36:40]=bytes(4);checked[88:92]=bytes(4);checked[16:32]=bytes(16);checked[112:128]=bytes([255])*16;event.update(childSignalMask=hex(child_signals[1]))
+                            child_signals=struct.unpack_from('<II',attributes,4);checked[4:12]=bytes(8);checked[200:216]=bytes(16);checked[36:40]=bytes(4);event.update(qosClamp=struct.unpack_from('<Q',attributes,80)[0]);checked[80:88]=bytes(8);checked[88:92]=bytes(4);checked[16:32]=bytes(16);checked[112:128]=bytes([255])*16;event.update(childSignalMask=hex(child_signals[1]))
                         if size!=256 or hashlib.sha256(bytes(checked[2:])).hexdigest()!='cd617177687efd270817e7aea1e0e5dc6be176002981f925b76b5b7f19669d67':
                             raise ValueError('posix_spawn nondefault or unrecognized attributes are not implemented: nonzero bytes '+repr([(i,b) for i,b in enumerate(checked) if b][:40]))
                 if not flags&SETEXEC and not self.spawn_children:raise ValueError('posix_spawn child creation is not implemented; no child PID was synthesized')

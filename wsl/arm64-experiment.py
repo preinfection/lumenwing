@@ -475,6 +475,13 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             # __pthread_kill(thread, SIGABRT): abort() ending the process, with the guest's own reason. Other signals still stop as unsupported.
             result['guestAbort']=crash_messages()
             raise ValueError('Guest called abort(): '+('; '.join(item['message'] for item in result['guestAbort'])[:1500] or 'no crash message was recorded'))
+        if number in (4,397,121,412) and kernel.files.get(uc.reg_read(UC_ARM64_REG_X0)&0xffffffff,{}).get('socket'): # on a socket: may wait, so outside the CPU
+            def socket_write():
+                import arm64_sockets
+                from arm64_reg_batch import read_x
+                values=read_x(kernel.machine,8);event=dict(kind='bsd',number=number,pc=hex(address),arguments=[hex(v) for v in values]);kernel.record(event)
+                arm64_sockets.call(kernel.process_support,number,values,address,event)
+            defer(sliced(socket_write),retry_safe=False);return
         if number in (4,397): # write, write_nocancel
             fd=uc.reg_read(UC_ARM64_REG_X0); ptr=uc.reg_read(UC_ARM64_REG_X1); count=uc.reg_read(UC_ARM64_REG_X2)
             flags=uc.reg_read(UC_ARM64_REG_NZCV)&~(1<<29)

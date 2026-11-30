@@ -41,6 +41,8 @@ def dump(kernel,folder):
             out['workloops']={hex(i):dict(owner=brief(q.owner),knotes=knotes(q),thread=brief(getattr(q,'thread',None))) for i,q in queue.workloops.items()}
         out['workq']={k:brief(v) for k,v in (kernel.__dict__.get('workq') or {}).items()}
         out['recent']=[{k:brief(v) for k,v in e.items()} for e in list(kernel.events)[-int(os.environ.get('LUMENWING_DUMP_EVENTS') or 4000):]]
+        query=os.path.join(folder,'state-query.py') # a question of the person running it, left in the task's own live folder: reads kernel, writes out
+        if os.path.exists(query):exec(compile(open(query).read(),query,'exec'),dict(kernel=kernel,out=out))
         support=kernel.__dict__.get('process_support')
         out['children']={p:{k:brief(v) for k,v in c.items()} for p,c in (support.children.items() if support else ())}
     except Exception as problem:out['problem']=repr(problem)

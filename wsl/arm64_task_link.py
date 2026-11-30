@@ -322,7 +322,8 @@ class TaskWorld:
             budget=k.idle_budget_end
             if budget is not None and now>budget:raise ValueError('Run time budget ended while every thread was idle, waiting for another task')
             pause=self.IDLE_SLICE if soonest is None else min(self.IDLE_SLICE,(soonest-now)/1e9)
-            select.select([link.sock for link in live],[],[],pause)
+            import arm64_sockets
+            select.select([link.sock for link in live]+arm64_sockets.descriptors(k),[],[],pause)
             self.poll()
         def remove_and_tell(name,port):
             had_receive=port.get('receive');result=remove(name,port)
@@ -341,6 +342,7 @@ class TaskWorld:
             if not link.closed:link.sweep()
         process=self.kernel.__dict__.get('process_support')
         if process is not None:process.poll_children()
+        import arm64_sockets;arm64_sockets.poll(self.kernel)
     def lost(self,link):
         """The other task's process ended: every right into it is dead, and every right it held is released."""
         if link not in self.links:return
