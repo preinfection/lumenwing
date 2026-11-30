@@ -294,6 +294,7 @@ class TaskWorld:
             if os.environ.get('LUMENWING_INPUT_DIR'):
                 from arm64_window_input import poll_input
                 if poll_input(k):return
+            elif os.environ.get('LUMENWING_CHILD_WATCH') and hasattr(k,'poll_child_watch'):k.poll_child_watch()
             now=time.monotonic_ns();waits=[t.deadline for t in k.threads.values() if t.state=='blocked' and t.deadline is not None]
             timer=k.timers.next_deadline()
             if timer is not None:waits.append(timer)

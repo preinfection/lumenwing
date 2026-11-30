@@ -1900,6 +1900,14 @@ class MachVM:
         self.machine.reg_write(regs.UC_ARM64_REG_X0,value);self.machine.reg_write(regs.UC_ARM64_REG_PC,pc+4)
         if not poll:return
         self.poll_host_events(value)
+    def poll_child_watch(self):
+        """A child task has no input folder; its guest watch and thread dumps are polled here, at most once a second, from its own live folder.
+        Also called from the idle wait (arm64_task_link), where a child blocked on another task spends its time."""
+        if time.monotonic()<getattr(self,'child_watch_next',0):return
+        self.child_watch_next=time.monotonic()+1;folder=os.environ['LUMENWING_CHILD_WATCH']
+        import arm64_guest_watch;arm64_guest_watch.poll(self,os.path.join(folder,'input'))
+        if os.path.exists(os.path.join(folder,'threads-dump-request')):
+            from arm64_window_input import dump_threads;dump_threads(self,os.path.join(folder,'input'))
     def poll_host_events(self,value=None):
         """Poll actual host events outside CPU execution, without changing guest registers."""
         if value is None:value=time.monotonic_ns()
@@ -1914,10 +1922,7 @@ class MachVM:
         if os.environ.get('LUMENWING_INPUT_DIR'):
             from arm64_window_input import poll_input
             started=time.monotonic_ns();poll_input(self);timed('input',started)
-        elif os.environ.get('LUMENWING_CHILD_WATCH') and time.monotonic()>=getattr(self,'child_watch_next',0):
-            # A child task has no input folder; its guest watch is polled here, at most once a second, into its own live folder.
-            self.child_watch_next=time.monotonic()+1
-            import arm64_guest_watch;arm64_guest_watch.poll(self,os.path.join(os.environ['LUMENWING_CHILD_WATCH'],'input'))
+        elif os.environ.get('LUMENWING_CHILD_WATCH'):self.poll_child_watch()
         if os.environ.get('LUMENWING_NATIVE_CAPTURE_REQUEST') or os.environ.get('LUMENWING_LIVE_DIR'):
             # Explicit route C developer request only. All rendering remains in
             # Apple AppKit/CoreGraphics; no Apple instruction bytes are changed.
