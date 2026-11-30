@@ -21,7 +21,7 @@ class Link:
     UNCHANGING_SERVER_PAGES=('connection shared state','server state','server state extension','state-table control','state table','state-table extension')
     def __init__(self,world,sock,label):
         self.world=world;self.kernel=world.kernel;self.sock=sock;self.label=label;self.proxies={};self.exported={}
-        self.inbox=b'';self.closed=False;sock.setblocking(False)
+        self.inbox=b'';self.closed=False;sock.setblocking(False);self.outbox=[]
         self.outgoing_fds=[];self.incoming_fds=[];self.current_fds=();self.used_fds=set()
     # ----- bytes ---------------------------------------------------------------------------------------
     def send(self,*item):
@@ -30,20 +30,38 @@ class Link:
             if self.closed:return
             data=pickle.dumps(item,protocol=5)
             if len(data)>128*1024*1024 or len(descriptors)>256:raise ValueError('Task-link message exceeds its bound')
-            data=struct.pack('<II',len(data),len(descriptors))+data;ancillary=bool(descriptors)
-            while data:
-                # Keep draining a peer that is also sending. Descriptor rights
-                # accompany the first byte once, even after a partial write.
-                readable,writable,_=select.select([self.sock],[self.sock],[])
-                if readable and not self.fill():return
-                if writable:
-                    try:
-                        count=self.sock.sendmsg([data],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',descriptors))]) if ancillary else self.sock.send(data)
-                        if count:ancillary=False;data=data[count:]
-                    except BlockingIOError:pass
-                    except OSError:self.closed=True;return
+            # Queued, then written. A peer that does not read (paused, or busy) must not stop this task, which may be the one every other talks through: measured
+            # 2026-11-30, one paused daemon stopped launchd_sim and with it the whole simulator. A peer that reads takes it all here; one that does not is waited
+            # for once, for a second, and what is left goes out from poll().
+            waiting=bool(self.outbox);self.outbox.append([struct.pack('<II',len(data),len(descriptors))+data,descriptors]);descriptors=[]
+            if sum(len(d) for d,_ in self.outbox)>512*1024*1024:raise ValueError('Task-link outgoing queue exceeds its bound')
+            self.flush(0 if waiting else self.SEND_WAIT)
         finally:
             for fd in descriptors:os.close(fd)
+    SEND_WAIT=1.0
+    def flush(self,wait=0):
+        """Write what is queued, in order. Descriptor rights accompany the first byte of their message once, even after a partial write. True when nothing is left."""
+        end=time.monotonic()+wait
+        while self.outbox and not self.closed:
+            # Keep draining a peer that is also sending.
+            readable,writable,_=select.select([self.sock],[self.sock],[],max(0,min(end-time.monotonic(),wait)))
+            if readable and not self.fill():break
+            if writable:
+                data,fds=self.outbox[0]
+                try:count=self.sock.sendmsg([data],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',fds))]) if fds else self.sock.send(data)
+                except BlockingIOError:count=0
+                except OSError:self.closed=True;break
+                if count:
+                    for fd in fds:os.close(fd)
+                    self.outbox[0]=[data[count:],[]]
+                    if count==len(data):del self.outbox[0]
+                    continue
+            if time.monotonic()>=end:break
+        if self.closed:
+            for _,fds in self.outbox:
+                for fd in fds:os.close(fd)
+            self.outbox.clear()
+        return not self.outbox
     def fill(self):
         try:
             chunk,controls,flags,_=self.sock.recvmsg(1<<20,socket.CMSG_SPACE(256*array.array('i').itemsize),getattr(socket,'MSG_CMSG_CLOEXEC',0))
@@ -58,6 +76,7 @@ class Link:
         if not chunk:self.closed=True;return False
         self.inbox+=chunk;return True
     def poll(self):
+        if self.outbox:self.flush()
         while not self.closed and select.select([self.sock],[],[],0)[0]:
             if not self.fill():break
         while len(self.inbox)>=8:
@@ -76,7 +95,8 @@ class Link:
             self.close_descriptors();raise ValueError('Task-link ended with an incomplete frame')
         if self.closed and not self.inbox:self.world.lost(self)
     def close_descriptors(self):
-        for fd in self.outgoing_fds+self.incoming_fds:os.close(fd)
+        for fd in self.outgoing_fds+self.incoming_fds+[fd for _,fds in self.outbox for fd in fds]:os.close(fd)
+        self.outbox=[]
         self.outgoing_fds=[];self.incoming_fds=[]
     def log(self,what,**fields):
         """With LUMENWING_LINK_LOG=1, each move of a receive right and each lost port, as a line in links.log of the task's live folder."""
@@ -369,7 +389,7 @@ class TaskWorld:
             if budget is not None and now>budget:raise ValueError('Run time budget ended while every thread was idle, waiting for another task')
             pause=self.IDLE_SLICE if soonest is None else min(self.IDLE_SLICE,(soonest-now)/1e9)
             import arm64_sockets
-            select.select([link.sock for link in live]+arm64_sockets.descriptors(k),[],[],pause)
+            select.select([link.sock for link in live]+arm64_sockets.descriptors(k),[link.sock for link in live if link.outbox],[],pause)
             self.poll()
         def remove_and_tell(name,port):
             had_receive=port.get('receive');result=remove(name,port)
@@ -406,7 +426,10 @@ class TaskWorld:
     def carry(self):
         """This task execs in place. As xnu's ipc_task_reset, its port space ends: rights it held are released and ports it received on die, except its
         bootstrap port and the rights only passing through it (a child's inherited bootstrap port is a proxy here). What the next image's kernel needs."""
-        k=self.kernel;self.poll();bootstrap=k.special_ports.get(4);boot=k.ports.get(bootstrap)
+        k=self.kernel;self.poll()
+        for link in self.links:
+            if not link.flush(30):raise ValueError('exec while another task does not read its messages is not implemented')
+        bootstrap=k.special_ports.get(4);boot=k.ports.get(bootstrap)
         if bootstrap and (boot is None or boot.get('link') is None):raise ValueError('exec of a task holding its own bootstrap server is not implemented')
         passing={name for link in self.links for name in link.exported if (k.ports.get(name) or {}).get('link') is not None}
         registered=[name if (k.ports.get(name) or {}).get('link') is not None else 0 for name in k.__dict__.get('registered_ports',())]

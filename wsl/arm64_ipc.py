@@ -408,7 +408,8 @@ class IPCKernel(ThreadedMachVM):
                 request=port.get('request') if options&0x80 and disposition not in (18,21) else None
                 if request and request['possible']:request['armed']=True
                 if options&0x10 and timeout==0:return SEND_TIMED_OUT
-                raise ValueError('Blocking sends to a full guest queue are not implemented')
+                # A Mac makes this sender wait for room. Here the message goes in over the limit, noted: nothing is lost or reordered, and only the sender's pace differs.
+                event.update(queueOverLimit=len(state['queue']))
             message=self._parse(args);message.destination_type=18 if disposition==18 else 17;message.auxiliary=aux_send
             transfers=[Right(destination,message.destination_type,disposition),message.reply,message.voucher]+[d['right'] for d in message.descriptors]
             for source in (16,17,18):
@@ -539,6 +540,16 @@ class IPCKernel(ThreadedMachVM):
             target,pid,pointer=args;target&=0xffffffff;pid&=0xffffffff
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             name=0;value=5 # KERN_FAILURE: no such guest process or invalid target task.
+            if target==self.SELF and pid!=self.guest_pid:
+                # Another task of this run, alive, same user: xnu hands out its name port. One per task here. First needed 2026-11-30: real runningboardd, which takes a
+                # process without one for dead.
+                from arm64_codesign import executable_of
+                from arm64_process import ProcessSupport
+                if executable_of(pid) is not None and not ProcessSupport.task_ended(pid):
+                    names=self.__dict__.setdefault('foreign_task_names',{});name=names.get(pid)
+                    if name is None or (self.ports.get(name) or {}).get('kind')!='task_name':names[pid]=name=self.new_port('task_name',pid=pid)
+                    else:self.send_right(name)
+                    value=0
             if target==self.SELF and pid==self.guest_pid:
                 name=getattr(self,'task_name_port',None)
                 if name not in self.ports:
@@ -744,7 +755,7 @@ class IPCKernel(ThreadedMachVM):
             references.append((len(payload),b'/\0'));payload+=bytes(8) # ATTR_VOL_MOUNTPOINT
         if volume&0x2000:
             references.append((len(payload),b'macrun-view\0'));payload+=bytes(8)
-        if volume&0x4000:payload+=struct.pack('<I',0x1001) # MNT_RDONLY|MNT_LOCAL.
+        if volume&0x4000:payload+=struct.pack('<I',self.mount_flags(host)) # MNT_LOCAL, and MNT_RDONLY outside the writable home.
         if volume&0x8000:
             references.append((len(payload),b'macrun-view\0'));payload+=bytes(8) # ATTR_VOL_MOUNTEDDEVICE
         if volume&0x20000:payload+=struct.pack('<8I',known,0,0,0,known,0,0,0)
@@ -1117,6 +1128,12 @@ class IPCKernel(ThreadedMachVM):
         if port['kind']=='task' and message==4817:
             from arm64_memory_entry import make_entry
             return make_entry(self,bits,body)
+        if port['kind']=='task_name' and message==3405 and len(body)==16: # task_info on a name port: only TASK_AUDIT_TOKEN (15), which xnu allows there. The token this
+            # kernel gives that task's own messages, since every task of a run has one user and session here.
+            flavor,count=struct.unpack_from('<II',body,8);ndr=bytes((0,0,0,0,1,0,0,0))
+            if flavor==15:
+                if count<8:return False,ndr+struct.pack('<i',4)
+                return False,ndr+struct.pack('<iI',0,8)+self._audit()[:20]+struct.pack('<i',port['pid'])+self._audit()[24:]
         if port['kind']=='task' and message==3402: # task_threads(task,&list,&count): every live thread's port, one send right each, out of line. First asked 2026-11-30: objc4 of the
             # iOS simulator runtime, before it frees old method caches.
             ports=[t.port for t in self.threads.values() if t.state!='exited']

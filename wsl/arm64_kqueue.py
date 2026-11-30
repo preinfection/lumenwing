@@ -226,8 +226,14 @@ class KQueue:
             if not capacity:
                 # Dedicated real guest buffer supplies the filter data area;
                 # its lifetime exceeds this upcall, so dispatch can consume it.
-                capacity=65536;result,address=k.map_anonymous(0,capacity,1,0,3)
-                if result:raise ValueError('Mach-port event data-buffer allocation failed')
+                # 512 buffers, used round and round: a worker is done with one when it comes back for more, at most 16 events at a time. One per message ran a
+                # talkative iOS daemon out of memory (measured 2026-11-30: diagnosticd).
+                capacity=65536;ring=k.__dict__.setdefault('machport_buffers',[[],0]);slot=ring[1]%512;ring[1]+=1
+                if slot==len(ring[0]):
+                    result,address=k.map_anonymous(0,capacity,1,0,3)
+                    if result:raise ValueError('Mach-port event data-buffer allocation failed')
+                    ring[0].append(address)
+                address=ring[0][slot]
             options=kn.sfflags|0x100
             status,message,size,member=k._take(kn.ident,capacity,options)
             needed=k._size(message,options)[1]

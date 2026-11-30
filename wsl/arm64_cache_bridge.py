@@ -1,5 +1,5 @@
 """Bounded C memory operations for direct shared-cache function experiments."""
-import struct
+import os,struct
 from unicorn import UcError
 from arm64_bridge import HostBridge
 from arm64_heap import GuestHeap,EINVAL,ENOMEM,QUANTUM
@@ -70,7 +70,7 @@ class CacheBridge(HostBridge):
                    '__objc_imageinfo','__objc_selrefs','__objc_msgrefs','__objc_classrefs','__objc_superrefs','__objc_protorefs',
                    '__objc_classlist','__objc_nlclslist','__objc_stublist','__objc_catlist','__objc_catlist2','__objc_nlcatlist',
                    '__objc_protolist','__objc_fork_ok','__objc_rawisa')
-    DYLD_API=frozenset(('_dyld_for_each_installed_shared_cache','_dyld_shared_cache_iterate_text','_dyld_has_inserted_or_interposing_libraries','__dyld_get_shared_cache_uuid','__dyld_get_image_uuid','__dyld_shared_cache_real_path','__dyld_register_func_for_add_image','__dyld_register_for_image_loads','__dyld_register_for_bulk_image_loads','__dyld_register_func_for_remove_image',
+    DYLD_API=frozenset(('_dyld_shared_cache_for_file','_dyld_for_each_installed_shared_cache','_dyld_shared_cache_iterate_text','_dyld_has_inserted_or_interposing_libraries','__dyld_get_shared_cache_uuid','__dyld_get_image_uuid','__dyld_shared_cache_real_path','__dyld_register_func_for_add_image','__dyld_register_for_image_loads','__dyld_register_for_bulk_image_loads','__dyld_register_func_for_remove_image',
         '__dyld_image_count','__dyld_get_image_header','__dyld_get_image_name','__dyld_get_image_vmaddr_slide','__NSGetExecutablePath','__dyld_objc_class_count','__dyld_for_each_objc_class','__dyld_for_each_objc_protocol','_dyld_shared_cache_some_image_overridden','_dyld_image_path_containing_address','__dyld_lookup_section_info','__dyld_get_prog_image_header','__dyld_get_shared_cache_range','__dyld_for_objc_header_opt_ro','__dyld_for_objc_header_opt_rw','__dyld_is_preoptimized_objc_image_loaded',
         '__dyld_objc_register_callbacks','__dyld_get_lib_msg_send_offsets','__dyld_get_objc_selector','__dyld_initializer','__dyld_is_memory_immutable','_NSVersionOfLinkTimeLibrary','_dyld_get_program_sdk_version_token','_dyld_get_program_minos_version_token','_dyld_version_token_get_platform','_dyld_version_token_at_least',
         '_dyld_get_active_platform','_dyld_get_base_platform','_dyld_is_simulator_platform','_dyld_process_is_restricted','_dyld_sdk_at_least','_dyld_minos_at_least',
@@ -194,6 +194,9 @@ class CacheBridge(HostBridge):
     def image_path(self,image):
         """A permanent guest copy of an image's path; each image's string is allocated once."""
         key=str(image.path)
+        if os.environ.get('LUMENWING_SIM_ROOT'):
+            from sim_cache import guest_path
+            key=guest_path(image)
         if key not in self.path_strings: self.path_strings[key]=self.alloc(key.encode('utf8')+b'\0')
         return self.path_strings[key]
     def objc_info(self,image):
@@ -479,7 +482,11 @@ class CacheBridge(HostBridge):
             image=self.loader.image_containing(a&((1<<48)-1))
             return self.image_header(image) if image is not None else 0
         if name=='__NSGetExecutablePath':
-            path=str(self.loader.main.path).encode('utf8')+b'\0'
+            path=str(self.loader.main.path)
+            if os.environ.get('LUMENWING_SIM_ROOT'):
+                from sim_cache import guest_path
+                path=guest_path(self.loader.main)
+            path=path.encode('utf8')+b'\0'
             capacity=struct.unpack('<I',self.read(b,4))[0]
             self.write(b,struct.pack('<I',len(path)))
             if capacity<len(path): return 0xffffffff
@@ -507,6 +514,8 @@ class CacheBridge(HostBridge):
                 return Invocation(invoke,(b,address,int(self.objc_image_loaded(index)),stop),label=title,complete=halt_if_stopped)
             sequence.calls=LazyCalls(len(found),reached)
             return sequence
+        if name=='_dyld_shared_cache_for_file':
+            event.update(note='no shared-cache handles here'); return 0 # dyld_shared_cache_for_file: NULL, as for a file that is not a cache it can open
         if name=='_dyld_for_each_installed_shared_cache':
             # dyld_for_each_installed_shared_cache(block): caches found on disk. None is reported: a dyld_shared_cache_t handle would need that whole API here. Noted in the trace.
             event.update(note='no installed cache enumerated'); return 0

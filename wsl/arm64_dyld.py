@@ -764,7 +764,10 @@ class Loader:
     def bind_lazy(self,entry,target):
         """dyld's forEachLazyLoadDylibSymbol on DYLD_CHAINED_PTR_ARM64E_USERLAND, per the SDK's fixup-chains.h. A failed weak
         load leaves target None and writes 0. Keys are off on this CPU, so pointers stay unsigned."""
-        if entry['format']!=9: raise ValueError(f"Lazy pointer format {entry['format']} is not implemented: {entry['path']}")
+        # 6 is DYLD_CHAINED_PTR_64_OFFSET (simulator libraries): bit 63 bind, bits 51-62 next in 4-byte units, ordinal 24 bits, addend 8 bits; a chain may also
+        # rebase (target 36 bits from the image's base, high8 8 bits), fixup-chains.h.
+        plain=entry['format']==6
+        if entry['format'] not in (6,9): raise ValueError(f"Lazy pointer format {entry['format']} is not implemented: {entry['path']}")
         position=entry['chain']; cache=self.shared_cache
         while True:
             # Slide processing rewrites what it covers, so a cached chain is read from the file, not from guest memory.
@@ -773,18 +776,20 @@ class Loader:
                 try: cache.mapping(position); cached=True
                 except ValueError: pass
             raw=struct.unpack('<Q',cache.read(position,8) if cached else bytes(self.bridge.read(position,8)))[0]
-            step=(raw>>51)&2047
-            if raw>>62&1:
-                ordinal=raw&0xffff; value=0
+            step=(raw>>51)&(4095 if plain else 2047)
+            if plain and not raw>>63: raise ValueError(f"Lazy chain with a rebase is not implemented: {entry['path']}")
+            if raw>>(63 if plain else 62)&1:
+                ordinal=raw&(0xffffff if plain else 0xffff); value=0
                 if ordinal>=len(entry['symbols']): raise ValueError(f"Lazy bind ordinal {ordinal} exceeds the symbol list of {entry['path']}")
                 if target is not None:
                     value=find_export(target,entry['symbols'][ordinal])
                     if value is None:
                         if not entry['weak']: raise ValueError(f"lazy load of '{entry['path']}' failed to find symbol '{entry['symbols'][ordinal]}'") # dyld halts.
                         value=0
+                if plain and value: value+=(raw>>24)&255
                 self.bridge.read(position,8); self.machine.mem_write(position,struct.pack('<Q',value))
             if not step: return
-            position+=step*8
+            position+=step*(4 if plain else 8)
     def handle_for(self,image):
         handle=next((h for h,i in self.handles.items() if i is image),None)
         if handle is None:

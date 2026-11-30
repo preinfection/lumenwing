@@ -19,7 +19,24 @@ HOST_SLIDE = 0x180000000  # host 0x180000000.. -> 0x300000000..; clear of the si
 PAGE = 4096
 
 
+def guest_root(): return (os.environ.get('LUMENWING_SIM_GUEST_ROOT') or '').rstrip('/')
+
+
+def guest_path(image):
+    """An image's path as a simulator process sees it: dyld reports the runtime's own libraries under DYLD_ROOT_PATH, and only the Mac's three without it.
+    Without this, CFBundle looked for a framework's resources at /System/Library/..., where the Mac's differently laid out copy answers."""
+    path = str(image.path); root = guest_root(); host = (os.environ.get('LUMENWING_SIM_ROOT') or '').rstrip('/')
+    if not root or not host: return path
+    if hasattr(image, 'cache'): return path if path in HOST_LIBRARIES or path.startswith(root + '/') else root + path
+    return root + path[len(host):] if path.startswith(host + '/') else path
+
+
 class SimHostCache(Cache):
+    def canonical(self, name):
+        for prefix in (guest_root(), (os.environ.get('LUMENWING_SIM_ROOT') or '').rstrip('/')):
+            if prefix and str(name).startswith(prefix + '/'): name = str(name)[len(prefix):]; break  # dyld's own rule for a path under DYLD_ROOT_PATH
+        return super().canonical(name)
+
     def __init__(self, sim_path, host_path):
         super().__init__(sim_path)
         self.host = Cache(host_path)

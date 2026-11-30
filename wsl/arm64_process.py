@@ -501,9 +501,10 @@ class ProcessSupport:
     def report_and_exit(self,exit_code,error=None,result=None):
         """The end of a forked child: its result goes to the parent, and the host process really exits with its exit code. It never returns to the caller of the parent's run."""
         result=result or {}
+        for link in self.world.links if self.world is not None else ():link.flush(5) # messages already sent must arrive although this task ends
         data=json.dumps(dict(exitCode=exit_code,error=error,stdout=result.get('stdout',''),stderr=result.get('stderr',''))).encode()
         full=json.dumps(dict(exitCode=exit_code,error=error,stdout=result.get('stdout',''),stderr=result.get('stderr',''),pc=result.get('pc'),blockedContext=result.get('blockedContext'),
-                             serviceLookups=result.get('serviceLookups'),missingFiles=(result.get('missingFiles') or [])[-30:],recent=(result.get('machTraps') or [])[-120:],guestThreads=result.get('guestThreads'),guestThreadStacks=result.get('guestThreadStacks')),default=str).encode()
+                             serviceLookups=result.get('serviceLookups'),missingFiles=(result.get('missingFiles') or [])[-30:],recent=(result.get('machTraps') or [])[-int(os.environ.get('LUMENWING_REPORT_EVENTS') or 120):],guestThreads=result.get('guestThreads'),guestThreadStacks=result.get('guestThreadStacks')),default=str).encode()
         # A child's end stays readable while its parent runs on, and after a parent's own stop has dropped its pipes: its live folder, and LUMENWING_CHILD_LOG for a run with no live folder.
         live=os.environ.get('LUMENWING_LIVE_DIR');log=os.environ.get('LUMENWING_CHILD_LOG')
         for path,mode,text in ((os.path.join(live,'child-report.json') if live else None,'wb',full),(log,'ab',full+b'\n')):
@@ -595,6 +596,7 @@ def simulator_options(options,env,path=None):
     if not os.path.isfile(cache):raise ValueError(f'Simulator process: no simulator shared cache at {cache!r}')
     os.environ.setdefault('LUMENWING_HOST_SHARED_CACHE',str(options.get('shared_cache'))) # the Mac's cache, for the libraries the simulator cache leaves out (sim_cache)
     options.update(shared_cache=cache,library_root=[host,*roots]) # libraries come from the runtime first; a simulator process sees the Mac's files too
+    os.environ['LUMENWING_SIM_GUEST_ROOT']=guest
     os.environ['LUMENWING_SIM_ROOT']=host # for code that must tell a simulator process from a Mac one
 
 def run_exec_chain(run_one,path,process=None,max_execs=16,**options):

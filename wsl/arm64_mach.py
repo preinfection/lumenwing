@@ -564,6 +564,11 @@ class MachVM:
     # Where a real Mac lets a root process write that real Xcode has been measured asking for (r39). Everything else in the view stays read-only.
     WRITABLE_PREFIXES=('/private/var/root','/private/tmp','/private/var/tmp','/private/var/folders','/Library/Preferences','/Library/Caches','/Library/Developer/CoreSimulator') # Preferences: real DVTLicenseAgreement atomic save. Caches: original iconservicesd's store, redirected into this run's own writable home. CoreSimulator: real simdiskimaged creates /Library/Developer/CoreSimulator/Images for runtime disk images and stops when it cannot (2026-11-29); root may write there on a Mac.
     DARWIN_ERRNO={39:66,40:62,36:63} # Linux ENOTEMPTY, ELOOP and ENAMETOOLONG; the others used here have the same numbers.
+    def mount_flags(self,host):
+        """MNT_LOCAL, and MNT_RDONLY for anything but the run's writable home, where files can be made. First seen 2026-11-30: real CoreData opened every store
+        read-only because the volume said so."""
+        root=self.__dict__.get('writable_root')
+        return 0x1000 if root and (host==root or str(host).startswith(root+os.sep)) else 0x1001
     def writable_host(self,path):
         """The host path of a guest path inside the opt-in writable home (LUMENWING_WRITABLE_ROOT), else None. /var and /tmp are links on a Mac, so they count; .. cannot climb out."""
         root=self.__dict__.get('writable_root')
@@ -1336,6 +1341,12 @@ class MachVM:
                             else:self.machine.mem_write(address,blob[:8]);error=34
                         elif not self.writable_pointer(address,len(blob)):error=14
                         else:self.machine.mem_write(address,blob)
+                elif operation==5: # CS_OPS_CDHASH: the 20 bytes that identify the code, from its own CodeDirectory.
+                    digest=arm64_codesign.cdhash(path)
+                    if digest is None:error=22
+                    elif size!=20:error=22
+                    elif not self.writable_pointer(address,20):error=14
+                    else:self.machine.mem_write(address,digest)
                 elif operation==14:error=22 # CS_OPS_TEAMID: Apple platform binaries carry no team id
                 elif operation==6: # CS_OPS_PIDOFFSET: the executable's offset in its file, u64 (a fat slice's offset). Asked by real tccd.
                     offset=arm64_codesign.slice_offset(path)
@@ -2063,7 +2074,7 @@ class MachVM:
             if not self.writable_pointer(args[1],2168):return 0,14
             volume=os.statvfs(host)
             data=bytearray(2168) # struct statfs64: bsize, iosize, blocks, bfree, bavail, files, ffree, fsid, owner, type, flags, subtype, then names.
-            struct.pack_into('<IiQQQQQiiIIII',data,0,volume.f_frsize,volume.f_bsize,volume.f_blocks,volume.f_bfree,volume.f_bavail,volume.f_files,volume.f_ffree,os.stat(host).st_dev&0x7fffffff,0,0,0,0x00001001,0)
+            struct.pack_into('<IiQQQQQiiIIII',data,0,volume.f_frsize,volume.f_bsize,volume.f_blocks,volume.f_bfree,volume.f_bavail,volume.f_files,volume.f_ffree,os.stat(host).st_dev&0x7fffffff,0,0,0,self.mount_flags(host),0)
             data[72:72+6]=b'macrun';data[88:89]=b'/';data[1112:1112+11]=b'macrun-view' # Not APFS, and it does not pretend to be.
             self.machine.mem_write(args[1],bytes(data));return 0,0
         if number==344: # getdirentries64(fd,buffer,size,position): records for one read-only directory.

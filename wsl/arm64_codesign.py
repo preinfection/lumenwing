@@ -10,7 +10,7 @@ Layout (from memory of xnu's cs_blobs.h, the format every signed Mach-O on disk 
   slot 5 entitlements, magic 0xfade7171 (XML plist); slot 7 DER entitlements, magic 0xfade7172.
 The registry: each task writes <LUMENWING_PROC_REGISTRY>/<guest pid> holding its executable's host path, so another task can be asked about.
 """
-import os, struct
+import hashlib, os, struct
 
 MAGIC_SUPERBLOB, MAGIC_CODEDIRECTORY, MAGIC_ENTITLEMENTS, MAGIC_DER = 0xfade0cc0, 0xfade0c02, 0xfade7171, 0xfade7172
 _cache = {}
@@ -43,6 +43,34 @@ def signature(host_path):
     except (OSError, struct.error, ValueError): result = None
     _cache[host_path] = result
     return result
+
+
+_hashes = {}
+
+
+def cdhash(host_path):
+    """The code's hash as xnu keeps it: its best CodeDirectory (SHA-256 before SHA-1, the primary slot or an alternate one) hashed with its own algorithm, first 20 bytes."""
+    if host_path not in _hashes:
+        _hashes[host_path] = None
+        try:
+            with open(host_path, 'rb') as stream: data = _thin(stream.read())
+            ncmds = struct.unpack_from('<I', data, 16)[0]; offset = 32; blob = None
+            for _ in range(ncmds):
+                command, size = struct.unpack_from('<II', data, offset)
+                if command == 0x1d: at, length = struct.unpack_from('<II', data, offset + 8); blob = data[at:at + length]
+                offset += size
+            if blob is not None and struct.unpack_from('>I', blob, 0)[0] == MAGIC_SUPERBLOB:
+                best = None
+                for index in range(struct.unpack_from('>I', blob, 8)[0]):
+                    slot, at = struct.unpack_from('>II', blob, 12 + index * 8)
+                    if slot != 0 and not 0x1000 <= slot < 0x1005: continue
+                    magic, length = struct.unpack_from('>II', blob, at); directory = blob[at:at + length]
+                    if magic != MAGIC_CODEDIRECTORY: continue
+                    kind = directory[37]; rank = {1: 1, 3: 2, 2: 3, 4: 4}.get(kind, 0)  # SHA-1, SHA-256 truncated, SHA-256, SHA-384
+                    if rank and (best is None or rank > best[0]): best = rank, kind, directory
+                if best: _hashes[host_path] = {1: hashlib.sha1, 2: hashlib.sha256, 3: hashlib.sha256, 4: hashlib.sha384}[best[1]](best[2]).digest()[:20]
+        except (OSError, struct.error, ValueError, IndexError): pass
+    return _hashes[host_path]
 
 
 def slice_offset(host_path):
