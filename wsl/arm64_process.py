@@ -440,6 +440,23 @@ class ProcessSupport:
             except OSError:pass
         self.__dict__.get('children',{}).clear()
 
+SIM_CACHE='System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64'
+def simulator_options(options,env):
+    """Opt-in (LUMENWING_SIM_PROCESSES=1): an image started with DYLD_ROOT_PATH is a simulator process. On a Mac, dyld then loads dyld_sim from that
+    root, which loads the runtime's own shared cache. This emulator stands in for dyld, so it goes straight to that cache and makes the runtime root
+    the only library root, so the runtime's libraries are found, not the Mac's. The root is a guest path, found under the current library roots.
+    Read 2026-11-30: the iOS 27.2 runtime ships RuntimeRoot/sbin/launchd_sim, usr/lib/dyld_sim and a prebuilt arm64 dyld_sim_shared_cache_arm64."""
+    if os.environ.get('LUMENWING_SIM_PROCESSES')!='1' or not env or not env.get('DYLD_ROOT_PATH'):return
+    guest=env['DYLD_ROOT_PATH'].rstrip('/')
+    roots=options.get('library_root') or []
+    host=next((os.path.join(str(root),guest.lstrip('/')) for root in roots if os.path.isdir(os.path.join(str(root),guest.lstrip('/')))),None)
+    if host is None and os.path.isdir(guest):host=guest
+    if host is None:raise ValueError(f'Simulator process: DYLD_ROOT_PATH {guest!r} is under no library root')
+    cache=os.path.join(host,SIM_CACHE)
+    if not os.path.isfile(cache):raise ValueError(f'Simulator process: no simulator shared cache at {cache!r}')
+    options.update(shared_cache=cache,library_root=[host])
+    os.environ['LUMENWING_SIM_ROOT']=host # for code that must tell a simulator process from a Mac one
+
 def run_exec_chain(run_one,path,process=None,max_execs=16,**options):
     """run_one(path, process_support=..., argv0=..., **options) is injected.
 
@@ -469,6 +486,7 @@ def run_exec_chain(run_one,path,process=None,max_execs=16,**options):
                 process.commit_exec(cause);path=cause.host_path
                 if process.child_report is not None and not history[:-1]:stdout=stderr='' # A spawned child's first image: what is captured so far is its parent's, copied by fork.
                 options.update(arguments=list(cause.argv[1:]),argv0=cause.argv[0],environment=cause.env)
+                simulator_options(options,cause.env)
                 cause.__traceback__=None;cause.__context__=None;cause.__cause__=None
             # Release retired Unicorn/hook cycles before constructing another
             # address space. Do not retain an ExecRequest traceback to that space.

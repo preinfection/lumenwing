@@ -233,7 +233,9 @@ class Cache:
     def open_file(self,path):
         file=path.open('rb'); self.files.append(file)
         prefix=read_at(file,0,24)
-        if not prefix[:16].startswith(b'dyld_v1  arm64e'): raise ValueError('Expected an ARM64e dyld shared cache')
+        # arm64e: the Mac's cache. Plain arm64: a simulator runtime's prebuilt dyld_sim_shared_cache_arm64 (iOS 27.2, read 2026-11-30), which has
+        # no slide info at all, so its pages are the file's bytes and need no pointer decoding.
+        if not (prefix[:16].startswith(b'dyld_v1  arm64e') or prefix[:16]==b'dyld_v1   arm64'+bytes(1)): raise ValueError('Expected an ARM64e or ARM64 dyld shared cache')
         header_size=struct.unpack_from('<I',prefix,16)[0]
         if header_size<456 or header_size>65536: raise ValueError('Unsupported shared-cache header size')
         header=read_at(file,0,header_size)
