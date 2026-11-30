@@ -27,6 +27,10 @@ class LaunchServices:
             self.kernel._port(name);self.sessions[session]=dict(page=name,region=region)
         return self.sessions[session]
     def handle(self,connection,message,request):
+        # The sender's own pid, from the audit trailer of its message (word 5, as libxpc reads it). Was this task's own pid, which held only while
+        # Xcode was this server's one client; measured 2026-11-29, real SimulatorTrampoline (a child task) checked in and then stopped as unknown.
+        audit=message.get('sender_audit') or b''
+        self.sender_pid=struct.unpack('<8I',audit)[5] if len(audit)==32 else struct.unpack('<8I',self.kernel._audit())[5]
         command=request.get('command')
         if message['id']!=0x40000000:raise ValueError(f"launchservicesd message id {message['id']:#x} is not the measured request id")
         if command==100:
@@ -190,7 +194,7 @@ class LaunchServices:
         self.next_asn=getattr(self,'next_asn',0)+1;asn=self.next_asn*0x1001
         # Inferred: a newly checked-in application joins the back of the front-to-back order until brought forward.
         self.order.append(asn);self.seed+=1
-        stored=dict(info);self.applications[asn]=dict(pid=struct.unpack('<8I',self.kernel._audit())[5],info=stored,session=session,deathport=request.get('deathport'),connection=connection)
+        stored=dict(info);self.applications[asn]=dict(pid=self.sender_pid,info=stored,session=session,deathport=request.get('deathport'),connection=connection)
         result=self.current(asn)
         self.kernel.record(dict(kind='launchservices',action='check-in',asn=hex(asn),bundle=info.get('CFBundleIdentifier'),type=info['ApplicationType']))
         return reply({'success':Bool(True),'result':result})
@@ -218,9 +222,11 @@ class LaunchServices:
         if asn in self.applications:return asn
         # Inferred: high word 1 is _LSASNCreateWithPid's pid form (low word = pid). Only this task's pid is resolvable,
         # to the application it checked in; anything else stops by name.
-        pid=struct.unpack('<8I',self.kernel._audit())[5]
-        mine=[a for a,app in self.applications.items() if app.get('pid')==pid]
-        if asn>>32==1 and asn&0xffffffff==pid and len(mine)==1:return mine[0]
+        # The pid form names the application checked in by that process, whoever asks: measured 2026-11-29, real Xcode asked about the ASN of
+        # real SimulatorTrampoline (a child task) after it checked in. Only one checked-in application per pid is resolvable; else stop by name.
+        pid=getattr(self,'sender_pid',None) or struct.unpack('<8I',self.kernel._audit())[5]
+        owned=[a for a,app in self.applications.items() if app.get('pid')==asn&0xffffffff]
+        if asn>>32==1 and len(owned)==1:return owned[0]
         raise ValueError(f'launchservicesd cannot resolve ASN {asn:#x} (task pid {pid})')
     def session_of(self,connection,session):
         if session==-2:session=connection.get('session')

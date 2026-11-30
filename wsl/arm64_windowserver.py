@@ -30,6 +30,11 @@ class WindowServer:
         """The console-devices port handed out by 29014. No message to it has been read or seen; stop by name."""
         self.kernel.record(dict(kind='windowserver',port='console-devices',id=message['id'],body=message['body'].hex()))
         raise ValueError(f'Message {message["id"]} to the console-devices port is not implemented')
+    def memory_alive(self,names):
+        """Whether these memory-object ports still exist. A port goes away when its last client mapping drops its send right; measured 2026-11-29 when
+        real SimulatorTrampoline, a second AppKit client, asked for the shared state after Xcode had mapped it. INFERENCE: these pages hold only a new
+        server's initial state (no posted changes), so a client after that gets new pages with the same contents."""
+        return all(self.kernel.ports.get(name) is not None and self.kernel.ports[name].get('kind')!='dead' for name in names)
     def new_memory(self,size,role,protection=1):
         span=(size+self.kernel.PAGE-1)&~(self.kernel.PAGE-1)
         region=ServerRegion(span,False)
@@ -418,7 +423,13 @@ class WindowServer:
             # application it is the front process, so the window group is ordered front. A second application stops.
             applications=getattr(self,'applications',{})
             if fields['psn'] not in applications:raise ValueError(f"Conditional order front for unregistered process {fields['psn']}")
-            if len(applications)!=1:raise ValueError('Conditional order front among several applications needs the front-process rule')
+            # Several applications (measured 2026-11-29: real SimulatorTrampoline, an AppKit service, beside Xcode). INFERENCE, the front-process rule:
+            # the first application to register stays the front process (nothing here makes another one front), so another application's
+            # conditional order front does nothing, as a background process's would. Recorded, not ordered.
+            front=getattr(self,'front_psn',None) or next(iter(applications))
+            if fields['psn']!=front:
+                self.kernel.record(dict(kind='windowserver',action='conditional order front skipped: not the front process',window=ident,psn=fields['psn'],front=front))
+                return
             for member in list(window.get('ordering_group') or (ident,)):
                 order='front' if member==ident or not self.windows[member].get('ordered') else self.windows[member]['order']
                 self._set_window_ordered(member,True,order,'group front conditionally')
@@ -599,7 +610,7 @@ class WindowServer:
             return dict(id=32100,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<I',connection),descriptors=[dict(name=name,disposition=20) for name in endpoints])
         if message['id']==32006:
             if message['body'] or message['descriptors']:raise ValueError('Malformed WindowServer shared-state request')
-            if not hasattr(self,'shared_state'):
+            if not hasattr(self,'shared_state') or not self.memory_alive(self.shared_state):
                 # These are real shared backing objects. Their required sizes
                 # are read from the client's mach_vm_map calls at0x18297ba58
                 # and0x18292f780. The new server has no posted state changes.
@@ -607,7 +618,7 @@ class WindowServer:
             return dict(id=32106,body=b'',descriptors=[dict(name=name,disposition=20) for name in self.shared_state])
         if message['id']==34006:
             if message['body'] or message['descriptors']:raise ValueError('Malformed WindowServer state-table request')
-            if not hasattr(self,'state_tables'):
+            if not hasattr(self,'state_tables') or not self.memory_alive(self.state_tables):
                 # Client mappings at0x182833154/1a4/1f8 establish these exact
                 # sizes and protections. Inferred table schema: an initially
                 # empty server has zero generations/counts and no entries.
@@ -713,7 +724,10 @@ class WindowServer:
             if count>128 or zero or len(body)!=52+padded:raise ValueError('Malformed WindowServer CreateApplication request')
             name=body[40:40+count].split(b'\0')[0].decode('utf8','replace')
             flag,d,tail=struct.unpack_from('<B3xII',body,40+padded)
-            audit_pid=struct.unpack('<8I',self.kernel._audit())[5] if hasattr(self.kernel,'_audit') else pid
+            # The sender's pid from its message's audit trailer. Was this task's own, which held only while Xcode was the one client; measured
+            # 2026-11-29: real SimulatorTrampoline (a child task, an NSApplication service) registers with this WindowServer too.
+            audit=message.get('sender_audit') or b''
+            audit_pid=struct.unpack('<8I',audit)[5] if len(audit)==32 else struct.unpack('<8I',self.kernel._audit())[5] if hasattr(self.kernel,'_audit') else pid
             if tail!=16 or pid!=audit_pid:raise ValueError(f'WindowServer CreateApplication differs from the measured shape: pid {pid}, tail {tail}')
             self.applications=getattr(self,'applications',{})
             self.applications[(high,low)]=dict(name=name,pid=pid,fields=(a,b,c,flag,d),endpoint=message['local'])

@@ -255,8 +255,11 @@ class Launchd:
                 self.services[request['name']]=request['port']
                 return self.success({'error':0})
             if request['flags']!=1:raise ValueError(f"bootstrap_register2 flags {request['flags']:#x} for {request['name']!r} are not implemented")
-            if request['name'] in self.per_pid_services:raise ValueError(f"bootstrap_register2 of {request['name']!r} when already registered is not implemented")
-            self.per_pid_services[request['name']]=request['port']
+            # Per pid, as the flag says: each process registers its own (every AppKit application registers com.apple.axserver; measured 2026-11-29 when
+            # real SimulatorTrampoline, a second application, registered it beside Xcode). Keyed by the requester's pid from its audit token.
+            key=(struct.unpack('<8I',self.caller())[5],request['name'])
+            if key in self.per_pid_services:raise ValueError(f"bootstrap_register2 of {request['name']!r} twice by pid {key[0]} is not implemented")
+            self.per_pid_services[key]=request['port']
             return self.success({'error':0})
         if message['id']==0x40000323:
             # Routine 803, domain 3, measured in client-claude3-c13: libxpc 0x184b91a84..adc sends {type 5, handle = own pid}
