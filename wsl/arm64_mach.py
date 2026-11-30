@@ -1117,6 +1117,47 @@ class MachVM:
             else:self.machine.mem_write(address,bytes(4));error=0
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
 
+        if number in (169,170) and os.environ.get('LUMENWING_CODESIGN')=='1': # csops from the executable's real code signature (arm64_codesign)
+            pid,operation,address,size=args[0]&0xffffffff,args[1]&0xffffffff,args[2],args[3]
+            event.update(operation=operation,pid=pid);error=0
+            import arm64_codesign
+            target=self.guest_pid if pid==0 else pid
+            path=self.main_path if target==self.guest_pid else arm64_codesign.executable_of(target)
+            if number==170 and not args[4]:error=22
+            elif path is None:error=3 # ESRCH: no such task in this run
+            elif number==170:
+                try:token=struct.unpack('<8I',bytes(self.read(args[4],32)))
+                except (UcError,ValueError):error=14
+                else:
+                    if token[5]!=target:error=3
+            signed=arm64_codesign.signature(path) if not error else None
+            if not error:
+                # CS_VALID|CS_SIGNED|CS_PLATFORM_BINARY for a signed Apple executable (this kernel loads only Apple's), 0 for an unsigned one. INFERENCE:
+                # the hardened-runtime and other flags a real kernel adds per binary are not derived here.
+                status=(0x1|0x20000000|0x4000000) if signed else 0
+                if operation==0: # CS_OPS_STATUS
+                    if address:
+                        if not self.writable_pointer(address,4):error=14
+                        else:self.machine.mem_write(address,struct.pack('<I',status))
+                elif operation in (7,16,11): # CS_OPS_ENTITLEMENTS_BLOB, CS_OPS_DER_ENTITLEMENTS_BLOB, CS_OPS_IDENTITY
+                    if not signed:error=22
+                    else:
+                        if operation==11:
+                            text=(signed['identity'] or '').encode()+bytes(1);blob=struct.pack('>II',0,8+len(text))+text # fake header (magic 0) + identifier, kern_proc.c
+                        else:blob=signed['entitlements' if operation==7 else 'der']
+                        if blob is None:
+                            # No such blob: xnu copies out an empty fake header (magic 0, length 8).
+                            blob=struct.pack('>II',0,8)
+                        if size<8:error=34 # ERANGE
+                        elif len(blob)>size:
+                            # Too small: the header alone, so the caller learns the length, and ERANGE (kern_proc.c).
+                            if not self.writable_pointer(address,8):error=14
+                            else:self.machine.mem_write(address,blob[:8]);error=34
+                        elif not self.writable_pointer(address,len(blob)):error=14
+                        else:self.machine.mem_write(address,blob)
+                elif operation==14:error=22 # CS_OPS_TEAMID: Apple platform binaries carry no team id
+                else:raise ValueError(f'csops operation={operation} is not implemented (LUMENWING_CODESIGN)')
+            event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
         if number in (169,170): # csops / csops_audittoken; kern_proc.c validation order.
             pid,operation,address,size=args[0]&0xffffffff,args[1]&0xffffffff,args[2],args[3]
             event.update(operation=operation)

@@ -278,6 +278,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         attach_current_process(kernel)
         result['machTraps']=kernel.events
         kernel.main_header=loader.main_header(); kernel.main_path=str(loader.main.path)
+        import arm64_codesign;arm64_codesign.register(kernel.guest_pid,kernel.main_path) # the run's process registry (LUMENWING_PROC_REGISTRY), for csops about other tasks
         if library_root is not None:
             roots=[library_root] if isinstance(library_root,(str,Path)) else list(library_root)
             apps=[p for p in path.resolve().parents if p.suffix=='.app']
