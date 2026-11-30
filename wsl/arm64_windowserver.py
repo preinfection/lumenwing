@@ -38,7 +38,7 @@ class WindowServer:
     def new_memory(self,size,role,protection=1):
         span=(size+self.kernel.PAGE-1)&~(self.kernel.PAGE-1)
         region=ServerRegion(span,False)
-        name=self.kernel.new_port('memory_object',receive=True,send=False,region=region,size=span,protection=protection,role=role)
+        name=self.kernel.new_port('memory_object',receive=True,send=False,region=region,size=span,protection=protection,role=role,server_held=True)
         self.kernel._port(name)
         return name
 
@@ -1324,7 +1324,7 @@ class WindowServer:
             if len(body)!=12 or message['descriptors']:raise ValueError('Malformed WindowServer refresh-timing request')
             ident=struct.unpack_from('<I',body,8)[0]
             if ident!=self.DISPLAY['id']:raise ValueError(f'Refresh timing requested for unknown display {ident}')
-            if not hasattr(self,'refresh_timing_memory'):
+            if not hasattr(self,'refresh_timing_memory') or not self.memory_alive((self.refresh_timing_memory,)):
                 self.refresh_timing_memory=self.new_memory(144,f'display {ident} refresh timing; no vblank samples',1)
                 if os.environ.get('LUMENWING_NOMINAL_REFRESH_PAGE')=='1' and os.environ.get('LUMENWING_HOST_VBLANK_PAGE')!='1':
                     # Opt-in: the page carries the same nominal fixed-rate timing the 33023 fallback below returns

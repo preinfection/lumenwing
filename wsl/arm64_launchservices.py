@@ -23,9 +23,15 @@ class LaunchServices:
             region=ServerRegion(INFO_PAGE_BYTES,False)
             # +8 is the session: the client's page cache files the page under it (block 0x185e323bc, CFDictionarySetValue) and looks it up by the session asked for (block 0x185c1137c). Left 0, every query mapped a new page.
             ctypes.memmove(region.address,struct.pack('<IIi',INFO_PAGE_VERSION,INFO_PAGE_BYTES,session),12)
-            name=self.kernel.new_port('memory_object',receive=True,send=False,region=region,size=INFO_PAGE_BYTES,protection=1,role=f'launchservices session {session} info page')
+            name=self.kernel.new_port('memory_object',receive=True,send=False,region=region,size=INFO_PAGE_BYTES,protection=1,role=f'launchservices session {session} info page',server_held=True)
             self.kernel._port(name);self.sessions[session]=dict(page=name,region=region)
-        return self.sessions[session]
+        entry=self.sessions[session]
+        if entry['page'] not in self.kernel.ports or self.kernel.ports[entry['page']].get('kind')=='dead':
+            # The port goes away when its last client mapping drops its send right (measured 2026-11-29 with a second client, real simctl after
+            # CoreSimulatorService). The page's state lives in the region, so a new port is made over the same region: every client sees one page.
+            name=self.kernel.new_port('memory_object',receive=True,send=False,region=entry['region'],size=INFO_PAGE_BYTES,protection=1,role=f'launchservices session {session} info page')
+            self.kernel._port(name);entry['page']=name
+        return entry
     def handle(self,connection,message,request):
         # The sender's own pid, from the audit trailer of its message (word 5, as libxpc reads it). Was this task's own pid, which held only while
         # Xcode was this server's one client; measured 2026-11-29, real SimulatorTrampoline (a child task) checked in and then stopped as unknown.

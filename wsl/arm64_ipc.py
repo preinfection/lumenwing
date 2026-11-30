@@ -978,6 +978,10 @@ class IPCKernel(ThreadedMachVM):
         if remaining>0:time.sleep(min(remaining,60_000_000_000)/1e9)
         self.timers.expire()
     def remove_port(self,name,port):
+        if port.get('server_held'):
+            # A port a built-in server owns (its memory objects) shares the guest's name space, so the client's last send right going away
+            # used to delete the server's own object; measured 2026-11-29: the next client was handed a dead name. Only the send right goes.
+            port['urefs']=0;port['send']=False;return
         request=port.pop('pdrequest',None)
         if request and port.get('receive') and port['kind']=='guest':
             # xnu ipc_port_destroy, ipc_notify_port_destroyed: a port with a port-destroyed request is not destroyed. Its receive right, with the messages queued in it, goes to the request's send-once right, in MACH_NOTIFY_PORT_DESTROYED. Measured asker: real libdispatch, once real LaunchServices connected, in the save panel rehearsal.
