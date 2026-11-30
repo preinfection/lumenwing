@@ -267,7 +267,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     BSD_SYSCALLS=BSD_SYSCALLS|{545}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
@@ -625,6 +625,10 @@ class MachVM:
         roots,bundle=self.file_roots if self.file_roots else ((),None)
         candidates=[os.path.join(str(root),path.lstrip('/')) for root in roots]
         if any(path==bundle or path.startswith(bundle+'/') for bundle in self.view_bundles()):candidates.insert(0,path)
+        # A library loaded from a root is known to the guest by that root's host path (the loader's image path), so code that builds file
+        # paths from its own bundle, such as NSBundle bundleForClass, asks for paths under it. Measured 2026-11-29: real CoreSimulator read
+        # <bundle>/XPCServices/...CoreSimulatorService.xpc/Contents/Info.plist through such a path, got nothing, and gave up on its service.
+        elif any(path==str(root) or path.startswith(str(root).rstrip('/')+'/') for root in roots):candidates.insert(0,path)
         return candidates
     def link_at(self,path):
         """The host path of the symlink this guest path names, if its last component is one, else None. A trailing slash follows it, as namei does."""
@@ -758,6 +762,11 @@ class MachVM:
             event.update(returnValue=error,soft=soft,hard=hard);self.bsd_finish(pc,error,bool(error));return
         if number==327: # issetugid: this guest process never changed identity.
             event.update(returnValue=0);self.bsd_finish(pc,0);return
+        if number==60: # umask(mask): xnu umask() sets the process's file creation mask to mask & ALLPERMS and returns the old one. Kept per process here and
+            # not applied to host files (they are created with the host's own mask). Measured asker 2026-11-29: a CoreSimulator service process.
+            args=read_x(self.machine,1)
+            old_mask=getattr(self,'file_mode_mask',0o022);self.file_mode_mask=args[0]&0o7777
+            event.update(returnValue=old_mask);self.bsd_finish(pc,old_mask);return
         if number==20: # getpid: the emulator is the one process the guest runs in.
             event.update(returnValue=self.guest_pid);self.bsd_finish(pc,self.guest_pid);return
         if number==286: # pthread_getugid_np: no per-thread identity was ever set here.
