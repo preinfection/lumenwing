@@ -22,6 +22,7 @@ EVFILT_TIMER = -7
 EVFILT_PROC = -5
 EVFILT_VNODE = -4
 NOTE_EXIT, NOTE_EXITSTATUS = 0x80000000, 0x04000000 # xnu sys/event.h
+NOTE_FORK, NOTE_EXEC = 0x40000000, 0x20000000
 # xnu sys/event.h EVFILT_TIMER fflags.
 NOTE_SECONDS, NOTE_USECONDS, NOTE_NSECONDS, NOTE_ABSOLUTE, NOTE_MACHTIME = 0x1, 0x2, 0x4, 0x8, 0x100
 # A knote with this QoS is in kqworkq's manager bucket: only the event manager thread receives it.
@@ -188,7 +189,17 @@ class KQueue:
         for queue in [self,*self.workloops.values()]:
             for kn in list(queue.knotes.values()):
                 if kn.filter!=EVFILT_PROC or kn.ident!=pid:continue
-                kn.sdata=status;kn.active=True
+                kn.sdata=status;kn.active=True;kn.proc_events=getattr(kn,'proc_events',0)|NOTE_EXIT|NOTE_EXITSTATUS
+                if kn.disabled:continue
+                if queue.workloop_id is None:self.kernel.kevent_wakeup(queue)
+                else:self.kernel.workloop_wakeup(queue)
+
+    def child_event(self,pid,note):
+        """A watched child forked or execed (NOTE_FORK, NOTE_EXEC): those of its knotes that asked fire, as proc_knote does."""
+        for queue in [self,*self.workloops.values()]:
+            for kn in list(queue.knotes.values()):
+                if kn.filter!=EVFILT_PROC or kn.ident!=pid or not kn.sfflags&note:continue
+                kn.proc_events=getattr(kn,'proc_events',0)|note;kn.active=True
                 if kn.disabled:continue
                 if queue.workloop_id is None:self.kernel.kevent_wakeup(queue)
                 else:self.kernel.workloop_wakeup(queue)
@@ -442,8 +453,7 @@ class KQueue:
                 if kn.flags&EV_ONESHOT:self.finish_oneshot(kn)
                 continue
             if kn.filter==EVFILT_PROC: # filt_proc: which watched events happened, and with NOTE_EXITSTATUS the wait status in data. A process ends once, so this is its only event.
-                fired=NOTE_EXIT&kn.sfflags
-                if kn.sfflags&NOTE_EXITSTATUS:fired|=NOTE_EXITSTATUS
+                fired=getattr(kn,'proc_events',NOTE_EXIT|NOTE_EXITSTATUS)&kn.sfflags;kn.proc_events=0
                 events.append(KEVENT_QOS.pack(kn.ident,kn.filter,kn.flags,kn.qos,kn.udata,fired,kn.xflags,kn.sdata,*kn.ext))
                 kn.active=False
                 if kn.flags&EV_DISPATCH:kn.disabled=True
@@ -468,7 +478,7 @@ class KQueue:
         kev[2] = flags
         if kind == EVFILT_WORKLOOP: return self.workloop_register(kev, fail, soft)
         process=self.kernel.__dict__.get('process_support')
-        if kind==EVFILT_PROC and (process is None or kev[5]&~(NOTE_EXIT|NOTE_EXITSTATUS)):
+        if kind==EVFILT_PROC and (process is None or kev[5]&~(NOTE_EXIT|NOTE_EXITSTATUS|NOTE_FORK|NOTE_EXEC)):
             raise ValueError(f'kqueue EVFILT_PROC (ident {ident:#x}, fflags {kev[5]:#x}) is not implemented beyond a child task and exit')
         if kind not in (EVFILT_USER, EVFILT_MEMORYSTATUS, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_PROC, -6, EVFILT_VNODE):
             raise ValueError(f'kqueue filter EVFILT_{FILTERS.get(kind, kind)} (ident {ident:#x}, flags {flags:#x}) is not implemented')
@@ -487,7 +497,8 @@ class KQueue:
             elif kind==EVFILT_PROC: # filt_procattach. Only a child of this task is known here: ESRCH otherwise, as for a process that is gone.
                 ended=process.child_exit_status(ident)
                 if ended is False:return fail(3)
-                kn.sdata=ended or 0;result=ended is not None
+                if kn.sfflags&NOTE_EXITSTATUS and ident not in process.children:return fail(13) # EACCES: only a parent may ask for the status, which is not known here for others
+                kn.sdata=ended or 0;result=ended is not None;kn.proc_events=NOTE_EXIT|NOTE_EXITSTATUS if result else 0
             elif kind==EVFILT_VNODE: # filt_vnodeattach: an open descriptor (EBADF otherwise), interest in sfflags. Measured asker 2026-11-29: real Xcode once
                 # CoreSimulator reached its service. INFERENCE, kept honest: changes made on the host or by another emulated process are not watched here,
                 # so the knote never fires; changes this process makes itself are not reported either.

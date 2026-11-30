@@ -16,7 +16,7 @@ MAX_READ=16*1024*1024
 def read_at(file,position,length):
     if position<0 or length<0 or length>MAX_READ or position+length>os.fstat(file.fileno()).st_size:
         raise ValueError('Shared-cache read exceeds file/buffer bounds')
-    file.seek(position); data=file.read(length)
+    data=os.pread(file.fileno(),length,position) # no shared file offset: forked tasks hold the same open files
     if len(data)!=length: raise ValueError('Truncated shared-cache read')
     return data
 

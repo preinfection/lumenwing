@@ -9,7 +9,7 @@ remains untouched. Attach at kernel construction; use run_exec_chain at the host
 runner boundary. Primary contracts: xnu spawn_internal.h/kern_exec.c and Apple's
 Libnotify notify_ipc.defs/libnotify.c. See outputs/codex/HANDOFF.md.
 """
-import contextvars,functools,gc,hashlib,json,os,signal,socket,struct,time
+import contextvars,functools,gc,hashlib,json,os,signal,socket,struct,sys,time
 from dataclasses import dataclass
 
 NDR=bytes((0,0,0,0,1,0,0,0))
@@ -45,6 +45,14 @@ class ExecRequest(ValueError):
     special_ports:dict=None # posix_spawn port actions: which special port -> this task's name for it
     def __str__(self):return f'exec-in-place requested: {self.guest_path}'
 
+_PARENT_IMAGE=[]
+def keep_parent_shared():
+    """In a forked child: what it inherited from its parent's image stays as it is, so its pages stay shared with the parent. Freeing or collecting it would
+    write to nearly every page and make each child copy its parent (measured 2026-11-30: about 110 MB a child, 35 children at once from real launchd_sim)."""
+    frame=sys._getframe();frames=[]
+    while frame is not None:frames.append(frame);frame=frame.f_back
+    _PARENT_IMAGE.append((frames,[dict(f.f_locals) for f in frames if f.f_code.co_name in ('run_image','_run_image')]))
+    gc.freeze()
 def child_environment(pid):
     """The host settings a forked child must not share with its parent. A child of real Xcode would otherwise poll the same input mailbox and take the user's clicks, write the same live and capture folders,
     and fork checkpoints of itself. It keeps its own live folder under the parent's, so its stops and reports can be read."""
@@ -378,6 +386,7 @@ class ProcessSupport:
             self.other_task_paths={parent:k.main_path} # The parent's path, kept for the new image's kernel.
             child_environment(os.getpid())
             if self.file_extensions is not None:self.file_extensions=self.file_extensions.fork()
+            keep_parent_shared()
             raise request
         os.close(writer);os.set_blocking(reader,False);theirs.close()
         link=self.world.add(ours,f'child {pid}')
@@ -387,6 +396,8 @@ class ProcessSupport:
             k._port(name);port=k.ports[name];port['transit_refs']=port.get('transit_refs',0)+1;port['send_transit']=port.get('send_transit',0)+1
             link.exported.setdefault(name,[0,0])[0]+=1
         self.children[pid]=dict(pipe=reader,data=b'',path=request.guest_path)
+        for link_up in self.world.links:
+            if link_up.label=='parent':link_up.send('forked',os.getpid())
         from arm64_codesign import TaskPaths;k.other_task_paths=getattr(k,'other_task_paths',None) or TaskPaths();k.other_task_paths[pid]=request.guest_path
         if pid_pointer:k.machine.mem_write(pid_pointer,struct.pack('<i',pid))
         event.update(childPid=pid,childPath=request.guest_path)
@@ -394,9 +405,18 @@ class ProcessSupport:
     def child_exit_status(self,pid):
         """For EVFILT_PROC: False if this is not a child, None while it runs, else its wait status. The child stays unreaped, so a later wait4 still gets it."""
         child=self.children.get(pid)
-        if child is None:return False
+        if child is None:
+            # Any live task can be watched on a Mac, not only a child. One of this run's: whether it has ended is the host's to say, polled in poll_children.
+            from arm64_codesign import executable_of
+            if executable_of(pid) is None or self.task_ended(pid):return False
+            self.__dict__.setdefault('watched_tasks',{})[pid]=None;return None
         self.read_child(child)
         return child.get('status')
+    @staticmethod
+    def task_ended(pid):
+        try:
+            with open(f'/proc/{pid}/stat') as stream:return stream.read().rsplit(')',1)[1].split()[0] in 'ZX'
+        except OSError:return True
     def read_child(self,child):
         """Take what the child's report pipe holds. EOF means it has ended; its status comes from its report, and a child with none shows as signalled, which wait4 then stops on by name."""
         if child.get('eof'):return
@@ -407,12 +427,22 @@ class ProcessSupport:
                     child['eof']=True
                     try:code=json.loads(child['data']).get('exitCode') if child['data'] else None
                     except ValueError:code=None
-                    child['status']=((code if isinstance(code,int) else 0)&255)<<8 if code is not None else 9
+                    child['status']=((code if isinstance(code,int) else 0)&255)<<8 if code is not None else self.crash_status(child)
                     return
                 child['data']+=chunk
         except BlockingIOError:pass
+    def crash_status(self,child):
+        """The wait status of a child that ended without an exit code. A guest trap (BRK, reported as CPU exception 7) is the SIGTRAP a Mac would send; anything else is this emulator's own stop, shown as SIGKILL."""
+        try:error=json.loads(child['data']).get('error') if child['data'] else None
+        except ValueError:error=None
+        return 5 if error and 'Guest CPU exception 7' in error else 9
     def poll_children(self):
         kqueue=getattr(self.kernel,'kqueue',None)
+        watched=self.__dict__.get('watched_tasks')
+        if watched and kqueue is not None and time.monotonic()>=self.__dict__.get('watch_tasks_at',0):
+            self.watch_tasks_at=time.monotonic()+.25
+            for pid in list(watched):
+                if self.task_ended(pid):del watched[pid];kqueue.child_exited(pid,0)
         for pid,child in list(self.children.items()):
             if child.get('eof'):continue
             self.read_child(child)
@@ -426,6 +456,11 @@ class ProcessSupport:
             os.close(child['pipe']);del self.children[pid]
             _,host=os.waitpid(pid,0)
             report=json.loads(child['data']) if child['data'] else None
+            if (report is None or not os.WIFEXITED(host) or report.get('error')) and os.environ.get('LUMENWING_SIM_PROCESSES')=='1':
+                # A launchd must outlive its jobs: the child's crash is its wait status, and its own report keeps the reason.
+                self.finished_children.append(dict(pid=pid,path=child['path'],exitCode=None,error=str((report or {}).get('error'))[:300]))
+                if status:self.kernel.machine.mem_write(status,struct.pack('<i',child.get('status',9)))
+                return pid
             if report is None or not os.WIFEXITED(host):raise ValueError(f"Child {pid} ({child['path']}) ended without a result, host status {host:#x}")
             if report.get('error'):raise ValueError(f"Child {pid} ({child['path']}) stopped: {report['error']}")
             self.finished_children.append(dict(pid=pid,path=child['path'],exitCode=os.WEXITSTATUS(host),stdout=report.get('stdout',''),stderr=report.get('stderr','')))
@@ -435,8 +470,10 @@ class ProcessSupport:
     def wait_call(self,args,pc,event):
         """wait4 and wait4_nocancel: xnu kern_exit.c. Only the forms measured so far; the others stop by name."""
         k=self.kernel;pid=struct.unpack('<i',struct.pack('<I',args[0]&0xffffffff))[0];status=args[1];options=args[2]&0xffffffff
-        if args[3]:raise ValueError('wait4 with rusage is not implemented')
-        if options&~1:raise ValueError(f'wait4 options {options:#x} are not implemented')
+        if args[3]:
+            if not k.writable_pointer(args[3],144):return k.bsd_return(pc,event,0,14)
+            k.machine.mem_write(args[3],bytes(144));event['rusageNotKept']=True # struct rusage: usage is not kept here, so it reads as zero; named in the trace
+        if options&~3:raise ValueError(f'wait4 options {options:#x} are not implemented')
         if pid==0 or pid<-1:raise ValueError(f'wait4 of a process group ({pid}) is not implemented')
         if status and not k.writable_pointer(status,4):return k.bsd_return(pc,event,0,14)
         candidates=[child for child in self.children if pid in (-1,child)]
@@ -477,6 +514,9 @@ class ProcessSupport:
         if request.special_ports and self.world is not None:
             if 4 in request.special_ports:k.special_ports[4]=request.special_ports[4]
             if 'registered' in request.special_ports:k.registered_ports=list(request.special_ports['registered'])
+        if self.world is not None:
+            for link in self.world.links:
+                if link.label=='parent':link.send('execed',os.getpid())
         if self.world is not None:self.carried_world=self.world.carry();self.world=None
         self.kernel=None
     def close(self):

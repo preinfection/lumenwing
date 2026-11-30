@@ -265,6 +265,11 @@ class Link:
         if port is None:return
         port['remote']=new;self.proxies[new]=old
         for message in port.pop('held',[]):self.forward(old,port,message)
+    def on_execed(self,pid):self.note_child(pid,0x20000000)
+    def on_forked(self,pid):self.note_child(pid,0x40000000)
+    def note_child(self,pid,note):
+        kqueue=getattr(self.kernel,'kqueue',None)
+        if kqueue is not None:kqueue.child_event(pid,note)
     def on_dead(self,remote):
         name=self.proxies.pop(remote,None)
         if name is not None:self.proxy_died(name)
