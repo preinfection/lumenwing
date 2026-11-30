@@ -88,6 +88,12 @@ class Link:
         """Right has been consumed by the sender, so transit_refs (and send_transit) already count it."""
         if right is None:return None
         k=self.kernel;name=right.name;port=k.ports[name]
+        if port['kind']=='dead' and right.kind in (17,18):
+            # The port died while this right was on its way: what arrives is MACH_PORT_DEAD, as for any right to a dead port.
+            port['transit_refs']=port.get('transit_refs',0)-1
+            if right.kind==17:port['send_transit']=port.get('send_transit',0)-1
+            if port.get('urefs',0)<=0 and port['transit_refs']<=0:k.remove_port(name,port)
+            return ('dead',)
         if right.kind==16:return self.export_receive(name,port)
         if right.kind not in (17,18):raise ValueError(f'Cross-task right kind {right.kind} is not implemented')
         if port.get('link') is self and port.get('remote') is not None:
@@ -103,6 +109,12 @@ class Link:
             port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
             if port['urefs']<=0 and port['transit_refs']<=0:self.kernel.remove_port(name,port)
             return ('token',)
+        if port['kind']=='fileport' and right.kind==17: # fileport_makeport's right: the open file itself crosses, as its descriptor
+            entry=port['entry'];fields={key:value for key,value in entry.items() if key not in ('handle','guard','knotes') and isinstance(value,(str,int,bool,bytes,type(None)))};index=None
+            if entry.get('handle') is not None:index=len(self.outgoing_fds);self.outgoing_fds.append(os.dup(entry['handle'].fileno()))
+            port['transit_refs']-=1;port['send_transit']-=1
+            if port['urefs']<=0 and port['transit_refs']<=0:k.remove_port(name,port)
+            return ('fileport',index,fields,type(entry.get('handle')).__name__,getattr(entry.get('handle'),'writer',False))
         if port['kind']=='task_name' and right.kind==17:
             # A task name right only names a task, so it crosses as that task's pid. First sent 2026-11-30 by the iOS UserEventAgent, its own.
             pid=port['pid'];port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
@@ -184,7 +196,7 @@ class Link:
         reply=self.bring(fields['reply']);descriptors=[]
         for d in fields['descriptors']:
             if d['kind']=='ool':descriptors.append(dict(kind='ool',data=d['data'],right=None));continue
-            right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name if right else 0,disposition=right.kind if right else d.get('disposition',17),right=right,dead=d.get('dead',False)))
+            right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name if right else 0,disposition=right.kind if right else d.get('disposition',17),right=right,dead=d.get('dead',False) or d['token']==('dead',)))
         return Message(fields['bits'],target,reply.name if reply else 0,None,fields['id'],fields['body'],descriptors,reply,fields['destination_type'],fields['audit'],auxiliary=fields['aux'])
     def sweep(self):
         """A proxy with no rights left: the owner stops counting them. A sender's message is always forwarded before this runs, so no-senders cannot overtake it."""
@@ -212,6 +224,22 @@ class Link:
         if form=='moved':return self.bring_receive(*token[1:])
         if form=='token':
             name=k.new_port('task_id_token',from_task=self.label);port=k.ports[name]
+            port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
+            return Right(name,17,17)
+        if form=='dead':return None
+        if form=='fileport':
+            _,index,fields,kind,writer=token;handle=None
+            if index is not None:
+                if type(index) is not int or not 0<=index<len(self.current_fds):raise ValueError('Invalid fileport descriptor index')
+                fd=os.dup(self.current_fds[index]);self.used_fds.add(index)
+                if kind=='SocketHandle':
+                    from arm64_sockets import SocketHandle
+                    handle=SocketHandle(socket.socket(fileno=fd))
+                elif kind=='HostPipeEnd':
+                    from arm64_mach import HostPipeEnd
+                    handle=HostPipeEnd(fd,writer)
+                else:handle=os.fdopen(fd,'r+b' if fields.get('writable') else 'rb',buffering=0)
+            name=k.new_port('fileport',entry=dict(fields,handle=handle));port=k.ports[name]
             port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
             return Right(name,17,17)
         if form=='task_name':

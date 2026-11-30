@@ -260,6 +260,21 @@ class IOKit:
             # version > 20140420. Reply: NDR, return code, uint64. Routine number by preprocessed device.defs (LP64).
             if body[8:]:raise ValueError('Malformed io_server_version request')
             return False,NDR+struct.pack('<iQ',0,20190926)
+        if port['kind']=='iokit_iterator' and message==2834:
+            # io_iterator_is_valid(iterator, &valid), named from real IOKit's IOIteratorIsValid: the registry here never changes under an iterator, so it stays valid.
+            if body:raise ValueError('Malformed io_iterator_is_valid request')
+            return False,NDR+struct.pack('<ii',0,1)
+        if port['kind']=='iokit_object' and message==2879 and port['object']['cls'] in ('IOPlatformExpertDevice','IORegistryRoot'):
+            # io_registry_entry_get_property_bin, as real IORegistryEntrySearchCFProperty sends it: NDR, plane and property name, options. Answered as 2889 below: nothing is on this device.
+            cursor=8;names=[]
+            for _ in range(2):
+                if len(body)<cursor+8:raise ValueError('Malformed io_registry_entry_get_property_bin request')
+                offset,count=struct.unpack_from('<II',body,cursor);cursor+=8
+                if offset or count>128 or len(body)<cursor+((count+3)&~3):raise ValueError('Malformed io_registry_entry_get_property_bin request')
+                names.append(body[cursor:cursor+count].split(bytes(1))[0].decode('utf8','replace'));cursor+=(count+3)&~3
+            if len(body)!=cursor+4 or names[1]=='IORegistryEntryPropertyKeys':raise ValueError(f'io_registry_entry_get_property_bin of {names} needs implementation; body={body.hex()[:300]}')
+            self.kernel.record(dict(kind='iokit',action='property-absent',cls=port['object']['cls'],property=names[1]))
+            return False,NDR+struct.pack('<i',kIOReturnNotFound)
         if port['kind']=='iokit_object' and message==2889 and port['object']['cls'] in ('IOPlatformExpertDevice','IORegistryRoot'):
             # io_registry_entry_get_property_bin_buf (device.defs): NDR, plane and property io_name_t (offset, count, bytes padded 4), options, buf u64, bufsize u64.
             # xnu is_io_registry_entry_get_property_bin_buf: a property the entry lacks is kIOReturnNotFound, a plain error reply, and real IORegistryEntryCreateCFProperty

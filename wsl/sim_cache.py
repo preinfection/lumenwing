@@ -98,7 +98,12 @@ class SimHostCache(Cache):
         if host is not None:
             unit = mapping.slide.page_size if mapping.slide else PAGE
             host_index = (mapping.host_start - host.address) // unit + index
-            if host.slide: return self.host.page(host, host_index, unsigned_auth, self.host_translate)
+            if host.slide:
+                key = (host.address, host_index, unsigned_auth); data = _PAGES.get(key)
+                if data is None:
+                    data = self.host.page(host, host_index, unsigned_auth, self.host_translate)
+                    if len(_PAGES) < PAGES_KEPT: _PAGES[key] = data
+                return data
             return self.host.read(host.address + host_index * unit, unit)
         if getattr(mapping, 'patched', False):
             if (index + 1) * PAGE > mapping.size: raise ValueError('Cache page exceeds mapping')
@@ -115,12 +120,21 @@ class SimHostCache(Cache):
             return self.host.read(address, size)
 
     def close(self):
+        if any(kept is self for kept in _OPEN.values()): return  # kept for the next image of this process, and for its forks
         super().close(); self.host.close()
+
+
+_OPEN = {}  # (simulator cache, host cache) -> the opened pair. A task forked from one that has it inherits it: opening and re-pointing took 10% of a start.
+_PAGES = {}  # decoded host pages, likewise inherited; bounded below
+PAGES_KEPT = 2048
 
 
 def open_cache(path):
     """The cache for this process: a simulator process (LUMENWING_SIM_ROOT, set by arm64_process.simulator_options) gets SimHostCache."""
     host = os.environ.get('LUMENWING_HOST_SHARED_CACHE')
     if os.environ.get('LUMENWING_SIM_ROOT') and host and os.path.basename(str(path)).startswith('dyld_sim_shared_cache'):
-        return SimHostCache(path, host)
+        cache = _OPEN.get((str(path), host))
+        if cache is None: cache = _OPEN[str(path), host] = SimHostCache(path, host)
+        else: cache.loaded_images = {}  # a new image's loader starts with none of the last one's linked images
+        return cache
     return Cache(path)

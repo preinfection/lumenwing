@@ -25,6 +25,23 @@ def require_no_input():
         raise ValueError('A scouting run takes no input: it proves nothing about a window, and is never for a click')
 
 
+def skips(error):
+    """LUMENWING_SCOUT_ALL=1: also answer an error where this kernel's own handler failed in an unexpected way, so one run collects a whole list. Never an exec,
+    a limit, a guest's own abort or fault, and nothing that failed while another thread was already running: those cannot be undone."""
+    if os.environ.get('LUMENWING_SCOUT_ALL')!='1' or not isinstance(error,(ValueError,OSError,KeyError,IndexError,TypeError,AttributeError,ArithmeticError)):return False
+    text=str(error)
+    if type(error).__name__=='ExecRequest' or 'measurement limit' in text or text.startswith('Guest ') or 'budget ended' in text:return False
+    import traceback
+    frames=traceback.extract_tb(error.__traceback__)
+    return not any(f.name in('switch','block','poll_when_idle','wake','report_and_exit') for f in frames)
+
+
+def described(error):
+    import traceback
+    if is_named_stop(error):return str(error)
+    return f"{type(error).__name__} {error} at "+' < '.join(f'{f.name}:{f.lineno}' for f in traceback.extract_tb(error.__traceback__)[-1:-4:-1])
+
+
 def is_named_stop(error):
     return type(error) is ValueError and any(text in str(error) for text in NAMED)
 
@@ -55,10 +72,10 @@ def guarded_bsd(kernel,number,pc,call):
     """A syscall with a named stop answers an error instead. These stops are raised before the call changes anything: that is what makes them retry-safe in a live run."""
     if not enabled():return call()
     try:return call()
-    except ValueError as error:
-        if not is_named_stop(error):raise
-        code=ENOENT if number==202 else ENOSYS
-        note(kernel,'syscall',f'{number}: {error}',f'errno {code}',pc)
+    except Exception as error:
+        if not (is_named_stop(error) or skips(error)):raise
+        code=ENOENT if number==202 else ENOSYS if is_named_stop(error) or not isinstance(error,OSError) else (error.errno or ENOSYS)
+        note(kernel,'syscall',f'{number}: {described(error)}',f'errno {code}',pc)
         kernel.bsd_finish(pc,code,True)
 
 

@@ -70,7 +70,7 @@ class CacheBridge(HostBridge):
                    '__objc_imageinfo','__objc_selrefs','__objc_msgrefs','__objc_classrefs','__objc_superrefs','__objc_protorefs',
                    '__objc_classlist','__objc_nlclslist','__objc_stublist','__objc_catlist','__objc_catlist2','__objc_nlcatlist',
                    '__objc_protolist','__objc_fork_ok','__objc_rawisa')
-    DYLD_API=frozenset(('_dyld_has_inserted_or_interposing_libraries','__dyld_get_shared_cache_uuid','__dyld_get_image_uuid','__dyld_shared_cache_real_path','__dyld_register_func_for_add_image','__dyld_register_for_image_loads','__dyld_register_for_bulk_image_loads','__dyld_register_func_for_remove_image',
+    DYLD_API=frozenset(('_dyld_for_each_installed_shared_cache','_dyld_shared_cache_iterate_text','_dyld_has_inserted_or_interposing_libraries','__dyld_get_shared_cache_uuid','__dyld_get_image_uuid','__dyld_shared_cache_real_path','__dyld_register_func_for_add_image','__dyld_register_for_image_loads','__dyld_register_for_bulk_image_loads','__dyld_register_func_for_remove_image',
         '__dyld_image_count','__dyld_get_image_header','__dyld_get_image_name','__dyld_get_image_vmaddr_slide','__NSGetExecutablePath','__dyld_objc_class_count','__dyld_for_each_objc_class','__dyld_for_each_objc_protocol','_dyld_shared_cache_some_image_overridden','_dyld_image_path_containing_address','__dyld_lookup_section_info','__dyld_get_prog_image_header','__dyld_get_shared_cache_range','__dyld_for_objc_header_opt_ro','__dyld_for_objc_header_opt_rw','__dyld_is_preoptimized_objc_image_loaded',
         '__dyld_objc_register_callbacks','__dyld_get_lib_msg_send_offsets','__dyld_get_objc_selector','__dyld_initializer','__dyld_is_memory_immutable','_NSVersionOfLinkTimeLibrary','_dyld_get_program_sdk_version_token','_dyld_get_program_minos_version_token','_dyld_version_token_get_platform','_dyld_version_token_at_least',
         '_dyld_get_active_platform','_dyld_get_base_platform','_dyld_is_simulator_platform','_dyld_process_is_restricted','_dyld_sdk_at_least','_dyld_minos_at_least',
@@ -451,7 +451,12 @@ class CacheBridge(HostBridge):
             self.write(a,self.cache.read(self.cache.base+88,16)); return 1
         if name=='__dyld_image_count': return len(self.loader.listed_images())
         if name in ('__dyld_get_image_header','__dyld_get_image_name','__dyld_get_image_vmaddr_slide'):
-            images=self.loader.listed_images(); index=a&0xffffffff
+            index=a&0xffffffff; loader=self.loader
+            # A loop over the images asks by index, three calls each. While it stays on or steps past the last index, and nothing was loaded, the list is the one
+            # it just had: checking every image's dependencies each time was 17% of a starting iOS process (py-spy, 2026-11-30).
+            mark=(len(loader.images),len(loader.delayed),loader.__dict__.get('delayed_changes',0),len(loader.fixed)); last=self.__dict__.get('image_loop')
+            images=last[2] if last is not None and last[0]==mark and 0<=index-last[1]<=1 and index else loader.listed_images()
+            self.image_loop=(mark,index,images)
             if index>=len(images): return 0
             if name.endswith('header'): return self.image_header(images[index])
             if name.endswith('name'): return self.image_path(images[index])
@@ -502,6 +507,24 @@ class CacheBridge(HostBridge):
                 return Invocation(invoke,(b,address,int(self.objc_image_loaded(index)),stop),label=title,complete=halt_if_stopped)
             sequence.calls=LazyCalls(len(found),reached)
             return sequence
+        if name=='_dyld_for_each_installed_shared_cache':
+            # dyld_for_each_installed_shared_cache(block): caches found on disk. None is reported: a dyld_shared_cache_t handle would need that whole API here. Noted in the trace.
+            event.update(note='no installed cache enumerated'); return 0
+        if name=='_dyld_shared_cache_iterate_text':
+            # dyld_shared_cache_iterate_text(uuid, block): the block once per image of this process's cache, from the header's text-image table (offset 136: uuid, load
+            # address, size, path offset). Another uuid: no other cache is on this disk, -1. struct dyld_shared_cache_dylib_text_info, mach-o/dyld_priv.h. Asked by real iOS logd's clients.
+            from arm64_callbacks import Invocation,LazyCalls,Sequence
+            if self.read(a,16)!=bytes(self.cache.read(self.cache.base+88,16)): return -1
+            offset,count=struct.unpack('<QQ',bytes(self.cache.read(self.cache.base+136,16)))
+            if count>32768: raise ValueError('Cache text-image table exceeds budget')
+            rows=bytes(self.cache.read(self.cache.base+offset,32*count)); invoke=struct.unpack('<Q',self.read(b+16,8))[0]
+            info=self.__dict__.get('text_info')
+            if info is None: info=self.text_info=self.alloc(bytes(56))
+            def reached(position):
+                uuid,address,size,path=struct.unpack_from('<16sQII',rows,32*position)
+                self.write(info,struct.pack('<QQQ16sQQ',2,address,size,uuid,self.cache.base+path,address-self.cache.base))
+                return Invocation(invoke,(b,info),label=name)
+            sequence=Sequence([],result=0); sequence.calls=LazyCalls(count,reached); return sequence
         if name=='__dyld_launch_mode':
             # dyld-1330 APIs::_dyld_launch_mode: no prebuilt main loader,
             # saved closure or interposing in this loader. Its cache bit is
@@ -666,7 +689,12 @@ class CacheBridge(HostBridge):
             return vm+slide+position-fileoff
         table=linkedit(symoff); pool=linkedit(stroff); best={}
         for first,number,allow_stabs in ((global_start,global_count,True),(local_start,local_count,False)):
-            data=self.read(table+first*16,number*16) if number else b''
+            if not number:data=b''
+            else:
+                try:data=self.read(table+first*16,number*16)
+                except ValueError:
+                    if not hasattr(image,'cache'):raise
+                    data=image.cache.read(table+first*16,number*16) # a simulator's host library: its symbol table is only in the host cache's file, not in guest memory
             for strx,kind,section,desc,value in struct.iter_unpack('<IBBHQ',data):
                 if kind&0xe!=0xe or (not allow_stabs and kind&0xe0): continue # N_SECT; only locals exclude stabs, as dyld's code does.
                 per=best.setdefault(section,{})

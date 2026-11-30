@@ -425,6 +425,7 @@ class KQueue:
         On the workqueue kqueue, manager chooses the manager bucket (True) or the others (False)."""
         events = []
         for kn in list(self.knotes.values()):
+            if len(events)>=16: break # WQ_KEVENT_LIST_LEN, whatever the filter: more would run past libdispatch's list (measured: 23 Mach messages at once ended real iOS logd)
             if not kn.active or kn.disabled: continue
             if manager is not None and manager != bool(kn.qos & PRIORITY_EVENT_MANAGER_FLAG): continue
             if getattr(kn,'deferdelete',False):

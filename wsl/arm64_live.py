@@ -58,6 +58,25 @@ def source_hashes():
         if path and (name.startswith('arm64_') or name=='dyld_cache') and name!='arm64_live':
             with open(path,'rb') as stream:hashes[name]=hashlib.sha256(stream.read()).hexdigest()[:16]
     return hashes
+STAMPS={}
+def stamps():
+    """Size and change time of every kernel module's source: a stat each, where a hash would read them all."""
+    out={}
+    for name,module in list(sys.modules.items()):
+        path=getattr(module,'__file__',None)
+        if path and path.endswith('.py') and (name.startswith('arm64_') or name in('dyld_cache','sim_cache')) and name!='arm64_live':
+            info=os.stat(path);out[name]=(info.st_size,info.st_mtime_ns)
+    return out
+def refresh():
+    """LUMENWING_FRESH_CODE=1, between an exec and the new image, when no guest is loaded: modules edited since this process's code was loaded are run again.
+    A development aid: the run says so (freshCode in its report), and only a run from a clean start verifies a change."""
+    current=stamps();changed=[name for name,stamp in current.items() if STAMPS.setdefault(name,stamp)!=stamp];problems=[]
+    if changed:
+        for name in sorted(current,key=lambda name:(RANKS.get(name,6),name)):
+            try:patch_module(sys.modules[name],edited=name in changed)
+            except Exception as problem:problems.append(f'{name}: {problem}')
+        STAMPS.update(current)
+    return dict(changed=sorted(changed),problems=problems)
 RANKS={'dyld_cache':0,'arm64_mach':1,'arm64_bridge':1,'arm64_threads':2,'arm64_ipc':3,'arm64_launchd':4,'arm64_xpc_peer':5} # Parents before those computing from them.
 class LiveSession:
     def __init__(self,folder,snapshot,result,kernel=None):

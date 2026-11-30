@@ -183,6 +183,7 @@ class HostPipeEnd:
     def close(self):
         if not self.closed:self.closed=True;os.close(self.fd)
 
+_BUILDS={} # build manifest path -> its ProductBuildVersion
 class HostRegion:
     """Host memory behind one guest mapping, released as the guest unmaps it."""
     def __init__(self,span,noreserve):
@@ -267,7 +268,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((12,37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((430,431,12,37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,90}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
@@ -338,8 +339,10 @@ class MachVM:
         from pathlib import Path
         manifest=(Path(host) if host else cache.path).parent.parent/'BuildManifest.plist'
         if manifest.is_file():
-            import plistlib
-            with manifest.open('rb') as file:self.os_build=plistlib.load(file).get('ProductBuildVersion')
+            if str(manifest) not in _BUILDS: # 9% of an iOS process's start when parsed each time; forked tasks inherit it
+                import plistlib
+                with manifest.open('rb') as file:_BUILDS[str(manifest)]=plistlib.load(file).get('ProductBuildVersion')
+            self.os_build=_BUILDS[str(manifest)]
         # libsyscall/mach/mach_init.c uses these public ABI globals. Core
         # provider libraries are bridged, so establish the virtual kernel's
         # task and page parameters before native dependent initializers run.
@@ -503,6 +506,8 @@ class MachVM:
         # CPUFAMILY_UNKNOWN, 0, from memory of mach/machine.h: this emulated CPU is no Apple chip, and none is claimed. Measured asker: real AppleSystemInfo, from real DVTFoundation, r70. Type uint32: from memory. The OID is this kernel's own.
         # KERN_HOSTNAME, number from memory of sys/sysctl.h: 'localhost', xnu's until someone sets a name, from memory. This PC's real name stays out of the guest. Measured asker: real gethostname, from real CoreSimulator, r70.
         table['kern.hostname']=((1,10),b'localhost\0')
+        table['hw.cputype']=((6,0x10043),struct.pack('<i',0x0100000c)) # CPU_TYPE_ARM64
+        table['hw.cpusubtype']=((6,0x10044),struct.pack('<i',2)) # CPU_SUBTYPE_ARM64E, as this kernel's host_info answers
         table['hw.cpufamily']=((6,0x10040),struct.pack('<I',0))
         # One emulated CPU, so one package, as hw.ncpu above. Measured asker: real ASI_NumberOfCPUs, from real DVTLocalComputerLocator, r70.
         table['hw.packages']=((6,0x10041),struct.pack('<i',1))
@@ -810,6 +815,20 @@ class MachVM:
                 if ours:os.kill(target,9)
                 else:error=3
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
+        if number==430: # fileport_makeport(fd,*port), xnu kern_descrip.c: a send right that names the open file. First needed 2026-11-30: xpc_fd_create in real iOS daemons.
+            fd,pointer=args[0]&0xffffffff,args[1];entry=self.files.get(fd);error=0
+            if entry is None:error=9
+            elif not self.writable_pointer(pointer,4):error=14
+            elif entry.get('kqueue'):error=22
+            else:
+                name=self.new_port('fileport',entry=entry,send=True);self.machine.mem_write(pointer,struct.pack('<I',name))
+            event.update(descriptor=fd,returnValue=error);self.bsd_finish(pc,error,bool(error));return
+        if number==431: # fileport_makefd(port): a descriptor for the same open file, close-on-exec, as xnu makes it.
+            port=self.ports.get(args[0]&0xffffffff)
+            if port is None or port['kind']!='fileport':event.update(returnValue=22);self.bsd_finish(pc,22,True);return
+            fd=self.lowest_descriptor();self.files[fd]=port['entry'];support=self.__dict__.get('process_support')
+            if support is not None:support.cloexec.add(fd)
+            event.update(returnValue=fd);self.bsd_finish(pc,fd);return
         if number==12: # chdir(path), xnu vfs_syscalls.c. Kept for the task (spawn and exec inherit it); a relative path then resolves from it in host_path.
             # The host process stays where it is. First needed 2026-11-30: real xpcproxy_sim, for a job's working directory.
             path=self.c_string(args[0]);event['path']=path;host=self.host_path(path);error=0 if host is not None and os.path.isdir(host) else 20 if host is not None else 2
@@ -1132,6 +1151,17 @@ class MachVM:
             if policy=='Quarantine' and call==87 and os.environ.get('LUMENWING_CHILD_TASK'):
                 event.update(policy=policy,call=call,returnValue=0,note='quarantine accepted, not enforced')
                 self.bsd_finish(pc,0,False);return
+            if policy=='Sandbox' and call==2 and os.environ.get('LUMENWING_SIM_PROCESSES')=='1':
+                # sandbox_check: {u64 *result, pid, operation name, filter type, filter, flags}; result 0 is allowed, 1 denied (read in libsystem_sandbox 0x25b3fdd30-0x25b3fdf5c,
+                # 2026-11-30). No task here has a sandbox, so nothing is denied: what a Mac answers for an unsandboxed process. ENOPOLICY read as "denied": real
+                # SpringBoard gave up on RunningBoard and real CoreData on its store. Simulator boots only; other runs keep the answer their results were measured with.
+                try:
+                    result,pid,operation=struct.unpack('<3Q',bytes(self.read(args[2],24)))
+                    if result and not self.writable_pointer(result,8):raise ValueError('result pointer')
+                except (ValueError,UcError):event.update(policy=policy,call=call,returnValue=14);self.bsd_finish(pc,14,True);return
+                if result:self.machine.mem_write(result,bytes(8))
+                event.update(policy=policy,call=call,pid=pid,operation=self.c_string(operation) if operation else '',returnValue=0)
+                self.bsd_finish(pc,0,False);return
             event.update(policy=policy,call=call,returnValue=103)
             import arm64_scout
             if arm64_scout.enabled():arm64_scout.note(self,'mac policy',f'{policy} call {call}','errno 103 (ENOPOLICY)',pc) # silent until now: no stop, so never listed
@@ -1215,8 +1245,12 @@ class MachVM:
             if length and end>=1<<64:error=22 # EINVAL
             elif not cursor and length and behaviour in (5,7):error=22 # MADV_FREE, MADV_FREE_REUSABLE at page zero, refused under __arm64__.
             else:
-                for first,last in sorted(self.claimed()):
-                    if first<=cursor<last:cursor=last
+                for first,last,_ in self._overlapping_regions(cursor,end): # usually one mapping covers it
+                    if first<=cursor:cursor=max(cursor,last+1)
+                    else:break
+                if cursor<end:
+                    for first,last in sorted(self.claimed()):
+                        if first<=cursor<last:cursor=last
                 error=0 if cursor>=end else 12 # ENOMEM: part of the range is not mapped.
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
         if number==228: # fgetattrlist(fd,attrlist,buffer,size,options): the volume query libxpc's bundle resolver makes.

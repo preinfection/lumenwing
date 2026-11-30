@@ -46,6 +46,7 @@ class ExecRequest(ValueError):
     def __str__(self):return f'exec-in-place requested: {self.guest_path}'
 
 _PARENT_IMAGE=[]
+if os.environ.get('LUMENWING_FRESH_CODE')=='1':import arm64_live;arm64_live.STAMPS.update(arm64_live.stamps())
 def keep_parent_shared():
     """In a forked child: what it inherited from its parent's image stays as it is, so its pages stay shared with the parent. Freeing or collecting it would
     write to nearly every page and make each child copy its parent (measured 2026-11-30: about 110 MB a child, 35 children at once from real launchd_sim)."""
@@ -630,6 +631,11 @@ def run_exec_chain(run_one,path,process=None,max_execs=16,**options):
             # Release retired Unicorn/hook cycles before constructing another
             # address space. Do not retain an ExecRequest traceback to that space.
             gc.collect()
+            if os.environ.get('LUMENWING_FRESH_CODE')=='1':
+                import arm64_live
+                fresh=arm64_live.refresh()
+                if fresh['changed'] and os.environ.get('LUMENWING_CHILD_WATCH'):
+                    with open(os.path.join(os.environ['LUMENWING_CHILD_WATCH'],'fresh-code.json'),'w') as stream:json.dump(fresh,stream)
     finally:process.close()
 
 class NotifyService:

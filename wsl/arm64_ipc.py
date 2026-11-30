@@ -798,7 +798,8 @@ class IPCKernel(ThreadedMachVM):
             options=args[4]&0xffffffff
             if options&~0x22f:raise ValueError(f'getattrlist options {options:#x} are not implemented')
             # xnu takes a volume request down a separate path (getvolattrlist) whose common attributes differ; only those already derived go there.
-            if volume and (common&~0x8806060e or options&8):raise ValueError(f'getattrlist volume request common={common:#x} options={options:#x} is not implemented')
+            # PACK_INVAL_ATTRS only adds defaults for attributes a volume lacks, and every one accepted here is answered.
+            if volume and (common&~0x8806060e if common!=0x80000200 else 0):raise ValueError(f'getattrlist volume request common={common:#x} options={options:#x} is not implemented')
             if options&8 and not common&0x80000000:self.bsd_return(pc,event,0,22);return True # PACK_INVAL requires RETURNED_ATTRS: EINVAL.
             if volume and fork:raise ValueError(f'getattrlist volume request with extended attributes {fork:#x} is not implemented')
             if fork and not options&0x20:self.bsd_return(pc,event,0,22);return True # xnu: extended attributes require FSOPT_ATTR_CMN_EXTENDED.
@@ -806,6 +807,7 @@ class IPCKernel(ThreadedMachVM):
             # unless the caller takes RETURNED_ATTRS. Real Foundation reads the failure as "no class". A real Mac's APFS would report one.
             if common&0x40000000 and not common&0x80000000:self.bsd_return(pc,event,0,22);return True
             info=os.lstat(host) if options&1 else os.stat(host)
+            if volume and common&0x200:info=os.stat(self.host_path('/') or host) # INFERENCE: a volume's creation time is its root folder's. First asked by real CoreData, opening a store.
             payload=self.attribute_payload(path,host,info,common,volume,directory,options,fork=fork,file=file)
             if isinstance(payload,int):self.bsd_return(pc,event,0,payload);return True
             # xnu: a buffer under 4 bytes is ERANGE; a short one gets what fits, and the length word says so unless FSOPT_REPORT_FULLSIZE.
@@ -1104,6 +1106,14 @@ class IPCKernel(ThreadedMachVM):
         if task==self.SELF and port and port['kind']=='guest':return self.port_mod_refs(task,name,0,0xffffffff)
         return super().port_deallocate(task,name)
     def kernel_rpc(self,port,name,message,bits,body):
+        import arm64_scout
+        if not arm64_scout.enabled():return self._kernel_rpc(port,name,message,bits,body)
+        try:return self._kernel_rpc(port,name,message,bits,body)
+        except Exception as error:
+            if not (arm64_scout.is_named_stop(error) or arm64_scout.skips(error)):raise
+            arm64_scout.note(self,'kernel rpc',f'{message} to a {port["kind"]} port: {arm64_scout.described(error)}',f'MIG {arm64_scout.MIG_BAD_ID}')
+            return False,bytes((0,0,0,0,1,0,0,0))+struct.pack('<i',arm64_scout.MIG_BAD_ID)
+    def _kernel_rpc(self,port,name,message,bits,body):
         if port['kind']=='task' and message==4817:
             from arm64_memory_entry import make_entry
             return make_entry(self,bits,body)

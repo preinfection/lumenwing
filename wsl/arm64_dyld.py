@@ -12,7 +12,16 @@ PAGE=4096; MAX_BYTES=256*1024*1024; UINT64_MASK=(1<<64)-1
 
 class UnavailableArchitecture(ValueError): pass
 
+_VIEW_BASES={}
 def view_bases(root,depth=5):
+    """walk_bases, kept for this process and the tasks forked from it (it was 11% of an iOS process's start). The run's own writable home, which
+    changes while it runs, is walked each time."""
+    import os
+    key=(str(root),depth);home=os.environ.get('LUMENWING_WRITABLE_ROOT')
+    if os.environ.get('LUMENWING_SIM_PROCESSES')!='1' or home and os.path.realpath(key[0])==os.path.realpath(home):return walk_bases(root,depth)
+    if key not in _VIEW_BASES:_VIEW_BASES[key]=walk_bases(root,depth)
+    return list(_VIEW_BASES[key])
+def walk_bases(root,depth=5):
     """Real directories a library root's view covers: the root, plus targets of symlinks staged inside it near the top, as
     MobileDevice's root has for /Library/Apple/System. Such a link is part of the view, so it may leave the root's own tree."""
     import os
@@ -190,6 +199,11 @@ def rebase(machine,image):
             for _ in range(count): apply(); offset=(offset+8+skip)&UINT64_MASK
             if op==0x70: offset=(offset+cursor.leb())&UINT64_MASK
         else: raise ValueError(f'Unsupported rebase opcode {op:#x}')
+
+def image_slide(index):
+    """Where the index-th disk image goes, 256 MB apart. The first 1280 stay below the stack (0x7000000000); later ones go to 2 TB and up, clear of the
+    stack, the C heap and Mach VM (from 16 TB). Measured 2026-11-30: real SpringBoard loads over 1,500 images, and one landed on the stack."""
+    return (0x1000000000 if index<1280 else 0x20000000000)+index*0x10000000
 
 def find_export(image,name,visited=None):
     if image is None: return None
@@ -451,7 +465,7 @@ class Loader:
         if path in self.cache:
             self.finish_incomplete(self.cache[path])
             return self.cache[path]
-        library=parsed if parsed is not None else Image(path,0x1000000000+len(self.images)*0x10000000,self.allow_arm64e)
+        library=parsed if parsed is not None else Image(path,image_slide(len(self.images)),self.allow_arm64e)
         library.resolver_bridge=self.bridge
         self.check_registration(library)
         self.images.append(library); self.cache[path]=library
@@ -489,7 +503,7 @@ class Loader:
             if path in self.cache:
                 self.finish_incomplete(self.cache[path])
                 image.dependencies.append(self.cache[path]); continue
-            try: library=Image(path,0x1000000000+len(self.images)*0x10000000,self.allow_arm64e)
+            try: library=Image(path,image_slide(len(self.images)),self.allow_arm64e)
             except UnavailableArchitecture as exc:
                 if not dependency['weak']: raise
                 self.unavailable_weak_libraries.append(dict(image=str(image.path),library=dependency['path'],reason=str(exc)))
