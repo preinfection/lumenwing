@@ -149,8 +149,9 @@ class ProcessSupport:
     def attach_world(self,kernel):
         from arm64_ipc import Right
         from arm64_task_link import TaskWorld
-        if self.world is not None:raise ValueError('exec in a task with links to other tasks is not implemented')
+        carried=self.__dict__.pop('carried_world',None)
         self.world=TaskWorld(kernel);kernel.process_support=self
+        if carried is not None:self.world.restore(carried) # exec in place: the links, the bootstrap port and the rights passed through to children
         # launchd starts a Mac app with /dev/null on 0. Real Foundation's standard input handle is -1 without it, and real NSTask then cannot build its file actions (measured). Only with child tasks on. 1 and 2 stay the captured streams.
         if 0 not in self.files:self.files[0]=dict(path='/dev/null',host=os.devnull,directory=False,position=0,handle=open(os.devnull,'rb'),access=0) # self.files: attach hands these to the kernel just after this.
         if self.parent_link is not None:
@@ -274,14 +275,14 @@ class ProcessSupport:
             if host is None:return 0,2
             if os.path.normpath(path)!=os.path.abspath(host):
                 # Known limit, with child tasks on: argv[0] is the guest's, but this image's own executable path reads as the host path. Small tools do not look; a tool that does may stop or misbehave.
-                if not (self.spawn_children and number==244 and not flags&SETEXEC):raise ValueError('exec through a view alias needs guest executable-path plumbing; not implemented')
+                if not self.spawn_children:raise ValueError('exec through a view alias needs guest executable-path plumbing; not implemented')
                 event.update(hostPathForGuest=host)
             if not os.path.isfile(host) or not os.access(host,os.X_OK):return 0,13
             with open(host,'rb') as file:header=file.read(32)
             if len(header)!=32:return 0,8
             magic,cpu=struct.unpack_from('<II',header)
             universal=magic in (0xbebafeca,0xbfbafeca)
-            if universal and not (self.spawn_children and number==244 and not flags&SETEXEC):raise ValueError('exec of a universal Mach-O is not implemented')
+            if universal and not self.spawn_children:raise ValueError('exec of a universal Mach-O is not implemented')
             if not universal: # A universal child: the runner's own loader picks its arm64 slice, or stops by name.
                 if magic!=0xfeedfacf:return 0,8
                 if cpu!=0x100000c:return 0,86 # EBADARCH, not ENOEXEC (which spawnp retries with a shell).
@@ -418,6 +419,7 @@ class ProcessSupport:
             entry=self.files.pop(fd,None)
             if entry and entry['handle'] is not None and not any(other is entry for other in self.files.values()):entry['handle'].close()
         self.cloexec.clear();self.transitions.append(dict(path=request.guest_path,argv=list(request.argv),pid=self.kernel.guest_pid))
+        if self.world is not None:self.carried_world=self.world.carry();self.world=None
         self.kernel=None
     def close(self):
         for entry in self.files.values():
@@ -446,21 +448,45 @@ class ProcessSupport:
         self.__dict__.get('children',{}).clear()
 
 SIM_CACHE='System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64'
-def simulator_options(options,env):
+SIM_PLATFORMS=frozenset((7,8,9,12)) # iOS, tvOS, watchOS, visionOS simulators (mach-o/loader.h PLATFORM_*)
+_HOST_VIEW={}
+def binary_platform(path):
+    """LC_BUILD_VERSION's platform of a Mach-O's arm64 slice, or None."""
+    from arm64_codesign import slice_offset
+    with open(path,'rb') as stream:
+        stream.seek(slice_offset(path));header=stream.read(32)
+        if len(header)!=32 or struct.unpack_from('<I',header)[0]!=0xfeedfacf:return None
+        count,size=struct.unpack_from('<II',header,16);commands=stream.read(size)
+    at=0
+    for _ in range(count):
+        kind,length=struct.unpack_from('<II',commands,at)
+        if kind==0x32:return struct.unpack_from('<I',commands,at+8)[0]
+        at+=length
+    return None
+def simulator_options(options,env,path=None):
     """Opt-in (LUMENWING_SIM_PROCESSES=1): an image started with DYLD_ROOT_PATH is a simulator process. On a Mac, dyld then loads dyld_sim from that
     root, which loads the runtime's own shared cache. This emulator stands in for dyld, so it goes straight to that cache and makes the runtime root
     the only library root, so the runtime's libraries are found, not the Mac's. The root is a guest path, found under the current library roots.
     Read 2026-11-30: the iOS 27.2 runtime ships RuntimeRoot/sbin/launchd_sim, usr/lib/dyld_sim and a prebuilt arm64 dyld_sim_shared_cache_arm64."""
-    if os.environ.get('LUMENWING_SIM_PROCESSES')!='1' or not env or not env.get('DYLD_ROOT_PATH'):return
+    if os.environ.get('LUMENWING_SIM_PROCESSES')!='1':return
+    if path is not None:
+        # The Mac's own cache and roots, kept from the first image: a simulator task can exec a Mac one, and the reverse (launchd_sim_trampoline, a
+        # macOS binary in the runtime, spawns launchd_sim). As dyld does, the binary's own platform decides, not the variable alone.
+        _HOST_VIEW.setdefault('shared_cache',options.get('shared_cache'));_HOST_VIEW.setdefault('library_root',options.get('library_root'))
+        options.update(_HOST_VIEW);os.environ.pop('LUMENWING_SIM_ROOT',None)
+        if binary_platform(path) not in SIM_PLATFORMS:return
+        if not env or not env.get('DYLD_ROOT_PATH'):raise ValueError(f'Simulator binary {path} started without DYLD_ROOT_PATH')
+    elif not env or not env.get('DYLD_ROOT_PATH'):return
     guest=env['DYLD_ROOT_PATH'].rstrip('/')
     roots=options.get('library_root') or []
+    roots=[roots] if isinstance(roots,(str,os.PathLike)) else list(roots)
     host=next((os.path.join(str(root),guest.lstrip('/')) for root in roots if os.path.isdir(os.path.join(str(root),guest.lstrip('/')))),None)
     if host is None and os.path.isdir(guest):host=guest
     if host is None:raise ValueError(f'Simulator process: DYLD_ROOT_PATH {guest!r} is under no library root')
     cache=os.path.join(host,SIM_CACHE)
     if not os.path.isfile(cache):raise ValueError(f'Simulator process: no simulator shared cache at {cache!r}')
     os.environ.setdefault('LUMENWING_HOST_SHARED_CACHE',str(options.get('shared_cache'))) # the Mac's cache, for the libraries the simulator cache leaves out (sim_cache)
-    options.update(shared_cache=cache,library_root=[host])
+    options.update(shared_cache=cache,library_root=[host,*roots]) # libraries come from the runtime first; a simulator process sees the Mac's files too
     os.environ['LUMENWING_SIM_ROOT']=host # for code that must tell a simulator process from a Mac one
 
 def run_exec_chain(run_one,path,process=None,max_execs=16,**options):
@@ -492,7 +518,7 @@ def run_exec_chain(run_one,path,process=None,max_execs=16,**options):
                 process.commit_exec(cause);path=cause.host_path
                 if process.child_report is not None and not history[:-1]:stdout=stderr='' # A spawned child's first image: what is captured so far is its parent's, copied by fork.
                 options.update(arguments=list(cause.argv[1:]),argv0=cause.argv[0],environment=cause.env)
-                simulator_options(options,cause.env)
+                simulator_options(options,cause.env,cause.host_path)
                 cause.__traceback__=None;cause.__context__=None;cause.__cause__=None
             # Release retired Unicorn/hook cycles before constructing another
             # address space. Do not retain an ExecRequest traceback to that space.

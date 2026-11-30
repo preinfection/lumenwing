@@ -336,6 +336,40 @@ class TaskWorld:
             k._check_no_senders(name)
         link.exported.clear()
         k.record(dict(kind='task-link',action='other task ended',label=link.label))
+    def carry(self):
+        """This task execs in place. As xnu's ipc_task_reset, its port space ends: rights it held are released and ports it received on die, except its
+        bootstrap port and the rights only passing through it (a child's inherited bootstrap port is a proxy here). What the next image's kernel needs."""
+        k=self.kernel;self.poll();bootstrap=k.special_ports.get(4);boot=k.ports.get(bootstrap)
+        if bootstrap and (boot is None or boot.get('link') is None):raise ValueError('exec of a task holding its own bootstrap server is not implemented')
+        passing={name for link in self.links for name in link.exported if (k.ports.get(name) or {}).get('link') is not None}
+        keep=passing|({bootstrap} if bootstrap else set())
+        for name in keep:
+            if k.ports[name].get('remote') is None or k.ports[name].get('held'):raise ValueError('exec while a moved receive right is still being bound is not implemented')
+        links=[];ports={}
+        for name in keep:
+            port=k.ports[name];sends=sum(l.exported.get(name,[0,0])[0] for l in self.links);onces=sum(l.exported.get(name,[0,0])[1] for l in self.links)
+            ports[name]=dict(owner=self.links.index(port['link']),remote=port['remote'],link_sends=port.get('link_sends',0),link_onces=port.get('link_onces',0),sends=sends,onces=onces)
+        for link in self.links:
+            for name in [n for n in link.exported if n not in keep]:
+                link.send('dead',name);del link.exported[name]
+            for remote,name in list(link.proxies.items()):
+                if name in keep:continue
+                port=k.ports.get(name) or {}
+                link.send('release',remote,port.get('link_sends',0),port.get('link_onces',0));del link.proxies[remote]
+            links.append(dict(sock=link.sock,label=link.label,inbox=link.inbox,fds=link.incoming_fds,proxies=dict(link.proxies),exported={n:list(v) for n,v in link.exported.items()},closed=link.closed))
+        k.record(dict(kind='task-link',action='exec: links carried',links=len(links),kept=[hex(n) for n in keep]))
+        return dict(links=links,ports=ports,bootstrap=bootstrap,next_port=k.next_port)
+    def restore(self,state):
+        k=self.kernel
+        k.next_port=max(k.next_port,state['next_port']) # names of the old image are not reused: a message already on its way to one finds nothing
+        for entry in state['links']:
+            link=self.add(entry['sock'],entry['label']);link.inbox=entry['inbox'];link.incoming_fds=entry['fds'];link.proxies=entry['proxies'];link.exported=entry['exported'];link.closed=entry['closed']
+        for name,entry in state['ports'].items():
+            boot=name==state['bootstrap']
+            k.ports[name]=dict(kind='guest',urefs=1 if boot else 0,receive=False,send=boot,link=self.links[entry['owner']],remote=entry['remote'],link_sends=entry['link_sends'],link_onces=entry['link_onces'],
+                               transit_refs=entry['sends']+entry['onces'],send_transit=entry['sends'])
+            k._port(name)
+        if state['bootstrap']:k.special_ports[4]=state['bootstrap']
     def close_sockets(self):
         """In a forked child: these belong to the parent's kernel."""
         for link in self.links:link.close_descriptors();link.sock.close()
