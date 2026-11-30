@@ -213,6 +213,10 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
     # libmalloc/libplatform their entropy. Values are fresh random, as the kernel's are.
     def entropy(count): return ','.join(hex(int.from_bytes(os.urandom(8),'little')) for _ in range(count))
     apple_strings=[f'executable_path={path}',f'stack_guard={entropy(4)}',f'malloc_entropy={entropy(2)}',f'ptr_munge={entropy(1)}']
+    # executable_boothash: the iOS 27.2 simulator's libmalloc stops without it ("BUG IN LIBMALLOC: couldn't find executable_boothash"); read at
+    # 0x1c00d4218 (2026-11-30): at least 32 characters, parsed as two 16-hex-digit numbers. INFERENCE: a per-executable 128-bit value; what xnu
+    # hashes is not known here, so it is this executable's path hashed, stable for each program.
+    import hashlib;apple_strings.append('executable_boothash='+hashlib.sha256(str(path).encode()).hexdigest()[:32])
     position=environment_pointer+(len(environment_pointers)+1)*8; apple_pointers=[]
     for apple_string in apple_strings:
         data=apple_string.encode('utf8')+b'\0'

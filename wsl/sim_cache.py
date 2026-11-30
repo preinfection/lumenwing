@@ -57,6 +57,14 @@ class SimHostCache(Cache):
         if low <= address < high: return tag | (address + HOST_SLIDE)
         raise ValueError(f'Host cache pointer {target:#x} is outside the host cache')
 
+    def image(self, name):
+        image = super().image(name)
+        if image is not None and self.canonical(name) in HOST_LIBRARIES:
+            # Its header is read at the slide, but its load commands hold the host cache's own addresses: the slide says how far they moved,
+            # as for any slid image (vm + slide). Measured 2026-11-30: without it, an export resolver of a host library fell outside its segments.
+            image.slide = HOST_SLIDE
+        return image
+
     # ----- simulator side -----
     def patch_simulator_pointers(self):
         import numpy

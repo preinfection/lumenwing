@@ -72,11 +72,26 @@ def launch_daemon(launchd,name):
     known=launchd.__dict__.get('launched_services',{})
     if name in known:return known[name]['port']
     if not allowed(launchd,name):return None
-    plist=daemon_plist(k,name)
-    if plist is None:return None
+    plist=daemon_plist(k,name);runtime=None
+    if plist is None:
+        # Opt-in, LUMENWING_RUNTIME_DAEMONS=<guest path of a simulator runtime's RuntimeRoot>: a daemon this Mac view lacks is taken from that
+        # runtime, and runs as a simulator process (DYLD_ROOT_PATH). First for notifyd: the extracted macOS files hold none, and real
+        # CoreSimulatorService's device boot ends at "Unable to register for darwin notifications" without it (measured 2026-11-30). The Darwin
+        # notification protocol is libnotify's on both systems. INFERENCE: the runtime's notifyd serves Mac clients as the Mac's would.
+        runtime=os.environ.get('LUMENWING_RUNTIME_DAEMONS')
+        found=k.host_path(runtime.rstrip('/')+'/System/Library/LaunchDaemons') if runtime else None
+        if found:
+            for entry in sorted(os.listdir(found)):
+                if not entry.endswith('.plist'):continue
+                with open(os.path.join(found,entry),'rb') as stream:candidate=plistlib.load(stream)
+                if name in candidate.get('MachServices',{}):plist=os.path.join(found,entry);break
+        if plist is None:return None
     with open(plist,'rb') as stream:job=plistlib.load(stream)
     if name not in job.get('MachServices',{}):raise ValueError(f'launchd plist for {name} does not claim that name: {sorted(job.get("MachServices",{}))}')
     arguments=job.get('ProgramArguments') or [job['Program']]
+    if runtime is not None:
+        arguments=[runtime.rstrip('/')+arguments[0]]+list(arguments[1:])
+        job.setdefault('EnvironmentVariables',{})['DYLD_ROOT_PATH']=runtime.rstrip('/')
     host=k.host_path(arguments[0])
     if host is None or not os.path.isfile(host):raise ValueError(f'daemon {name}: no executable at {arguments[0]}')
     # A job's other names: real launchd holds a receive right for each before the job runs, and runs the job once. Real lsd's plist claims 13. Each is taken when the job checks in to that name, and clients may look any of them up meanwhile.
