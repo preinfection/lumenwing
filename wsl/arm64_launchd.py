@@ -13,8 +13,12 @@ class MachSend:
 class MachRecv:
     name:int
 class UInt(int):pass
+class UUID(bytes):pass # an XPC uuid value: 16 raw bytes, no length
 def encode_value(value):
     if isinstance(value,MachSend):return struct.pack('<I',0xd000)
+    if isinstance(value,UUID):
+        if len(value)!=16:raise ValueError('An XPC uuid is 16 bytes')
+        return struct.pack('<I',0xa000)+bytes(value) # XPC wire type 0xa000, as libxpc's uuid type
     if isinstance(value,MachRecv):return struct.pack('<I',0x15000)
     if isinstance(value,bool):return struct.pack('<II',0x2000,int(value)) # Before int: a bool is one. Layout as the decoder below measured it.
     if isinstance(value,UInt):return struct.pack('<IQ',0x4000,value)
@@ -173,6 +177,18 @@ class Launchd:
                 with open(os.environ['LUMENWING_LAUNCHD_LOG'],'a') as log:
                     log.write(_json.dumps(dict(at=round(__import__('time').time(),3),pid=os.getpid(),id=hex(message['id']),request=decoded,bytes=len(raw)),default=lambda v:v.hex() if isinstance(v,(bytes,bytearray)) else repr(v))+'\n')
             except Exception:pass
+        if message['id']==0x400003f4:
+            # Routine 1012, read from real libxpc _xpc_endpoint_get_bs_job_handle 0x184b97538: {endpoint: send right}; the reply's "job-handle" is
+            # read with the uuid getter (16 bytes copied), and its absence aborts the caller ("xhandle != NULL", measured 2026-11-29 in a launched
+            # CoreSimulator service). INFERENCE: launchd names each job by a UUID. Here a stable UUID per endpoint port stands for that job.
+            body_ool=[d for d in message['descriptors'] if d.get('kind')=='ool']
+            request=decode_dictionary(bytes(body_ool[0]['data']) if body_ool and not message['body'] else bytes(message['body']),[d for d in message['descriptors'] if d.get('kind')!='ool'])
+            if 'endpoint' not in request:raise ValueError(f'Launchd routine 1012 differs from the measured shape: {request}')
+            import uuid as _uuid
+            handles=self.__dict__.setdefault('job_handles',{});key=repr(request['endpoint'])
+            handle=handles.setdefault(key,UUID(_uuid.uuid5(_uuid.NAMESPACE_OID,'macrun-job-'+key).bytes))
+            self.kernel.record(dict(kind='bootstrap',action='endpoint job handle',endpoint=key))
+            return self.success({'error':0,'job-handle':handle})
         if message['id']==0x400003ed:
             # Routine 1005, measured 2026-11-29 from real CoreSimulator ("Could not kickstart simdiskimaged" is its failure text): {type 1, handle 0, label}.
             # INFERENCE from that text and the shape: kickstart a system-domain job by label. A daemon on the launch list whose real (or reconstructed)
