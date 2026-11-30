@@ -78,6 +78,11 @@ class Link:
     def close_descriptors(self):
         for fd in self.outgoing_fds+self.incoming_fds:os.close(fd)
         self.outgoing_fds=[];self.incoming_fds=[]
+    def log(self,what,**fields):
+        """With LUMENWING_LINK_LOG=1, each move of a receive right and each lost port, as a line in links.log of the task's live folder."""
+        folder=os.environ.get('LUMENWING_CHILD_WATCH')
+        if os.environ.get('LUMENWING_LINK_LOG')!='1' or not folder:return
+        with open(os.path.join(folder,'links.log'),'a') as stream:stream.write(f"{time.strftime('%H:%M:%S')} {os.getpid()} {self.label} {what} "+' '.join(f'{k}={hex(v) if type(v) is int else v}' for k,v in fields.items())+'\n')
     # ----- rights leaving ------------------------------------------------------------------------------
     def export(self,right):
         """Right has been consumed by the sender, so transit_refs (and send_transit) already count it."""
@@ -136,38 +141,51 @@ class Link:
         return ('shared-memory-fd',index,fields)
     def export_receive(self,name,port):
         """MOVE_RECEIVE: this name becomes a proxy for the port's new home. Until the new name is known, sends to it wait in held."""
-        k=self.kernel;state=k.ipc_ports[name]
+        k=self.kernel;state=k.ipc_ports[name];self.log('receive right leaves',name=name,queued=len(state['queue']))
         if port['kind']!='guest' or state['waiters'] or port.get('sets') or port.get('link'):
             raise ValueError(f'Cross-task move of receive right {name:#x} with waiters or a port set is not implemented')
         port['transit_refs']-=1;port.pop('in_transit',None)
         # What already waits in the port travels with the right, in order, as xnu moves a port with its queue: a client may send to a launched service before it checks in.
-        queued=list(state['queue']);state['queue'].clear()
+        # It travels inside the right: the old home may be gone before the new one answers (measured 2026-11-30: launchd_sim's holding tank returns the
+        # service port and exits, and SimLaunchHost's waiting message used to end with it).
+        # A connection port in a waiting check-in is labelled with this very service, whose new name is not known yet: 'moving' stands for it.
+        outer=self.__dict__.get('moving');self.moving=name
+        try:queued=[self.pack(message) for message in state['queue']];state['queue'].clear()
+        finally:self.moving=outer
         # xnu keeps ip_pdrequest and ip_nsrequest in the port, so a moved right carries them: they fire when the new owner destroys the right or its last sender goes, not here. Measured asker: a client of real lsd, whose moved right held a port-destroyed request.
         requests={key:self.export(port.pop(key)) for key in ('pdrequest','nsrequest') if port.get(key)}
         if 'nsrequest' in requests:requests['nssync']=port.pop('nssync',0)
         if 'pdrequest' in requests:port['request_moved']=True
-        port.update(link=self,remote=None,held=queued,link_sends=1,link_onces=port.get('send_once',0))
+        port.update(link=self,remote=None,held=[],link_sends=1,link_onces=port.get('send_once',0))
         self.exported.pop(name,None)
         # A connection port's label names its service, in the new home's names when the service lives there.
         service=k.ports.get(port.get('service_parent')) or {}
-        return ('moved',name,state['qlimit'],port.get('make_send_count',0),service.get('remote') if service.get('link') is self else None,requests)
+        return ('moved',name,state['qlimit'],port.get('make_send_count',0),'moving' if outer is not None and port.get('service_parent')==outer else service.get('remote') if service.get('link') is self else None,requests,queued)
     def forward(self,name,port,message):
         """Called in place of delivery when the destination is a proxy."""
         if port.get('remote') is None:port['held'].append(message);return
         if message.destination_type==18:port['link_onces']-=1
-        if message.voucher:
-            self.kernel.ports[message.voucher.name]['transit_refs']-=1
-            self.kernel.record(dict(kind='task-link',action='voucher not carried',id=message.id))
-        try:
-            descriptors=[]
-            for d in message.descriptors:
-                if d.get('kind')=='ool':descriptors.append(dict(kind='ool',data=d['data']))
-                else:descriptors.append(dict(kind='port',token=self.export(d['right'])))
-            self.send('msg',port['remote'],dict(bits=message.bits,id=message.id,body=bytes(message.body),aux=bytes(message.auxiliary),audit=bytes(message.sender_audit),
-                                               destination_type=message.destination_type,reply=self.export(message.reply),descriptors=descriptors))
+        try:self.send('msg',port['remote'],self.pack(message))
         finally:
             for fd in self.outgoing_fds:os.close(fd)
             self.outgoing_fds=[]
+    def pack(self,message):
+        """A message as it crosses the link, its rights exported."""
+        if message.voucher:
+            self.kernel.ports[message.voucher.name]['transit_refs']-=1
+            self.kernel.record(dict(kind='task-link',action='voucher not carried',id=message.id))
+        descriptors=[]
+        for d in message.descriptors:
+            if d.get('kind')=='ool':descriptors.append(dict(kind='ool',data=d['data']))
+            else:descriptors.append(dict(kind='port',token=self.export(d['right'])))
+        return dict(bits=message.bits,id=message.id,body=bytes(message.body),aux=bytes(message.auxiliary),audit=bytes(message.sender_audit),
+                    destination_type=message.destination_type,reply=self.export(message.reply),descriptors=descriptors)
+    def unpack(self,target,fields):
+        reply=self.bring(fields['reply']);descriptors=[]
+        for d in fields['descriptors']:
+            if d['kind']=='ool':descriptors.append(dict(kind='ool',data=d['data'],right=None));continue
+            right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name if right else 0,disposition=right.kind if right else d.get('disposition',17),right=right))
+        return Message(fields['bits'],target,reply.name if reply else 0,None,fields['id'],fields['body'],descriptors,reply,fields['destination_type'],fields['audit'],auxiliary=fields['aux'])
     def sweep(self):
         """A proxy with no rights left: the owner stops counting them. A sender's message is always forwarded before this runs, so no-senders cannot overtake it."""
         k=self.kernel
@@ -231,8 +249,8 @@ class Link:
         if kind==17:port['send_transit']+=1;port['link_sends']+=1
         else:port['link_onces']+=1
         return Right(name,kind,kind)
-    def bring_receive(self,remote,qlimit,make_send_count,service=None,requests=()):
-        k=self.kernel;name=self.proxies.pop(remote,None)
+    def bring_receive(self,remote,qlimit,make_send_count,service=None,requests=(),queued=()):
+        k=self.kernel;name=self.proxies.pop(remote,None);self.log('receive right arrives',remote=remote,known=name)
         if name is not None:
             port=k.ports[name]
             for field in ('link','remote'):port.pop(field,None)
@@ -244,24 +262,24 @@ class Link:
         port['send_transit']=port.get('send_transit',0)+1
         port['transit_refs']=port.get('transit_refs',0)+2 # That hold, and the right arriving now.
         port['make_send_count']=make_send_count;k.ipc_ports[name]['qlimit']=qlimit
+        if service=='moving':service=self.__dict__.get('arriving')
         if service is not None:port['service_parent']=service
         for key,value in dict(requests).items():port[key]=value if key=='nssync' else self.bring(value)
         self.send('bind',remote,name)
+        outer=self.__dict__.get('arriving');self.arriving=name
+        try:
+            for fields in queued:k._enqueue(name,self.unpack(name,fields)) # what was waiting in the port, in order, ahead of anything sent since
+        finally:self.arriving=outer
         return Right(name,16,16)
     # ----- wire events ---------------------------------------------------------------------------------
     def on_msg(self,target,fields):
-        k=self.kernel;port=k._port(target)
-        reply=self.bring(fields['reply']);descriptors=[]
-        for d in fields['descriptors']:
-            if d['kind']=='ool':descriptors.append(dict(kind='ool',data=d['data'],right=None));continue
-            right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name if right else 0,disposition=right.kind if right else d.get('disposition',17),right=right))
+        k=self.kernel;port=k._port(target);message=self.unpack(target,fields)
         if fields['destination_type']==18:
             held=self.exported.get(target)
             if held:held[1]-=1
             if port is not None:port['transit_refs']=port.get('transit_refs',0)-1
         if port is None or port['kind']=='dead':
-            k.record(dict(kind='task-link',action='message to a dead port dropped',id=fields['id'],target=hex(target)));return
-        message=Message(fields['bits'],target,reply.name if reply else 0,None,fields['id'],fields['body'],descriptors,reply,fields['destination_type'],fields['audit'],auxiliary=fields['aux'])
+            self.log('MESSAGE DROPPED',id=fields['id'],target=target);k.record(dict(kind='task-link',action='message to a dead port dropped',id=fields['id'],target=hex(target)));return
         if port.get('link') is not None:port['link'].forward(target,port,message)
         elif port['kind']=='service':k._service(port,target,message)
         else:k._enqueue(target,message)
@@ -275,7 +293,7 @@ class Link:
         port['transit_refs']=port.get('transit_refs',0)-sends-onces
         k._check_no_senders(name)
     def on_bind(self,old,new):
-        port=self.kernel.ports.get(old)
+        port=self.kernel.ports.get(old);self.log('bind',old=old,new=new,kind=(port or {}).get('kind'))
         if port is None:return
         port['remote']=new;self.proxies[new]=old
         for message in port.pop('held',[]):self.forward(old,port,message)
@@ -331,7 +349,7 @@ class TaskWorld:
             if had_receive and not port.get('in_transit') and not port.get('link'):
                 for link in self.links:
                     if name in link.exported:
-                        link.send('dead',name);del link.exported[name]
+                        link.log('receive right destroyed',name=name);link.send('dead',name);del link.exported[name]
             return result
         k._expire=poll_then_expire;k.expire_earliest_deadline=poll_when_idle;k.remove_port=remove_and_tell
     def add(self,sock,label):
@@ -364,6 +382,7 @@ class TaskWorld:
         if bootstrap and (boot is None or boot.get('link') is None):raise ValueError('exec of a task holding its own bootstrap server is not implemented')
         passing={name for link in self.links for name in link.exported if (k.ports.get(name) or {}).get('link') is not None}
         registered=[name if (k.ports.get(name) or {}).get('link') is not None else 0 for name in k.__dict__.get('registered_ports',())]
+        for link in self.links:link.log('exec',exported=[hex(n) for n in link.exported],proxies={hex(a):hex(b) for a,b in link.proxies.items()},passing=[hex(n) for n in passing])
         keep=passing|({bootstrap} if bootstrap else set())|{name for name in registered if name}
         for name in keep:
             if k.ports[name].get('remote') is None or k.ports[name].get('held'):raise ValueError('exec while a moved receive right is still being bound is not implemented')

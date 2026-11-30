@@ -224,7 +224,7 @@ def state(entry,kind):
     if entry.get('socket'):
         try:data=handle.sock.recv(65536,socket.MSG_PEEK|socket.MSG_DONTWAIT)
         except BlockingIOError:return False,0,False
-        except OSError:return True,0,True
+        except OSError as error:return error.errno!=errno.ENOTCONN,0,error.errno!=errno.ENOTCONN # unconnected: not readable (xnu soreadable), though a host select says so
         return True,len(data),not data and entry['kind']==1
     import array,fcntl,termios
     count=array.array('i',[0]);fcntl.ioctl(number,termios.FIONREAD,count);return True,count[0],count[0]==0
