@@ -1178,6 +1178,14 @@ class IPCKernel(ThreadedMachVM):
             connection,service=struct.unpack_from('<II',body,8);ndr=bytes((0,0,0,0,1,0,0,0));item=self.ports.get(connection)
             if item is None or not item.get('receive') or item.get('service_parent')!=service:return False,ndr+struct.pack('<i',4) # KERN_INVALID_ARGUMENT
             return False,ndr+struct.pack('<iQ',0,0)
+        if port['kind']=='task' and message==3229: # mach_port_set_context(task,name,context): xnu mach_port.c. First asked 2026-11-30 by a real CoreSimulator service
+            # booting a device, which ended at "Failed to set port context" without it. The value is read back by mach_port_get_context and in receive trailers.
+            if len(body) not in (20,24):raise ValueError(f'Malformed mach_port_set_context request: {body.hex()}')
+            target=struct.unpack_from('<I',body,8)[0];context=struct.unpack_from('<Q',body,len(body)-8)[0];item=self.ports.get(target)
+            error=17 if target in (0,0xffffffff) else 15 if item is None else 17 if not item.get('receive') else 4 if item.get('strict_guard') else 0
+            ndr=bytes((0,0,0,0,1,0,0,0))
+            if not error:item['context']=context
+            return False,ndr+struct.pack('<i',error)
         if port['kind']=='task' and message==3228: # mach_port_get_context
             if len(body)!=12:raise ValueError('Malformed mach_port_get_context request')
             target=struct.unpack_from('<I',body,8)[0];item=self.ports.get(target)

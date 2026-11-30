@@ -50,7 +50,9 @@ def child_environment(pid):
     os.environ['LUMENWING_CHILD_TASK']='1'
     os.environ['LUMENWING_WRITABLE_ROOT_SHARED']='1' # One filesystem, as on a real system: what a helper records, its client must see. Only the first task of a run starts a fresh home.
     inbox=os.environ.get('LUMENWING_INPUT_DIR')
-    watched=bool(inbox) and os.path.exists(os.path.join(os.path.dirname(inbox.rstrip('/')),'watch-on'))
+    live_parent=os.environ.get('LUMENWING_LIVE_DIR')
+    # The run's watch-on sits beside its input folder, or beside its live folder when the run takes no input (a scouting run).
+    watched=os.path.exists(os.path.join(os.path.dirname(inbox.rstrip('/')),'watch-on')) if inbox else bool(live_parent) and any(os.path.exists(os.path.join(folder,'watch-on')) for folder in (live_parent,os.path.dirname(live_parent.rstrip('/'))))  # a child's own live folder holds its watch-on
     for key in ('LUMENWING_INPUT_DIR','LUMENWING_CHECKPOINT','LUMENWING_CA_VIEW_DIR','LUMENWING_CA_CAPTURE_DIR','LUMENWING_PROGRESS','LUMENWING_NATIVE_CAPTURE_REQUEST'):os.environ.pop(key,None)
     if os.environ.get('LUMENWING_CHILD_PROGRESS')=='1':os.environ['LUMENWING_PROGRESS']='1'
     if os.environ.get('LUMENWING_SCOUT'):

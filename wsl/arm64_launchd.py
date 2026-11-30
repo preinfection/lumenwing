@@ -250,6 +250,22 @@ class Launchd:
                 raise ValueError(f'GetJob of a job this launchd runs ({label!r}) is not implemented')
             self.kernel.record(dict(kind='bootstrap',action='GetJob of an unknown job',label=label))
             return dict(id=0x20000000,body=encode_dictionary({'error':3}))
+        if message['id'] in (0x40000193,0x10000196):
+            # XPC event publisher, read 2026-11-30 from real libxpc _xpc_event_publisher_activate (0x184b89870, 0x184b8995c). Routine 403 (domain 4,
+            # {stream}) is answered by the publisher's handler at 0x184b8a0fc, which reads "events" (an array with an even count: pairs of uint64,
+            # one pair per subscription) and bool "initial-load-completed"; an error there is the publisher's fatal error (the iOS notifyd's
+            # "BUG IN LIBNOTIFY: Event publisher error"). Routine 406 hands over a send-once right for later subscription changes. This launchd
+            # holds no subscriptions for any stream, so the list is empty and nothing is ever sent on that right, which is kept.
+            ool=[d for d in message['descriptors'] if d.get('kind')=='ool']
+            request=decode_dictionary(bytes(ool[0]['data']) if ool and not message['body'] else bytes(message['body']),[d for d in message['descriptors'] if d.get('kind')!='ool'])
+            if 'stream' not in request:raise ValueError(f'XPC event publisher routine {message["id"]:#x} differs from the measured shape: {request}')
+            self.__dict__.setdefault('event_publishers',{}).setdefault(request['stream'],{}).update({k:v for k,v in request.items() if k!='stream'})
+            self.kernel.record(dict(kind='bootstrap',action='event publisher',routine=hex(message['id']),stream=request['stream']))
+            if message['id']==0x40000193:return self.success({'error':0,'events':[],'initial-load-completed':True})
+            # No reply: the send-once right that comes with 406 is the publisher's event port, not a reply port. Measured 2026-11-30: answering
+            # on it made the iOS notifyd take it as an event and activate again, 240,000 times in ten minutes.
+            self.event_publishers[request['stream']]['held']=True
+            return None
         if message['id'] not in (0x400000cc,0x400000cf,0x40000324,0x4000012d,0x40000322,0x40000320,0x40000323,0x400002c8,0x400000ce,0x4000032c,0x4000032b,0x400002cc) and not (message['id'] in (0x40000325,0x400002ce) and self.kernel.__dict__.get('task_world') is not None):
             import arm64_scout
             # Routine 203 (keys handle, type 7, port, domain-port; no name) first seen 2026-11-19 in r99, the first Xcode run with
