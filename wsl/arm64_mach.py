@@ -267,7 +267,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,90}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
@@ -780,6 +780,31 @@ class MachVM:
             event.update(returnValue=self.guest_pid);self.bsd_finish(pc,self.guest_pid);return
         if number==286: # pthread_getugid_np: no per-thread identity was ever set here.
             event.update(returnValue=3);self.bsd_finish(pc,3,True);return # ESRCH
+        if number==37: # kill(pid,sig), xnu kern_sig.c. No signal is delivered to a handler here, so only what needs none is done: the existence check
+            # (0) and SIGKILL, both only for tasks of this run (its registry), never another host process. The others stop by name.
+            from arm64_codesign import executable_of
+            from arm64_process import ProcessSupport
+            args=read_x(self.machine,2);pid,signum=struct.unpack('<ii',struct.pack('<II',args[0]&0xffffffff,args[1]&0xffffffff))
+            event.update(pid=pid,signal=signum)
+            if not 0<=signum<32:event.update(returnValue=22);self.bsd_finish(pc,22,True);return
+            # A group is known here by its leader: groups are kept per task, so a group whose leader has ended has no known member.
+            target=-pid if pid<-1 else pid
+            if pid in (0,-1):raise ValueError(f'kill of {pid} (a group or everyone), signal {signum}, is not implemented')
+            error=3 if target!=self.guest_pid and (executable_of(target) is None or ProcessSupport.task_ended(target)) else 0
+            if not error and signum:
+                if target==self.guest_pid or signum!=9:raise ValueError(f'kill({pid},{signum}) is not implemented: no signal is delivered to a task here')
+                with open(f'/proc/{target}/cmdline','rb') as stream:ours=b'arm64-experiment.py' in stream.read() # a registry pid may have been reused by the host
+                if ours:os.kill(target,9)
+                else:error=3
+            event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
+        if number==147: # setsid, xnu kern_prot.c: EPERM for a process group leader, else a new session and group led by the caller. Kept in the guest's
+            # identity only: the host process keeps its own session, so another task's proc_info does not show it yet. First needed 2026-11-30: real xpcproxy_sim.
+            pid,parent,group=self.guest_identity();error=1 if group==pid else 0
+            if not error:
+                self.task_identity=(pid,parent,pid)
+                support=self.__dict__.get('process_support')
+                if support is not None:support.task_identity=self.task_identity # kept across exec
+            event.update(returnValue=error or pid);self.bsd_finish(pc,error or pid,bool(error));return
         identity={24:os.getuid,25:os.geteuid,39:lambda:self.guest_ppid,43:os.getegid,47:os.getgid}.get(number)
         if identity is not None: # The real identity of the process the guest runs in.
             event.update(returnValue=identity());self.bsd_finish(pc,identity());return

@@ -319,9 +319,11 @@ class ProcessSupport:
                             raise ValueError('posix_spawn nondefault or unrecognized attributes are not implemented: nonzero bytes '+repr([(i,b) for i,b in enumerate(checked) if b][:40]))
                 if not flags&SETEXEC and not self.spawn_children:raise ValueError('posix_spawn child creation is not implemented; no child PID was synthesized')
                 # 0x2 SETPGROUP, 0x4 SETSIGDEF, 0x8 SETSIGMASK, as real NSTask asks. No signals are delivered here, so SETSIGDEF changes nothing; the mask is kept and a new group is the child's own.
-                child_flags=CLOEXEC_DEFAULT|0x8|0x4|0x2
+                # 0x200 NANO_ALLOCATOR only asks libmalloc, through apple[], for its nano zone: the allocator's own choice is kept instead, and noted.
+                if flags&0x200:event.update(nanoAllocatorNotApplied=True)
+                child_flags=CLOEXEC_DEFAULT|0x200|0x8|0x4|0x2
                 if flags!=SETEXEC and (flags&~(child_flags|SETEXEC) or (flags and not self.spawn_children)):raise ValueError(f'posix_spawn attributes {flags:#x} are not implemented')
-                if flags&SETEXEC and (actions or flags&0x2):raise ValueError('posix_spawn SETEXEC with file actions or a new group is not implemented')
+                if flags&SETEXEC and flags&0x2:raise ValueError('posix_spawn SETEXEC with a new group is not implemented')
             else:path_pointer,argv,envp=args[:3]
             path=k.c_string(path_pointer);event['path']=path
             host=k.host_path(path)
@@ -355,8 +357,10 @@ class ProcessSupport:
             if any(name and name not in k.ports for value in special_ports.values() for name in (value if isinstance(value,list) else [value])):return 0,22
             request.special_ports=special_ports
             if flags&SETEXEC:
+                error=self.check_file_actions(actions)
+                if error:return 0,error
                 if flags&0x8 and child_signals:self.signal_mask=k.signal_mask=child_signals[1]
-                if flags&CLOEXEC_DEFAULT:self.apply_file_actions((),True)
+                if actions or flags&CLOEXEC_DEFAULT:self.apply_file_actions(actions,bool(flags&CLOEXEC_DEFAULT))
         if number==244 and not flags&SETEXEC:
             error=self.check_file_actions(actions)
             if error:return 0,error
