@@ -203,7 +203,13 @@ class Launchd:
                     launched=launch_daemon(self,request['label'])
                 except ImportError:launched=None
             self.kernel.record(dict(kind='bootstrap',action='kickstart',label=request['label'],started=launched is not None))
-            return self.success({'error':0}) if launched is not None else dict(id=0x20000000,body=encode_dictionary({'error':3}))
+            if launched is None:return dict(id=0x20000000,body=encode_dictionary({'error':3}))
+            # Read 2026-11-29 from real AppServerSupport copyJobWithLabel: (the sender of this routine through libxpc __launch_job_routine): it builds a job from
+            # the reply and asserts the job's handle is not NULL ("xhandle != NULL"). INFERENCE: the job is named by a UUID under "handle", as routine 1012's
+            # "job-handle"; the same stable UUID per label is returned every time, so a later [[job handle] isEqual:handle] holds.
+            import uuid as _uuid
+            handle=UUID(_uuid.uuid5(_uuid.NAMESPACE_OID,'macrun-job-'+request['label']).bytes)
+            return self.success({'error':0,'handle':handle})
         if message['id'] not in (0x400000cc,0x400000cf,0x40000324,0x4000012d,0x40000322,0x40000320,0x40000323,0x400002c8,0x400000ce,0x4000032c,0x4000032b,0x400002cc) and not (message['id'] in (0x40000325,0x400002ce) and self.kernel.__dict__.get('task_world') is not None):
             import arm64_scout
             # Routine 203 (keys handle, type 7, port, domain-port; no name) first seen 2026-11-19 in r99, the first Xcode run with
