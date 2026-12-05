@@ -205,6 +205,9 @@ class SwiftHashTable:
         return None if entry is None else struct.unpack('<Q',self.cache.read(entry+8,8))[0]&((1<<63)-1)
     def find_conformances(self,key,protocol):
         """Type and metadata keys: (cache offset, ObjC image index) for this conformance and any duplicates after it."""
+        # A type or protocol outside the shared cache has a negative cache offset: the cache's
+        # precomputed table cannot hold it, so there is nothing to find (asker: familycircled).
+        if not (0<=key<1<<64 and 0<=protocol<1<<64):return []
         packed=struct.pack('<QQ',key,protocol)
         entry=self.find(packed[:8],packed[8:],((key&7)<<5)|16,lambda at:self.cache.read(at,16)==packed)
         return self.conformance_entries(entry)
