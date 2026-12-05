@@ -4,9 +4,10 @@ without which its system domain never leaves bootstrap mode, so logd and notifyd
 A socket's path is a file of the guest's view: bound in the writable home, found by any task through its own view. No network family exists here
 (EAFNOSUPPORT, as before). What is not handled stops by name. Constants and layouts: xnu sys/socket.h, sys/un.h, netinet, from memory, except where
 a real caller is named."""
+from arm64_host_wait import select_fds as _macrun_host_select
 import errno,os,select,socket,struct,time
 
-SOCKET_CALLS=frozenset((97,104,98,106,30,404,133,413,29,403,28,402,27,401,105,118,134,32,31,135))
+SOCKET_CALLS=frozenset((97,104,98,409,106,30,404,133,413,29,403,28,402,27,401,105,118,134,32,31,135))
 SOL_SOCKET,SOL_LOCAL=0xffff,0
 DARWIN={errno.EAGAIN:35,errno.EINPROGRESS:36,errno.EALREADY:37,errno.ENOTSOCK:38,errno.EDESTADDRREQ:39,errno.EMSGSIZE:40,errno.EPROTOTYPE:41,errno.ENOPROTOOPT:42,
         errno.EADDRINUSE:48,errno.EADDRNOTAVAIL:49,errno.ECONNRESET:54,errno.ENOBUFS:55,errno.EISCONN:56,errno.ENOTCONN:57,errno.ETIMEDOUT:60,errno.ECONNREFUSED:61,errno.EOPNOTSUPP:102}
@@ -87,6 +88,9 @@ def call(support,number,args,pc,event):
     try:_call(support,k,number,args,pc,event,fd,entry,mine)
     except UcError:k.bsd_return(pc,event,0,14)
     except OSError as error:k.bsd_return(pc,event,0,darwin(error))
+    except ValueError as error:
+        if not str(error).startswith('Unmapped guest memory read'):raise
+        k.bsd_return(pc,event,0,14)
     return True
 
 
@@ -95,7 +99,7 @@ def _call(support,k,number,args,pc,event,fd,entry,mine):
     if number in(97,135):
         domain,kind=args[0]&0xffffffff,args[1]&0xffffffff;event.update(domain=domain,type=kind)
         if domain!=1:
-            if domain in(2,30,32):return done(0,47) # EAFNOSUPPORT: no network or kernel-control family exists here
+            if domain in(2,17,30,32):return done(0,47) # EAFNOSUPPORT: no packet, route or kernel-control family exists here
             raise ValueError(f'socket domain={domain} type={kind} is not implemented')
         if kind not in(1,2):return done(0,43 if kind>5 else 44) # EPROTONOSUPPORT, ESOCKTNOSUPPORT
         host=socket.SOCK_STREAM if kind==1 else socket.SOCK_DGRAM
@@ -132,7 +136,7 @@ def _call(support,k,number,args,pc,event,fd,entry,mine):
         if not os.path.isdir(os.path.dirname(host)):return done(0,2)
         with Directory(host) as short:sock.bind(short)
         entry['name']=path.encode();return done(0)
-    if number==98:
+    if number in(98,409): # connect / connect_nocancel: identical socket operation
         path=read_path(k,args[1],args[2]&0xffffffff);event['path']=path
         if path is None:return done(0,47)
         host=k.host_path(path)
@@ -188,10 +192,24 @@ def _call(support,k,number,args,pc,event,fd,entry,mine):
         return wait(k,pc,event,fd,dict(entry,nonblock=entry['nonblock'] or bool(flags&0x80)),receive)
     if number==105:
         level,name=args[1]&0xffffffff,args[2]&0xffffffff;event.update(level=level,option=name)
+        if level==SOL_SOCKET and name==0x1100: # SO_DEFUNCTOK, uipc_socket.c
+            if args[4]<4:return done(0,22)
+            value=struct.unpack('<i',bytes(k.read(args[3],4)))[0]
+            if value==0 and os.geteuid()!=0:return done(0,1)
+            # Eligibility is per socket; no background-defunct event has been
+            # requested in this kernel. Retain the flag rather than silently
+            # discard it or change the underlying socket's connection state.
+            entry['defunct_ok']=bool(value)
+            return done(0)
         if level==SOL_SOCKET and name in(0x1022,0x4,0x1001,0x1002,0x8,0x10,0x400,0x1005,0x1006):return done(0) # NOSIGPIPE, REUSEADDR, SNDBUF, RCVBUF, KEEPALIVE, DONTROUTE, TIMESTAMP, SNDTIMEO, RCVTIMEO: accepted, not applied to the host socket
         raise ValueError(f'setsockopt level {level:#x} option {name:#x} is not implemented')
     if number==118:
         level,name=args[1]&0xffffffff,args[2]&0xffffffff;event.update(level=level,option=name)
+        if level==SOL_SOCKET and name==0x1100:
+            size=struct.unpack('<I',bytes(k.read(args[4],4)))[0];amount=min(size,4)
+            if not k.writable_pointer(args[4],4) or (amount and not k.writable_pointer(args[3],amount)):return done(0,14)
+            if amount:k.machine.mem_write(args[3],struct.pack('<i',int(entry.get('defunct_ok',True)))[:amount])
+            k.machine.mem_write(args[4],struct.pack('<I',amount));return done(0)
         if level==SOL_SOCKET and name==0x1008:value=entry['kind']
         elif level==SOL_SOCKET and name==0x1007:value=DARWIN.get(*2*(sock.getsockopt(socket.SOL_SOCKET,socket.SO_ERROR),))
         elif level==SOL_SOCKET and name in(0x1001,0x1002):value=8192 if name==0x1002 else 8192 # net.local.stream.sendspace/recvspace defaults
@@ -218,13 +236,20 @@ def state(entry,kind):
     """(ready, data, at end) of one descriptor."""
     handle=entry['handle'];number=handle.fileno()
     if kind==-2:
-        ready=bool(select.select([],[number],[],0)[1]);return ready,8192 if ready else 0,False
-    if not select.select([number],[],[],0)[0]:return False,0,False
+        ready=bool(_macrun_host_select([],[number],[],0)[1]);return ready,8192 if ready else 0,False
+    if not _macrun_host_select([number],[],[],0)[0]:return False,0,False
     if entry.get('listening'):return True,1,False # at least one connection waits; how many is not known to the host caller
     if entry.get('socket'):
         try:data=handle.sock.recv(65536,socket.MSG_PEEK|socket.MSG_DONTWAIT)
         except BlockingIOError:return False,0,False
-        except OSError as error:return error.errno!=errno.ENOTCONN,0,error.errno!=errno.ENOTCONN # unconnected: not readable (xnu soreadable), though a host select says so
+        except OSError as error:
+            if error.errno==errno.ENOTCONN:return False,0,False
+            if error.errno==errno.EINVAL and entry['kind']==1:
+                # Linux select also reports bound, unconnected UNIX streams as readable.
+                # A shared host listener may have started listening via another descriptor.
+                if handle.sock.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN):return True,1,False
+                return False,0,False
+            return True,0,True
         return True,len(data),not data and entry['kind']==1
     import array,fcntl,termios
     count=array.array('i',[0]);fcntl.ioctl(number,termios.FIONREAD,count);return True,count[0],count[0]==0
@@ -251,6 +276,16 @@ def poll(kernel):
     queue.file_notes=found
 
 
+def read_pollable(entry):
+    if not entry.get('socket') or entry['kind']!=1 or entry['listening']:return True
+    sock=entry['handle'].sock
+    try:sock.getpeername()
+    except OSError as error:
+        if error.errno!=errno.ENOTCONN:raise
+        return bool(sock.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN))
+    return True
+
+
 def descriptors(kernel):
     """Host descriptors an idle wait should also wake for."""
     queue=kernel.__dict__.get('kqueue');out=[]
@@ -259,5 +294,5 @@ def descriptors(kernel):
         for kn in owner.knotes.values():
             if kn.filter==-1 and not kn.disabled and not kn.active:
                 entry=watchable(kernel,kn.ident)
-                if entry:out.append(entry['handle'].fileno())
+                if entry and read_pollable(entry):out.append(entry['handle'].fileno())
     return out

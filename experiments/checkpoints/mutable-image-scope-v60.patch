@@ -1,0 +1,404 @@
+--- a/wsl/arm64_tcg_dyld.py
++++ b/wsl/arm64_tcg_dyld.py
+@@ -58,12 +58,15 @@
+             pager=getattr(bridge,'pager',None)
+             if pager is None:raise ValueError('Native selector needs the checked shared-cache pager')
+             pager.ensure(selector_table,span)
++    mutable=bool(shared and os.environ.get('LUMENWING_NATIVE_MUTABLE_IMAGES')=='1' and getattr(bridge.machine.client,'native_mutable_image',False) and getattr(bridge.machine.client,'native_dyld_metadata',False))
+     records=[];names=[]
+     for address,name in bridge.calls.items():
+         # Bridge-owned thunks share a range hook; leave those on their old path.
+         selector=bool(selector_table and name=='__dyld_get_objc_selector')
+-        if bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE and not selector: continue
+-        if selector: value,auxiliary,kind=selector_table,0,5
++        mutable_entry=mutable and name=='@dyld_mark_image_mutable'
++        if bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE and not (selector or mutable_entry): continue
++        if mutable_entry:value,auxiliary,kind=0,0,6
++        elif selector: value,auxiliary,kind=selector_table,0,5
+         elif name in constants: value,auxiliary,kind=constants[name],0,0
+         elif name in kinds: value,auxiliary,kind=0,0,kinds[name]
+         elif name in comparisons and platform==1:
+@@ -85,7 +88,25 @@
+                 # lookup so later calls can use the compiled path.
+                 if result:bridge.pager.ensure(result,len(name)+1)
+                 return result
+-        bridge.machine.install_dyld_metadata([(r.address,r.value,r.auxiliary,r.instruction,r.kind) for r in records],**(dict(selector_fallback=fallback) if selector_table else {}))
++        options={}
++        if selector_table:options['selector_fallback']=fallback
++        if mutable:options['mutable_image_fallback']=lambda a,b:bridge.invoke('@dyld_mark_image_mutable',a,b,0,{})
++        bridge.machine.install_dyld_metadata([(r.address,r.value,r.auxiliary,r.instruction,r.kind) for r in records],**options)
++        if mutable:
++            current=[(0,0)]
++            def update_mutable_scope(block,images):
++                desired=(block,images)
++                if current[0]!=desired:
++                    bridge.machine.mutable_image_scope(block,images)
++                    current[0]=desired  # A cancelled/failed update is never acknowledged.
++            bridge.native_mutable_scope=update_mutable_scope
++            indices_mutable=[i for i,record in enumerate(records) if record.kind==6]
++            def mutable_counts():
++                native=bridge.machine.client.op('dyld_metadata_counts',bridge.machine.context)
++                if len(native)!=len(records):raise RuntimeError('Mutable-image counter shape mismatch')
++                return dict(native=sum(native[i] for i in indices_mutable),bridge=sum(bridge.machine._dyld_counts[i] for i in indices_mutable))
++            bridge.native_mutable_counts=mutable_counts
++
+         bridge.tcg_dyld_counts=lambda:dict(zip(names,bridge.machine.dyld_metadata_counts()))
+         if selector_table:
+             indices=[i for i,record in enumerate(records) if record.kind==5]
+--- a/wsl/arm64-experiment.py
++++ b/wsl/arm64-experiment.py
+@@ -745,6 +745,7 @@
+                 result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
+                 if hasattr(bridge,'tcg_dyld_counts'): result['tcgDyldCalls']=bridge.tcg_dyld_counts()
+                 if hasattr(bridge,'native_selector_counts'): result['nativeSelector']=bridge.native_selector_counts()
++                if hasattr(bridge,'native_mutable_counts'): result['nativeMutableImages']=bridge.native_mutable_counts()
+                 if os.environ.get('LUMENWING_DUMP_BRIDGE_CALLS'):
+                     import json as _json
+                     with open(os.environ['LUMENWING_DUMP_BRIDGE_CALLS'],'w') as _out:_json.dump({hex(k):v for k,v in bridge.calls.items()},_out)
+--- a/wsl/native_cpu.py
++++ b/wsl/native_cpu.py
+@@ -45,6 +45,8 @@
+         if self.native_dyld_metadata_available:
+             signatures['dyld_metadata']=[U64,U64,C.POINTER(U64),C.c_size_t]
+             signatures['dyld_metadata_counts']=[U64,U64,C.POINTER(U64),C.c_size_t,C.POINTER(C.c_size_t)]
++        self.native_mutable_image_available=hasattr(self.lib,'mr_cpu_mutable_image_abi') and hasattr(self.lib,'mr_cpu_mutable_image_scope')
++        if self.native_mutable_image_available:signatures['mutable_image_scope']=[U64,U64,U64,C.c_uint32]
+         for name,args in signatures.items():
+             f=getattr(self.lib,'mr_cpu_'+name);f.argtypes=args;f.restype=C.c_int
+         self.lib.mr_cpu_last_error.restype=C.c_char_p
+@@ -55,6 +57,9 @@
+         feature=getattr(self.lib,'mr_cpu_selector_abi',None)
+         if feature is not None:feature.argtypes=[];feature.restype=C.c_uint32
+         self.native_selector_available=feature is not None and feature()==1
++        if self.native_mutable_image_available:
++            self.lib.mr_cpu_mutable_image_abi.argtypes=[];self.lib.mr_cpu_mutable_image_abi.restype=C.c_uint32
++            self.native_mutable_image_available=self.lib.mr_cpu_mutable_image_abi()==1
+         handle=U64();self.check(self.lib.mr_cpu_open(unsigned(cache_bytes),C.byref(handle)));self.runtime=handle.value
+     def check(self,status):
+         if status:raise RuntimeError(self.lib.mr_cpu_last_error().decode('utf8','replace'))
+@@ -74,6 +79,11 @@
+         if not self.native_clock_available:raise RuntimeError('Native worker clock capability is unavailable')
+         if type(enabled) is not bool:raise ValueError('Expected native clock boolean')
+         self.call('native_clock',unsigned(context),int(enabled),unsigned(poll_ns))
++    def mutable_image_scope(self,context,block,images):
++        if not self.native_mutable_image_available:raise RuntimeError('Compiled mutable-image scope unavailable')
++        unsigned(block);unsigned(images,32)
++        if (not block)!=(not images) or block%8 or images>65536:raise ValueError('Invalid granted mutable-image scope')
++        self.call('mutable_image_scope',unsigned(context),block,images)
+     def dyld_metadata(self,context,records):
+         if not self.native_dyld_metadata_available:raise RuntimeError('Compiled dyld metadata unavailable')
+         if type(records) is not list or len(records)>32:raise ValueError('Pure dyld metadata table exceeds 32 entries')
+@@ -82,7 +92,7 @@
+             if type(record) not in (list,tuple) or len(record)!=6:raise ValueError('Invalid dyld metadata record')
+             address,value,auxiliary,instruction,kind,enabled=record
+             unsigned(address);unsigned(value);unsigned(auxiliary);unsigned(instruction,32);unsigned(kind,32)
+-            if address%4 or kind>5 or address in seen or type(enabled) is not bool:raise ValueError('Invalid dyld metadata record')
++            if address%4 or kind>6 or address in seen or type(enabled) is not bool:raise ValueError('Invalid dyld metadata record')
+             seen.add(address);words.extend([address,value,auxiliary,instruction,kind,int(enabled)])
+         array=(U64*len(words))(*words);self.call('dyld_metadata',unsigned(context),array,len(records))
+     def dyld_metadata_counts(self,context):
+--- a/wsl/arm64_cache_bridge.py
++++ b/wsl/arm64_cache_bridge.py
+@@ -222,6 +222,12 @@
+                 paths=self.alloc(struct.pack(f'<{len(images)}Q',*(self.image_path(i) for i in images)))
+                 calls.append(Invocation(function,(len(images),headers,paths),label=f'{name} ({len(images)} images)'))
+         return calls
++    def sync_native_mutable_scope(self):
++        update=getattr(self,'native_mutable_scope',None)
++        if update is None:return
++        scopes=self.__dict__.get('objc_mutable_batches',{})
++        active=next(((block,len(scope['images'])) for block,scope in reversed(scopes.items()) if scope['writable']), (0,0))
++        update(*active)
+     def objc_mapped_call(self,images):
+         from arm64_callbacks import Invocation
+         if self.objc_mapped is None or not images: return None
+@@ -233,7 +239,9 @@
+         def begin():self.__dict__.setdefault('objc_mutable_batches',{})[block]=scope
+         def complete():
+             self.objc_mutable_batches.pop(block)
+-            if scope['writable']:self.pager.data_const_writer(-1)
++            try:
++                if scope['writable']:self.pager.data_const_writer(-1)
++            finally:self.sync_native_mutable_scope()
+         return Invocation(self.objc_mapped,(len(images),infos,block),label=f'objc map_images ({len(images)} images)',begin=begin,complete=complete)
+     def objc_init_call(self,image):
+         from arm64_callbacks import Invocation
+@@ -956,6 +964,8 @@
+             if scope is None or index>=len(scope['images']):raise ValueError('ObjC mutable-image request outside its notification')
+             if hasattr(scope['images'][index],'cache') and not scope['writable']:
+                 self.pager.data_const_writer(1);scope['writable']=True
++            # Compiled repeats are allowed only after this actual grant.
++            self.sync_native_mutable_scope()
+             self.mutable_requests.append(index)
+             if len(self.mutable_requests)>4096:del self.mutable_requests[:2048]
+             return 0 # Block ABI: x0 is the block, x1 the image index.
+--- a/wsl/kernel_adapter.py
++++ b/wsl/kernel_adapter.py
+@@ -117,15 +117,16 @@
+             from shared_loader_cpu import CheckedMemory
+             self.fast_memory=CheckedMemory(self)
+         return self.fast_memory
+-    def install_dyld_metadata(self,records,*,selector_fallback=None):
++    def install_dyld_metadata(self,records,*,selector_fallback=None,mutable_image_fallback=None):
+         if len(records)>32:raise ValueError('Pure dyld metadata table exceeds 32 entries')
+         checked=[];addresses=set()
+         for record in records:
+             if len(record)!=5:raise ValueError('Invalid dyld metadata record')
+             address,value,auxiliary,word,kind=record
+             unsigned(address);unsigned(value);unsigned(auxiliary);unsigned(word,32);unsigned(kind,32)
+-            if address%4 or address in addresses or kind>5:raise ValueError('Invalid dyld metadata address/kind')
++            if address%4 or address in addresses or kind>6:raise ValueError('Invalid dyld metadata address/kind')
+             if kind==5 and (not getattr(self.client,'native_selector',False) or not callable(selector_fallback)):raise ValueError('Native selector requires a negotiated backend and a real fallback')
++            if kind==6 and (not getattr(self.client,'native_mutable_image',False) or not callable(mutable_image_fallback)):raise ValueError('Mutable images require a negotiated backend and a real fallback')
+             addresses.add(address);checked.append(record)
+         counts=[0]*len(checked);handles=[]
+         try:
+@@ -138,6 +139,7 @@
+                     elif kind==3:result=int(auxiliary>=a>>32 if a&0xffffffff==0xffffffff else (value&0xffffffff)==(a&0xffffffff) and value>>32>=a>>32)
+                     elif kind==4:result=int((a&0xffffffff)==(b&0xffffffff) and a>>32>=b>>32)
+                     elif kind==5:result=selector_fallback(a)
++                    elif kind==6:result=mutable_image_fallback(a,b)
+                     machine.reg_write(regs.UC_ARM64_REG_X0,result);machine.reg_write(regs.UC_ARM64_REG_PC,machine.reg_read(regs.UC_ARM64_REG_LR));counts[index]+=1
+                 handles.append(self.hook_add(UC_HOOK_CODE,invoke,begin=address,end=address))
+         except BaseException:
+@@ -146,6 +148,11 @@
+         for handle in self._dyld_handles:self.hook_del(handle)
+         self._dyld_handles=handles;self._dyld_counts=counts;self._dyld_records=list(checked);self._dyld_config_generation+=1
+         self._sync_native_metadata()
++    def mutable_image_scope(self,block,images):
++        if not getattr(self.client,'native_mutable_image',False):raise RuntimeError('Compiled mutable-image scope unavailable')
++        unsigned(block);unsigned(images,32)
++        if (not block)!=(not images) or block%8 or images>65536:raise ValueError('Invalid granted mutable-image scope')
++        self.client.op('mutable_image_scope',self.context,block=block,images=images)
+     def _sync_native_metadata(self):
+         if not getattr(self.client,'native_dyld_metadata',False):return
+         generation=(self._code_hook_generation,self._dyld_config_generation,self._until)
+--- a/wsl/shared_client.py
++++ b/wsl/shared_client.py
+@@ -28,6 +28,8 @@
+             if type(self.native_dyld_metadata) is not bool:raise RuntimeError('Invalid compiled dyld metadata capability')
+             self.native_selector=result.get('native_selector',False)
+             if type(self.native_selector) is not bool:raise RuntimeError('Invalid native selector capability')
++            self.native_mutable_image=result.get('native_mutable_image',False)
++            if type(self.native_mutable_image) is not bool:raise RuntimeError('Invalid mutable-image capability')
+             self.worker_pid=pid
+             _clients.add(self)
+         except BaseException:self.socket.close();raise
+--- a/wsl/native_worker.py
++++ b/wsl/native_worker.py
+@@ -101,6 +101,9 @@
+                 except (ValueError,RuntimeError) as error:
+                     raise RuntimeError(f'Memory batch operation {index}: {error}') from error
+             return values
++        if op=='mutable_image_scope':
++            if set(request)!={'op','context','block','images'}:raise ValueError('Exact mutable-image scope schema required')
++            self.cpu.mutable_image_scope(context,request['block'],request['images']);return {}
+         if op=='dyld_metadata':
+             if set(request)!={'op','context','records'}:raise ValueError('Exact dyld metadata schema required')
+             self.cpu.dyld_metadata(context,request['records']);return {}
+@@ -220,7 +223,7 @@
+                         request=json.loads(packet)
+                         if not client['authenticated']:
+                             if fds or type(request) is not dict or type(request.get('token')) is not str or not hmac.compare_digest(request['token'],token):drop(conn);continue
+-                            client['authenticated']=True;response={'ok':True,'value':{'abi':ABI_VERSION,'peer_pid':client['pid'],'combined_execution':True,'memory_batch':True,'native_dyld_metadata':worker.cpu.native_dyld_metadata_available,'native_selector':worker.cpu.native_selector_available,'native_clock':worker.cpu.native_clock_available}}
++                            client['authenticated']=True;response={'ok':True,'value':{'abi':ABI_VERSION,'peer_pid':client['pid'],'combined_execution':True,'memory_batch':True,'native_dyld_metadata':worker.cpu.native_dyld_metadata_available,'native_selector':worker.cpu.native_selector_available,'native_mutable_image':worker.cpu.native_mutable_image_available,'native_clock':worker.cpu.native_clock_available}}
+                         else:
+                             try:response={'ok':True,'value':worker.dispatch(client,request,fds)}
+                             except (ValueError,RuntimeError,TypeError,KeyError) as error:response={'ok':False,'error':str(error)}
+--- a/wsl/shared_cpu_backend/shared_cpu.hpp
++++ b/wsl/shared_cpu_backend/shared_cpu.hpp
+@@ -74,6 +74,7 @@
+     void set_code_domain(ContextId id,unsigned domain);
+     // Optional per-VM affinity within six LRU slots; all VM/code guards remain.
+     void set_cache_affinity(ContextId id,bool enabled);
++    void set_mutable_image_scope(ContextId id,std::uint64_t block,std::uint32_t images);
+     void set_dyld_metadata(ContextId id,std::span<const DyldMetadata> records);
+     std::vector<std::uint64_t> dyld_metadata_counts(ContextId id) const;
+     void set_native_clock(ContextId id,bool enabled,std::uint64_t poll_ns);
+--- a/wsl/shared_cpu_backend/shared_cpu_c.h
++++ b/wsl/shared_cpu_backend/shared_cpu_c.h
+@@ -22,6 +22,8 @@
+ } mr_cpu_statistics;
+ typedef struct {uint64_t begin, end;} mr_cpu_hook_range;
+ typedef struct {uint64_t begin,end;uint32_t protection,reserved;} mr_cpu_memory_region;
++uint32_t mr_cpu_mutable_image_abi(void);
++int mr_cpu_mutable_image_scope(uint64_t runtime,uint64_t context,uint64_t block,uint32_t images);
+ uint32_t mr_cpu_selector_abi(void);
+ uint32_t mr_cpu_abi_version(void);
+ size_t mr_cpu_state_size(void);
+--- a/wsl/shared_cpu_backend/shared_cpu_c.cpp
++++ b/wsl/shared_cpu_backend/shared_cpu_c.cpp
+@@ -39,6 +39,8 @@
+ }
+ }
+ extern "C" {
++uint32_t mr_cpu_mutable_image_abi(void) {return 1;}
++int mr_cpu_mutable_image_scope(uint64_t r,uint64_t c,uint64_t block,uint32_t images) {return checked([&]{lookup(r)->set_mutable_image_scope(c,block,images);});}
+ uint32_t mr_cpu_selector_abi(void) {return 1;}
+ uint32_t mr_cpu_abi_version() {return MR_CPU_ABI_VERSION;}
+ size_t mr_cpu_state_size() {return sizeof(mr_cpu_state);}
+@@ -76,7 +78,7 @@
+ int mr_cpu_dyld_metadata(uint64_t r,uint64_t c,const uint64_t* words,size_t count) {return checked([&]{
+     if(count>32)throw std::invalid_argument("Pure dyld metadata table exceeds 32 entries");if(count)pointer(words);
+     std::vector<DyldMetadata> records;records.reserve(count);
+-    for(size_t i=0;i<count;++i){const auto* a=words+6*i;if(a[3]>UINT32_MAX || a[4]>5 || a[5]>1)throw std::invalid_argument("Invalid dyld metadata record");records.push_back({a[0],a[1],a[2],uint32_t(a[3]),uint32_t(a[4]),bool(a[5])});}
++    for(size_t i=0;i<count;++i){const auto* a=words+6*i;if(a[3]>UINT32_MAX || a[4]>6 || a[5]>1)throw std::invalid_argument("Invalid dyld metadata record");records.push_back({a[0],a[1],a[2],uint32_t(a[3]),uint32_t(a[4]),bool(a[5])});}
+     lookup(r)->set_dyld_metadata(c,records);
+ });}
+ int mr_cpu_dyld_metadata_counts(uint64_t r,uint64_t c,uint64_t* output,size_t capacity,size_t* needed) {return checked([&]{
+--- a/wsl/shared_cpu_backend/native_cpu.py
++++ b/wsl/shared_cpu_backend/native_cpu.py
+@@ -45,6 +45,8 @@
+         if self.native_dyld_metadata_available:
+             signatures['dyld_metadata']=[U64,U64,C.POINTER(U64),C.c_size_t]
+             signatures['dyld_metadata_counts']=[U64,U64,C.POINTER(U64),C.c_size_t,C.POINTER(C.c_size_t)]
++        self.native_mutable_image_available=hasattr(self.lib,'mr_cpu_mutable_image_abi') and hasattr(self.lib,'mr_cpu_mutable_image_scope')
++        if self.native_mutable_image_available:signatures['mutable_image_scope']=[U64,U64,U64,C.c_uint32]
+         for name,args in signatures.items():
+             f=getattr(self.lib,'mr_cpu_'+name);f.argtypes=args;f.restype=C.c_int
+         self.lib.mr_cpu_last_error.restype=C.c_char_p
+@@ -55,6 +57,9 @@
+         feature=getattr(self.lib,'mr_cpu_selector_abi',None)
+         if feature is not None:feature.argtypes=[];feature.restype=C.c_uint32
+         self.native_selector_available=feature is not None and feature()==1
++        if self.native_mutable_image_available:
++            self.lib.mr_cpu_mutable_image_abi.argtypes=[];self.lib.mr_cpu_mutable_image_abi.restype=C.c_uint32
++            self.native_mutable_image_available=self.lib.mr_cpu_mutable_image_abi()==1
+         handle=U64();self.check(self.lib.mr_cpu_open(unsigned(cache_bytes),C.byref(handle)));self.runtime=handle.value
+     def check(self,status):
+         if status:raise RuntimeError(self.lib.mr_cpu_last_error().decode('utf8','replace'))
+@@ -74,6 +79,11 @@
+         if not self.native_clock_available:raise RuntimeError('Native worker clock capability is unavailable')
+         if type(enabled) is not bool:raise ValueError('Expected native clock boolean')
+         self.call('native_clock',unsigned(context),int(enabled),unsigned(poll_ns))
++    def mutable_image_scope(self,context,block,images):
++        if not self.native_mutable_image_available:raise RuntimeError('Compiled mutable-image scope unavailable')
++        unsigned(block);unsigned(images,32)
++        if (not block)!=(not images) or block%8 or images>65536:raise ValueError('Invalid granted mutable-image scope')
++        self.call('mutable_image_scope',unsigned(context),block,images)
+     def dyld_metadata(self,context,records):
+         if not self.native_dyld_metadata_available:raise RuntimeError('Compiled dyld metadata unavailable')
+         if type(records) is not list or len(records)>32:raise ValueError('Pure dyld metadata table exceeds 32 entries')
+@@ -82,7 +92,7 @@
+             if type(record) not in (list,tuple) or len(record)!=6:raise ValueError('Invalid dyld metadata record')
+             address,value,auxiliary,instruction,kind,enabled=record
+             unsigned(address);unsigned(value);unsigned(auxiliary);unsigned(instruction,32);unsigned(kind,32)
+-            if address%4 or kind>5 or address in seen or type(enabled) is not bool:raise ValueError('Invalid dyld metadata record')
++            if address%4 or kind>6 or address in seen or type(enabled) is not bool:raise ValueError('Invalid dyld metadata record')
+             seen.add(address);words.extend([address,value,auxiliary,instruction,kind,int(enabled)])
+         array=(U64*len(words))(*words);self.call('dyld_metadata',unsigned(context),array,len(records))
+     def dyld_metadata_counts(self,context):
+--- a/wsl/shared_cpu_backend/kernel_adapter.py
++++ b/wsl/shared_cpu_backend/kernel_adapter.py
+@@ -116,15 +116,16 @@
+             from shared_loader_cpu import CheckedMemory
+             self.fast_memory=CheckedMemory(self)
+         return self.fast_memory
+-    def install_dyld_metadata(self,records,*,selector_fallback=None):
++    def install_dyld_metadata(self,records,*,selector_fallback=None,mutable_image_fallback=None):
+         if len(records)>32:raise ValueError('Pure dyld metadata table exceeds 32 entries')
+         checked=[];addresses=set()
+         for record in records:
+             if len(record)!=5:raise ValueError('Invalid dyld metadata record')
+             address,value,auxiliary,word,kind=record
+             unsigned(address);unsigned(value);unsigned(auxiliary);unsigned(word,32);unsigned(kind,32)
+-            if address%4 or address in addresses or kind>5:raise ValueError('Invalid dyld metadata address/kind')
++            if address%4 or address in addresses or kind>6:raise ValueError('Invalid dyld metadata address/kind')
+             if kind==5 and (not getattr(self.client,'native_selector',False) or not callable(selector_fallback)):raise ValueError('Native selector requires a negotiated backend and a real fallback')
++            if kind==6 and (not getattr(self.client,'native_mutable_image',False) or not callable(mutable_image_fallback)):raise ValueError('Mutable images require a negotiated backend and a real fallback')
+             addresses.add(address);checked.append(record)
+         counts=[0]*len(checked);handles=[]
+         try:
+@@ -137,6 +138,7 @@
+                     elif kind==3:result=int(auxiliary>=a>>32 if a&0xffffffff==0xffffffff else (value&0xffffffff)==(a&0xffffffff) and value>>32>=a>>32)
+                     elif kind==4:result=int((a&0xffffffff)==(b&0xffffffff) and a>>32>=b>>32)
+                     elif kind==5:result=selector_fallback(a)
++                    elif kind==6:result=mutable_image_fallback(a,b)
+                     machine.reg_write(regs.UC_ARM64_REG_X0,result);machine.reg_write(regs.UC_ARM64_REG_PC,machine.reg_read(regs.UC_ARM64_REG_LR));counts[index]+=1
+                 handles.append(self.hook_add(UC_HOOK_CODE,invoke,begin=address,end=address))
+         except BaseException:
+@@ -145,6 +147,11 @@
+         for handle in self._dyld_handles:self.hook_del(handle)
+         self._dyld_handles=handles;self._dyld_counts=counts;self._dyld_records=list(checked);self._dyld_config_generation+=1
+         self._sync_native_metadata()
++    def mutable_image_scope(self,block,images):
++        if not getattr(self.client,'native_mutable_image',False):raise RuntimeError('Compiled mutable-image scope unavailable')
++        unsigned(block);unsigned(images,32)
++        if (not block)!=(not images) or block%8 or images>65536:raise ValueError('Invalid granted mutable-image scope')
++        self.client.op('mutable_image_scope',self.context,block=block,images=images)
+     def _sync_native_metadata(self):
+         if not getattr(self.client,'native_dyld_metadata',False):return
+         generation=(self._code_hook_generation,self._dyld_config_generation,self._until)
+--- a/wsl/shared_cpu_backend/shared_cpu.cpp
++++ b/wsl/shared_cpu_backend/shared_cpu.cpp
+@@ -54,7 +54,7 @@
+     const std::byte* bytes() const { return shared_bytes ? shared_bytes : data ? data->data() : code->bytes.data(); }
+     std::byte* mutable_bytes() const {return shared_bytes ? shared_bytes : data ? data->data() : nullptr;}
+ };
+-struct Context { std::vector<DyldMetadata> metadata;std::vector<std::uint64_t> metadata_hits; bool native_clock{},clock_resume_pending{};std::uint64_t clock_deadline{},clock_poll_ns{1000000}; ContextId id{};std::bitset<8> validated_banks;std::uint64_t next_region{1};bool keys_off{},cache_affinity{};unsigned code_domain{};CpuState state;std::map<std::uint64_t,Mapping> pages;std::set<std::uint64_t> executable_pages;std::vector<CodeHookRange> hook_ranges;std::vector<CodeHookRange> observer_ranges;std::set<std::uint64_t> step_pcs;
++struct Context { std::uint64_t mutable_block{};std::uint32_t mutable_images{};std::vector<DyldMetadata> metadata;std::vector<std::uint64_t> metadata_hits; bool native_clock{},clock_resume_pending{};std::uint64_t clock_deadline{},clock_poll_ns{1000000}; ContextId id{};std::bitset<8> validated_banks;std::uint64_t next_region{1};bool keys_off{},cache_affinity{};unsigned code_domain{};CpuState state;std::map<std::uint64_t,Mapping> pages;std::set<std::uint64_t> executable_pages;std::vector<CodeHookRange> hook_ranges;std::vector<CodeHookRange> observer_ranges;std::set<std::uint64_t> step_pcs;
+     // std::map nodes remain stable across insertion, protection and backing
+     // changes. Cache only the node, never permissions or backing pointers.
+     // Erasure clears all entries before any node is released. Absent pages
+@@ -433,6 +433,10 @@
+             case 2:{const auto platform=std::uint32_t(a);result=platform==7 || platform==8 || platform==9 || platform==12;break;}
+             case 3:result=std::uint32_t(a)==0xffffffffU ? found->auxiliary>=a>>32 : std::uint32_t(found->value)==std::uint32_t(a) && found->value>>32>=a>>32;break;
+             case 4:result=std::uint32_t(a)==std::uint32_t(b) && a>>32>=b>>32;break;
++            case 6:{
++                if(!active->mutable_block || a!=active->mutable_block || std::uint32_t(b)>=active->mutable_images)return false;
++                result=0;break;
++            }
+             case 5:{
+                 auto read=[&](std::uint64_t at,void* out,std::size_t bytes){at=data_address(at);return accessible(*active,at,bytes,false) && transfer(*active,at,out,bytes,false);};
+                 if(!macrun_selector::lookup(read,found->value,a,result))return false;
+@@ -737,12 +741,17 @@
+         if(!enabled)for(unsigned i=2;i<impl_->banks.size();++i)if(impl_->banks[i] && impl_->banks[i]->owner==id)impl_->banks[i]->owner=0;
+     }
+ }
++void Runtime::set_mutable_image_scope(ContextId id,std::uint64_t block,std::uint32_t images) {
++    std::lock_guard lock(impl_->mutex);auto& c=impl_->context(id);
++    if((!block)!=(!images) || block%8 || images>65536)throw std::invalid_argument("Invalid granted mutable-image scope");
++    c.mutable_block=block;c.mutable_images=images;
++}
+ void Runtime::set_dyld_metadata(ContextId id,std::span<const DyldMetadata> records) {
+     if(records.size()>32)throw std::invalid_argument("Pure dyld metadata table exceeds 32 entries");
+     std::lock_guard lock(impl_->mutex);auto& c=impl_->context(id);std::set<std::uint64_t> seen;
+     std::vector<DyldMetadata> checked(records.begin(),records.end());
+     for(const auto& record:checked){
+-        if(record.address%4 || record.kind>5 || !seen.insert(record.address).second)throw std::invalid_argument("Invalid dyld metadata address/kind");
++        if(record.address%4 || record.kind>6 || !seen.insert(record.address).second)throw std::invalid_argument("Invalid dyld metadata address/kind");
+         if(record.enabled){
+             std::size_t covering=0;bool exact=false;
+             for(const auto& range:c.observer_ranges)if(range.begin>range.end || (range.begin<=record.address && record.address<=range.end)){++covering;exact|=range.begin==record.address && range.end==record.address;}
+--- a/wsl/shared_cpu_backend/shared_client.py
++++ b/wsl/shared_cpu_backend/shared_client.py
+@@ -28,6 +28,8 @@
+             if type(self.native_dyld_metadata) is not bool:raise RuntimeError('Invalid compiled dyld metadata capability')
+             self.native_selector=result.get('native_selector',False)
+             if type(self.native_selector) is not bool:raise RuntimeError('Invalid native selector capability')
++            self.native_mutable_image=result.get('native_mutable_image',False)
++            if type(self.native_mutable_image) is not bool:raise RuntimeError('Invalid mutable-image capability')
+             self.worker_pid=pid
+             _clients.add(self)
+         except BaseException:self.socket.close();raise
+--- a/wsl/shared_cpu_backend/native_worker.py
++++ b/wsl/shared_cpu_backend/native_worker.py
+@@ -101,6 +101,9 @@
+                 except (ValueError,RuntimeError) as error:
+                     raise RuntimeError(f'Memory batch operation {index}: {error}') from error
+             return values
++        if op=='mutable_image_scope':
++            if set(request)!={'op','context','block','images'}:raise ValueError('Exact mutable-image scope schema required')
++            self.cpu.mutable_image_scope(context,request['block'],request['images']);return {}
+         if op=='dyld_metadata':
+             if set(request)!={'op','context','records'}:raise ValueError('Exact dyld metadata schema required')
+             self.cpu.dyld_metadata(context,request['records']);return {}
+@@ -220,7 +223,7 @@
+                         request=json.loads(packet)
+                         if not client['authenticated']:
+                             if fds or type(request) is not dict or type(request.get('token')) is not str or not hmac.compare_digest(request['token'],token):drop(conn);continue
+-                            client['authenticated']=True;response={'ok':True,'value':{'abi':ABI_VERSION,'peer_pid':client['pid'],'combined_execution':True,'memory_batch':True,'native_dyld_metadata':worker.cpu.native_dyld_metadata_available,'native_selector':worker.cpu.native_selector_available,'native_clock':worker.cpu.native_clock_available}}
++                            client['authenticated']=True;response={'ok':True,'value':{'abi':ABI_VERSION,'peer_pid':client['pid'],'combined_execution':True,'memory_batch':True,'native_dyld_metadata':worker.cpu.native_dyld_metadata_available,'native_selector':worker.cpu.native_selector_available,'native_mutable_image':worker.cpu.native_mutable_image_available,'native_clock':worker.cpu.native_clock_available}}
+                         else:
+                             try:response={'ok':True,'value':worker.dispatch(client,request,fds)}
+                             except (ValueError,RuntimeError,TypeError,KeyError) as error:response={'ok':False,'error':str(error)}

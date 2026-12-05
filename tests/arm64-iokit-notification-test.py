@@ -92,6 +92,31 @@ def main():
     assert complex_ and struct.unpack_from('<I', reply, 4)[0] == 0
     try: from_path('IOPower:/Other'); raise AssertionError('accepted another power path')
     except ValueError as error: assert 'needs implementation' in str(error)
+    # IOPMLib's IORegisterForSystemPower: find root, open type 0, register interest.
+    # The simulator has a power domain that never sleeps; existing Mac runs keep their registry.
+    from unittest.mock import patch
+    with patch.dict(os.environ, {'LUMENWING_SIM_PROCESSES':'1'}):
+        complex_, reply = from_path('IOPower:/IOPowerConnection/IOPMrootDomain')
+        root_power = struct.unpack_from('<I', reply, 4)[0]
+        assert complex_ and root_power
+        power_port = kernel.ports[root_power]
+        assert power_port['object']['cls'] == 'IOPMrootDomain'
+        complex_, reply = single({'IOProviderClass':'IOPMrootDomain'})
+        assert complex_ and kernel.ports[struct.unpack_from('<I',reply,4)[0]]['object'] is power_port['object']
+        request = struct.pack('<I',2)+bytes(52)
+        complex_, reply = iokit.rpc(power_port,root_power,2862,0,request)
+        assert complex_ and struct.unpack_from('<i',reply,24)[0] == 0
+        connection = struct.unpack_from('<I',reply,4)[0]
+        assert kernel.ports[connection]['client']['cls'] == 'RootDomainUserClient'
+        interest=b'IOAppPowerStateInterest\0'
+        request = struct.pack('<II',1,0x123)+bytes(8)+bytes((0,0,0,0,1,0,0,0))
+        request += struct.pack('<II',0,len(interest))+interest+bytes((-len(interest))&3)+struct.pack('<I3Q',3,0,0x456,0x789)
+        complex_, reply = iokit.rpc(power_port,root_power,2869,0,request)
+        notification = struct.unpack_from('<I',reply,4)[0]
+        assert complex_ and kernel.ports[notification]['wake_port'] == 0x123
+        assert kernel.ports[notification]['reference'] == (0,0x456,0x789)
+        try: iokit.rpc(power_port,root_power,2869,0,request[:-1]); raise AssertionError('accepted truncated power interest')
+        except ValueError as error: assert 'Malformed' in str(error)
     try: from_path('IOService:/IOResources'); raise AssertionError('accepted a path below the root')
     except ValueError as error: assert 'needs implementation' in str(error)
     complex_, reply = single({'IOProviderClass': 'IOResources'})

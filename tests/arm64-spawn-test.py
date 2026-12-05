@@ -40,6 +40,36 @@ ProcessSupport=base.ProcessSupport;run=base.run;compile_guest=base.compile_guest
 class SpawnTests(unittest.TestCase):
     def folder(self,name):
         root=pathlib.Path(name)/'Test.app/Contents/MacOS';root.mkdir(parents=True);return root
+    def test_fileport_dup2_inherits_the_open_file_and_rejects_other_ports(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=self.folder(name);(root/'data').write_bytes(b'AB')
+            compile_guest(root,'Child',r'''int main(void){
+                char c=0;
+                if(READ(3,&c,1)!=-1)return 60;
+                return READ(9,&c,1)==1&&c=='B'?42:61;
+            }''')
+            source=r'''int main(void){
+                int (*make)(int,unsigned*)=(void*)N_fileport_makeport;
+                int (*add)(void**,unsigned,int)=(void*)N_posix_spawn_file_actions_add_fileportdup2_np;
+                int (*init)(void**)=(void*)N_posix_spawnattr_init;
+                int (*flags)(void**,short)=(void*)N_posix_spawnattr_setflags;
+                void *attrs=0,*bad=0,*good=0;
+                char *argv[]={"child",0},*env[]={0},c=0;
+                int fd=OPEN("DATA",0),pid=-1,status=-1;
+                unsigned port=0;
+                if(fd!=3||READ(fd,&c,1)!=1||c!='A'||make(fd,&port))return 70;
+                if(FA_INIT(&bad)||add(&bad,TASK,9)||PSPAWN(&pid,"CHILD",&bad,0,argv,env)!=22||pid!=-1)return 71;
+                if(FA_INIT(&good)||add(&good,port,9)||init(&attrs)||flags(&attrs,0x4000))return 72;
+                if(PSPAWN(&pid,"CHILD",&good,&attrs,argv,env)||WAIT(pid,&status,0)!=pid)return 73;
+                return status==(42<<8)?42:74;
+            }'''.replace('DATA',str(root/'data')).replace('CHILD',str(root/'Child'))
+            symbols=['_fileport_makeport','_posix_spawn_file_actions_add_fileportdup2_np']
+            base.SYMBOLS.extend(symbols)
+            try:
+                result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            finally:
+                del base.SYMBOLS[-len(symbols):]
+            self.assertEqual(result['exitCode'],42,result.get('stderr'))
     def test_child_is_a_separate_process_with_its_own_exit_status(self):
         with tempfile.TemporaryDirectory() as name:
             root=self.folder(name)

@@ -1,5 +1,7 @@
 """Bounded Mach VM for the emulator's one virtual task, not host Mach IPC."""
+from arm64_host_wait import select_fds as _macrun_host_select
 import bisect,struct,os,time
+from pathlib import Path
 from unicorn import UC_HOOK_MEM_READ,UC_HOOK_MEM_UNMAPPED,UcError,arm64_const as regs
 _XREG=tuple(getattr(regs,f'UC_ARM64_REG_X{i}') for i in range(29))+(regs.UC_ARM64_REG_X29,regs.UC_ARM64_REG_X30)  # register ids, looked up once
 from arm64_reg_batch import read_x  # X0..Xn in one uc_reg_read_batch call
@@ -80,6 +82,7 @@ def cache_mem_regions(machine):
     machine.mem_regions=regions;machine.fresh_mem_regions=fresh;machine._region_cache_stats=stats
     machine.mem_map=wrap_map(machine.mem_map)
     machine.mem_map_ptr=wrap_map_ptr(machine.mem_map_ptr)
+    if hasattr(machine,'mem_map_private_file'):machine.mem_map_private_file=wrap_map_ptr(machine.mem_map_private_file)
     machine.mem_unmap=wrap_unmap(machine.mem_unmap)
     machine.mem_protect=wrap_protect(machine.mem_protect)
     if hasattr(machine,'mmio_map'):machine.mmio_map=changing(machine.mmio_map)
@@ -162,6 +165,15 @@ class CapturedStream:
         self.stream.extend(bytes(data));return len(data)
     def close(self):pass
 
+class HostEventHandle:
+    """A real O_PATH descriptor for an event-only vnode, including a symlink."""
+    def __init__(self,fd):self.fd=fd;self.closed=False
+    def fileno(self):return self.fd
+    def close(self):
+        if not self.closed:os.close(self.fd);self.closed=True
+    def read(self,*args):raise OSError(9,'Event-only descriptor has no data access')
+    write=seek=read
+
 class HostPipeEnd:
     """One end of a real host pipe, used when child tasks are on, so a forked child holds the same pipe and EOF comes when the last writer anywhere closes. ProcessSupport parks a guest read that would wait; a write waits here, briefly, for another process to drain the pipe."""
     WRITE_WAIT=10
@@ -177,7 +189,7 @@ class HostPipeEnd:
             try:view=view[os.write(self.fd,view):]
             except BlockingIOError:
                 if time.monotonic()>end:raise ValueError('write to a full pipe that no other process drained is not implemented')
-                select.select([],[self.fd],[],0.05)
+                _macrun_host_select([],[self.fd],[],0.05)
             except BrokenPipeError:raise ValueError('write on a pipe with no reader would raise SIGPIPE, which is not implemented')
         return len(data)
     def close(self):
@@ -260,7 +272,13 @@ class HostRegion:
         else:
             import ctypes
             ctypes.memset(self.address+offset,0,size)
+if os.environ.get('LUMENWING_SHARED_MEMORY_PROVIDERS')=='1':
+    from shared_host_region import provider_class
+    HostRegion=provider_class(HostRegion)
+
 class MachVM:
+    _default_nofile_limit = (256, (1 << 63) - 1)
+    _max_files_per_process = 122880
     PAGE=16384
     SELF=0x1003
     THREAD=0x1103
@@ -268,8 +286,14 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((430,431,12,37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
-    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,90}
+    BSD_SYSCALLS=frozenset((93,407,78,430,431,12,37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,89,90,488,440,446,451,96,65,405,409,323,520}
+    # XNU publishes this test control only in development or debug builds.
+    SYSCTL_ABSENT = SYSCTL_ABSENT | {'kern.memorystatus_vm_pressure_send'}
+    # This stand-in has no AMFI kernel policy or developer-mode state.
+    SYSCTL_ABSENT=SYSCTL_ABSENT|{'security.mac.amfi.developer_mode_status','hw.jetsam_properties_product_type','kern.max_task_pmem',
+                              'vm.task_no_footprint_for_debug','kern.monotonicclock_usecs','kern.exclaves_status','kern.roots_installed',
+                              'kern.memorystatus_vm_pressure_level'}
     COMMPAGE=0xfffffc000
     # Only defined fields are served; any other read is an explicit failure, so an
     # unknown kernel field can never be mistaken for a real zero.
@@ -304,6 +328,10 @@ class MachVM:
     COMMPAGE_RO_FIELDS={0x84:(4,0)}
     @property
     def working_directory(self):
+        directories=self.__dict__.get('directories')
+        if directories is not None:
+            current=directories.current_path()
+            if current is not None:return current
         # What chdir set; else, in a simulator boot, / : every task there comes from a launchd, which runs its jobs in /. Otherwise unknown, and relative paths resolve to nothing.
         return getattr(self.__dict__.get('process_support'),'working_directory','') or ('/' if os.environ.get('LUMENWING_SIM_PROCESSES')=='1' else '')
     @property
@@ -326,10 +354,13 @@ class MachVM:
         self.hosts={};self.unbacked=[];self.tags=set();self.max_protections={};self.events=[];self.mapped_bytes=0 # hosts: allocation base -> (HostRegion, offset).
         machine.hook_add(UC_HOOK_MEM_UNMAPPED,self.tagged_fault)
         self.signal_mask=0;self.commpage_reads={};self.file_roots=None;self.thread_registration=None;self.main_header=None;self.main_path=None
+        self.trusted_simulator_entitlements_root = os.environ.get('LUMENWING_TRUSTED_SIM_ENTITLEMENTS_ROOT')
         # Virtual port namespace of the one task. Not host Mach and not general IPC.
         self.next_port=0x2003;self.ports={self.SELF:dict(kind='task',urefs=1),self.THREAD:dict(kind='thread',urefs=1),self.HOST:dict(kind='host',urefs=0)}
         self.clock_ports={};self.restartable_registrations=0;self.events_dropped=0;self.special_ports={}
         self.files={};self.next_descriptor=3
+        from arm64_thread_directories import attach as attach_directories
+        attach_directories(self)
     os_version=None;os_build=None
     def bootstrap(self,cache,pager,process=None):
         self.os_version=cache.os_version
@@ -340,8 +371,12 @@ class MachVM:
         manifest=(Path(host) if host else cache.path).parent.parent/'BuildManifest.plist'
         if manifest.is_file():
             if str(manifest) not in _BUILDS: # 9% of an iOS process's start when parsed each time; forked tasks inherit it
-                import plistlib
-                with manifest.open('rb') as file:_BUILDS[str(manifest)]=plistlib.load(file).get('ProductBuildVersion')
+                if os.environ.get('LUMENWING_COMPACT_BUILD_MANIFEST')=='1':
+                    from arm64_build_manifest import product_build_version
+                    with manifest.open('rb') as file:_BUILDS[str(manifest)]=product_build_version(file)
+                else:
+                    import plistlib
+                    with manifest.open('rb') as file:_BUILDS[str(manifest)]=plistlib.load(file).get('ProductBuildVersion')
             self.os_build=_BUILDS[str(manifest)]
         # libsyscall/mach/mach_init.c uses these public ABI globals. Core
         # provider libraries are bridged, so establish the virtual kernel's
@@ -434,7 +469,8 @@ class MachVM:
                     scope='Initial emulator thread only; creation/scheduling are not implemented',unsignedPAC=True)
     VM_FLAGS_OVERWRITE=0x4000 # xnu mach/vm_statistics.h: delete any existing mappings first
     VM_FLAGS_PURGABLE=0x2 # Ordinary memory here: a kernel may purge, or may never purge, and this one never does.
-    VM_MAP_FLAGS=0xff000001|VM_FLAGS_OVERWRITE|VM_FLAGS_PURGABLE # VM_FLAGS_ALIAS_MASK (ignored tag), ANYWHERE, OVERWRITE, PURGABLE
+    VM_FLAGS_PERMANENT=0x80
+    VM_MAP_FLAGS=0xff000009|VM_FLAGS_OVERWRITE|VM_FLAGS_PURGABLE|VM_FLAGS_PERMANENT
     def _regions(self):
         regions=self.machine.mem_regions()
         return regions if isinstance(regions,list) else sorted(regions)
@@ -457,6 +493,10 @@ class MachVM:
         return not any(address<last and first<end for first,last in self.reserved())
     def sysctl_value(self,mib):
         """Bytes for a defined read-only MIB, or None. Unknown MIBs block instead of guessing."""
+        if mib==(4,17,0,0,3,0):
+            # CTL_NET/PF_ROUTE/NET_RT_IFLIST: this kernel implements only
+            # AF_UNIX sockets and owns no packet-network interfaces to list.
+            return b''
         if mib==(1,59): # CTL_KERN, KERN_USRSTACK64: the top of this guest's real stack mapping.
             sp=self.machine.reg_read(regs.UC_ARM64_REG_SP)
             top=next((last+1 for first,last,protection in self.machine.mem_regions() if first<=sp<=last),None)
@@ -464,10 +504,30 @@ class MachVM:
             return struct.pack('<Q',top)
         if mib==(6,7):return struct.pack('<i',self.PAGE) # CTL_HW, HW_PAGESIZE: this kernel's own page size.
         if mib==(1,29):return struct.pack('<i',10240) # CTL_KERN, KERN_MAXFILESPERPROC. A limit, not a measure: the guest may open this many; it is the classic Mac default, and the host enforces its own.
-        if mib==(1,14,1,self.guest_pid): # CTL_KERN, KERN_PROC, KERN_PROC_PID: this process's kinfo_proc.
+        if mib==(1,14,0): # KERN_PROC_ALL: the actual registered tasks of this virtual process family.
+            pids={self.guest_pid};folder=os.environ.get('LUMENWING_PROC_REGISTRY')
+            if folder:
+                try:pids.update(int(name) for name in os.listdir(folder) if name.isdigit())
+                except FileNotFoundError:pass
+            # Reuse the same scoped per-PID records. An ended/reused foreign
+            # PID is rejected there; unrelated host tasks are never listed.
+            return b''.join(self.sysctl_value((1,14,1,pid)) for pid in sorted(pids))
+        if len(mib)==4 and mib[:3]==(1,14,1): # CTL_KERN, KERN_PROC, KERN_PROC_PID.
             # 648 bytes. p_flag stays 0 (not traced), then p_stat=SRUN, p_pid, p_comm; other fields report nothing.
-            data=bytearray(648);data[36]=2;struct.pack_into('<i',data,40,self.guest_pid)
-            name=os.path.basename(self.main_path or '').encode('utf8')[:16];data[243:243+len(name)]=name
+            pid=mib[3];path=self.main_path;status=2
+            if pid!=self.guest_pid:
+                from arm64_codesign import executable_of
+                path=executable_of(pid)
+                if not path:return b''
+                try:
+                    with open(f'/proc/{pid}/stat') as stream:fields=stream.read().rsplit(')',1)[1].split()
+                except OSError:return b''
+                # A registry entry alone must not describe an unrelated
+                # host PID that reused an ended task's name.
+                if int(fields[2])!=os.getpgrp():return b''
+                status=5 if fields[0] in 'XZ' else 2
+            data=bytearray(648);data[36]=status;struct.pack_into('<i',data,40,pid)
+            name=os.path.basename(path or '').encode('utf8')[:16];data[243:243+len(name)]=name
             return bytes(data)
         return None
     @staticmethod
@@ -481,11 +541,44 @@ class MachVM:
     def sysctl_named(self):
         """Named values: {name: (private oid, bytes)}. Real kernels number these dynamically too."""
         table={'kern.bootargs':((1,0x10002),b'\0')} # This virtual kernel is booted with no boot arguments.
+        table['kern.netboot']=((1,40),struct.pack('<i',0)) # KERN_NETBOOT: assets and device data are local files.
+        table['kern.procname']=((1,62),self.__dict__.get('process_name',os.path.basename(self.main_path or '').encode()[:32])+b'\0')
+        # XNU bsd_init.c/kern_sysctl.c: minimalboot is zero unless the
+        # -minimalboot boot argument was provided. This run has no boot args.
+        table['kern.minimalboot']=((1,0x10060),struct.pack('<i',0))
+        # XNU sysctl_singleuser reports boothowto & RB_SINGLE. No -s boot
+        # argument was supplied to this virtual kernel.
+        table['kern.singleuser']=((1,0x10069),struct.pack('<i',0))
+        # XNU bsd_init.c initializes darkboot to zero. This runtime has
+        # neither requested dark boot nor loaded an NVRAM darkboot flag.
+        table['kern.darkboot']=((1,0x10067),struct.pack('<i',0))
+        # XNU kern_mib.c: the OID exists, but a boot with no device-tree
+        # osenvironment property answers EINVAL instead of supplying a string.
+        table['hw.osenvironment']=((6,0x10060),None)
+        # XNU kern_sysctl.c sysctl_filesetuuid returns ENOENT without an
+        # MH_FILESET kernel collection. This kernel has no such collection.
+        table['kern.filesetuuid']=((1,0x10061),None)
+        # The sibling handlers also return ENOENT without their respective
+        # kernel collections. None is loaded by this userspace runtime.
+        for name,oid in (('kernelcacheuuid',0x10063),('systemfilesetuuid',0x10064),('auxiliaryfilesetuuid',0x10065)):
+            table['kern.'+name]=((1,oid),None)
+        # XNU debug.c leaves kernel_uuid_string empty without a Mach-O
+        # LC_UUID. There is no native Mach-O kernel image in this runtime.
+        table['kern.uuid']=((1,0x10062),b'\0')
+        # XNU kern_exec.c defaults platform exec logging to zero. This
+        # runtime likewise has no platform-code execution logging enabled.
+        table['security.mac.platform_exec_logging']=((1,0x10066),struct.pack('<i',0))
         # The guest runs on a virtual machine (this emulator), not on Apple hardware: xnu's kern.hv_vmm_present is 1 then.
         table['kern.hv_vmm_present']=((1,0x10003),struct.pack('<i',1))
         # One emulated CPU, the same as the commpage's +0x22, +0x34, +0x35, +0x36. xnu kern_mib.c: all are int; only ncpu and activecpu have fixed numbers.
         for name,oid in (('ncpu',3),('activecpu',25),('physicalcpu',0x10000),('physicalcpu_max',0x10001),('logicalcpu',0x10002),('logicalcpu_max',0x10003)):
             table['hw.'+name]=((6,oid),struct.pack('<i',1))
+        # The virtual CPU is one homogeneous SMP group, not Apple P/E cores.
+        # XNU kern_mib.c groups its physical/logical counts by CPU type.
+        table['hw.nperflevels']=((6,0x10100),struct.pack('<i',1))
+        for index,name in enumerate(('physicalcpu','physicalcpu_max','logicalcpu','logicalcpu_max'),1):
+            table['hw.perflevel0.'+name]=((6,0x10100+index),struct.pack('<i',1))
+        table['hw.l2cachesize']=((6,0x10110),None)  # XNU's named API returns a quad.
         # xnu kern_mib.c: HW_MEMSIZE, a u64 of physical bytes. This machine's real amount, measured, not a Mac's and not the guest's address-space budget.
         # A Mac's Sandbox publishes a per-boot random string that real libsystem_sandbox amkrtemp puts in atomic temp names; with none it returns NULL and every atomic save fails.
         # Random here too, once per run, so it identifies nothing. Inferred: the form .sb-<8 hex>. This kernel has no Sandbox policy otherwise (__mac_syscall answers ENOPOLICY).
@@ -515,12 +608,19 @@ class MachVM:
         # limits, chosen generous and not measured from a Mac; nothing here enforces them. Asked 2026-11-30 by real CoreSimulatorService booting a device.
         with open('/proc/stat') as stream:boot=next(int(l.split()[1]) for l in stream if l.startswith('btime '))
         table['kern.boottime']=((1,21),struct.pack('<qii',boot,0,0)) # KERN_BOOTTIME, struct timeval: when the machine this guest runs on booted. First asked 2026-11-30 by real iOS logd.
+        # IOPMrootDomain.cpp sysctl_sleepwaketime exports user64_timeval.
+        # Its zero-initialized timestamps change only on actual sleep/wake.
+        # This virtual machine has never entered either transition.
+        table['kern.waketime']=((1,0x10068),struct.pack('<qii',0,0,0))
+        # XNU kern_clock.c sysctl_clockrate: the 100 Hz accounting clock
+        # also used by host_statistics, in struct clockinfo field order.
+        table['kern.clockrate']=((1,12),struct.pack('<5i',100,10000,0,100,100))
         with open('/proc/sys/kernel/random/boot_id') as stream:session=stream.read().strip().upper() # this boot's own id. Name only, so a dynamic OID of this kernel's own. First asked by real iOS logd.
         table['kern.bootsessionuuid']=((1,0x10051),session.encode()+bytes(1))
         table['kern.maxproc']=((1,6),struct.pack('<i',8000))
         table['kern.maxprocperuid']=((1,30),struct.pack('<i',5333))
         table['kern.maxfiles']=((1,7),struct.pack('<i',245760))        # KERN_MAXFILES; also this kernel's own generous choice
-        table['kern.maxfilesperproc']=((1,29),struct.pack('<i',122880)) # KERN_MAXFILESPERPROC
+        table['kern.maxfilesperproc']=((1,29),struct.pack('<i',self._max_files_per_process)) # KERN_MAXFILESPERPROC
         # kern.num_files, open files system-wide: name only, so a dynamic OID of this kernel's own. The files this process has open, the only
         # ones this kernel sees; counted at each call.
         table['kern.num_files']=((1,0x10050),struct.pack('<i',len(self.files)))
@@ -538,11 +638,81 @@ class MachVM:
         if self.os_build:table['kern.osversion']=((1,65),self.os_build.encode('ascii')+b'\0') # CTL_KERN, KERN_OSVERSION.
         return table
     def sysctl(self,mib,old,length_pointer,new,new_length):
+        if mib==(1,14,0) and (new or new_length):return 1
+        if mib in tuple((6,0x10100+i) for i in range(5)) and (new or new_length):return 1
+        if mib in ((1,0x10068),(1,0x10069)) and (new or new_length):return 1 # CTLFLAG_RD: EPERM
+        if mib in ((6,20),(6,0x10110)):
+            if new or new_length:
+                return 1
+            if 'l2_cache_size' not in self.__dict__:
+                # JIT loads use the Linux CPU's data caches. Use the capacity
+                # visible on this CPU for sizing the guest's native work tiles.
+                self.l2_cache_size = None
+                try:
+                    cpu = min(os.sched_getaffinity(0))
+                    root = Path(f'/sys/devices/system/cpu/cpu{cpu}/cache')
+                    for entry in root.glob('index*'):
+                        if (entry/'level').read_text().strip() != '2' or (entry/'type').read_text().strip() not in ('Unified','Data'):
+                            continue
+                        size = (entry/'size').read_text().strip()
+                        capacity = int(size[:-1]) * 1024 if size.endswith('K') else int(size)
+                        if 0 < capacity < (1 << 31):
+                            self.l2_cache_size = capacity
+                        break
+                except (OSError, ValueError, AttributeError):
+                    pass
+            if self.l2_cache_size is None:
+                return 22  # XNU returns EINVAL when there is no L2 size.
+            value = struct.pack('<Q' if mib[1] == 0x10110 else '<i', self.l2_cache_size)
+            return self.sysctl_copy(mib,value,old,length_pointer)
+        if mib==(1,0x10067) and new:
+            # kern.darkboot, XNU sysctl_darkboot/memory_maintenance.h. This
+            # runtime has no dark-boot or NVRAM state to set. Clearing its
+            # already-clear flag is supported; setting it is not.
+            if old or length_pointer:
+                error=self.sysctl_copy(mib,struct.pack('<i',0),old,length_pointer)
+                if error:return error
+            if new_length<4:return 22
+            try:value=struct.unpack('<i',bytes(self.read(new,4)))[0]
+            except (ValueError,UcError):return 14
+            if os.getuid()!=0:
+                import plistlib
+                from arm64_codesign import signature
+                xml=(signature(self.main_path) or {}).get('entitlements')
+                entitlements=plistlib.loads(xml[8:]) if xml else {}
+                if entitlements.get('com.apple.private.kernel.darkboot') is not True:return 1
+            if value not in (0,1,2):return 22
+            return 0 if value==0 else 45
+        if mib==(6,0x10060):return 1 if new else 22
+        if mib in ((1,0x10061),(1,0x10063),(1,0x10064),(1,0x10065)):return 1 if new else 2
+        if mib==(1,0x10066) and (new or new_length):
+            # Reading the disabled state is supported; enabling platform
+            # code execution logging is not implemented by this runtime.
+            return 45
+        if mib==(1,62):
+            # XNU kern_sysctl.c sysctl_procname: p_name is 2*MAXCOMLEN+1
+            # bytes. sysctl_io_string(trunc=1) returns a NUL-terminated short
+            # read successfully and accepts writes of at most 32 bytes.
+            value=self.__dict__.get('process_name',os.path.basename(self.main_path or '').encode()[:32])+b'\0'
+            if old or length_pointer:
+                if length_pointer and old:
+                    if not self.writable_pointer(length_pointer,8):return 14
+                    capacity=struct.unpack('<Q',bytes(self.read(length_pointer,8)))[0]
+                    if 0<capacity<len(value):value=value[:capacity-1]+b'\0'
+                error=self.sysctl_copy(mib,value,old,length_pointer)
+                if error:return error
+            if new:
+                if new_length>=33:return 22
+                self.process_name=bytes(self.read(new,new_length)).split(b'\0',1)[0]
+            return 0
         if tuple(mib) in ((6,14),(6,15)):return 2 # HW_BUS_FREQ and HW_CPU_FREQ, numbers from memory of sys/sysctl.h: ENOENT, absent like hw.cpufrequency. Measured asker of the first: real AppleSystemInfo, r70.
         if mib==(0,3): # Name to OID, the first half of sysctlbyname.
             name=bytes(self.read(new,new_length)).split(b'\0',1)[0].decode('utf8','replace')
             if name in self.SYSCTL_ABSENT:return 2 # ENOENT: reviewed names this kernel really lacks. Others block below.
             entry=self.sysctl_named().get(name)
+            if entry is None and name.startswith('hw.perflevel'):
+                group,separator,field=name[len('hw.perflevel'):].partition('.')
+                if separator and group.isdigit() and int(group)>0 and field in ('physicalcpu','physicalcpu_max','logicalcpu','logicalcpu_max'):return 2
             # A CPU feature this kernel does not answer for is not claimed: ENOENT, which real probing code takes as no. Measured first with hw.optional.ucnormal_mem, r72. A name with its own answer above keeps it.
             if entry is None and name.startswith('hw.optional.'):return 2
             if entry is None:raise ValueError(f'sysctl name {name!r} is not implemented; no value was synthesized')
@@ -569,13 +739,20 @@ class MachVM:
         read-only because the volume said so."""
         root=self.__dict__.get('writable_root')
         return 0x1000 if root and (host==root or str(host).startswith(root+os.sep)) else 0x1001
-    def writable_host(self,path):
+    def writable_host(self,path,depth=0):
         """The host path of a guest path inside the opt-in writable home (LUMENWING_WRITABLE_ROOT), else None. /var and /tmp are links on a Mac, so they count; .. cannot climb out."""
         root=self.__dict__.get('writable_root')
         if root is None or not path.startswith('/'):return None
         guest=os.path.normpath('/'+path.lstrip('/'))
         if guest=='/var' or guest.startswith('/var/') or guest=='/tmp' or guest.startswith('/tmp/'):guest='/private'+guest
         if not any(guest==prefix or guest.startswith(prefix+'/') for prefix in self.WRITABLE_PREFIXES):return None
+        # An absolute symlink belongs to the guest namespace. Resolve parent
+        # links there before Linux realpath can interpret / as the host's /.
+        # Keep the leaf itself intact for unlink/rename and O_NOFOLLOW.
+        target=self.absolute_link_target(os.path.dirname(guest))
+        if target is not None:
+            if depth>=32:return None
+            return self.writable_host(os.path.join(target,os.path.basename(guest)),depth+1)
         host=os.path.join(root,guest.lstrip('/'))
         parent=os.path.realpath(os.path.dirname(host)) # A link the guest made may not lead out.
         return host if parent==root or parent.startswith(root+os.sep) else None
@@ -765,6 +942,74 @@ class MachVM:
     def bsd_trap(self,number,pc):
         args=read_x(self.machine,8)
         event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
+        directories=self.__dict__.get('directories')
+        if directories is not None and directories.call(number,args,pc,event):return
+        if number in (433,434): # pid_suspend / pid_resume
+            from arm64_codesign import executable_of
+            pid = args[0] & 0xffffffff
+            # XNU's task_pidresume returns KERN_FAILURE for an active task
+            # with no PID-suspend hold. The BSD wrapper maps that to EPERM.
+            # POSIX stops are independent and must not be cleared.
+            known = pid == self.guest_pid or executable_of(pid) is not None
+            if pid == 0:
+                error = 1
+            elif not known or self.process_support.task_ended(pid):
+                error = 3
+            else:
+                error = 45 if number == 433 else 1
+            event.update(pid=pid, returnValue=error)
+            self.bsd_finish(pc,error,True)
+            return
+        if number==451 and args[0] not in (1,2,3):
+            # sys_generic.c telemetry(): unrecognized commands are EINVAL.
+            # Do not silently accept newer private sampling commands or
+            # manufacture telemetry. Known commands still need real handlers.
+            event.update(telemetryCommand=args[0],returnValue=22)
+            self.bsd_finish(pc,22,True);return
+        if number==96 and args[0]&0xffffffff in (4,5,6,7,8,9):
+            # Darwin process, GPU, UI role, game mode, CarPlay, and runaway
+            # mitigation scheduling are unavailable in this runtime.
+            which,priority=args[0]&0xffffffff,args[2]&0xffffffff
+            max_priority={4:0xffffffff,5:7,6:7,7:1,8:1,9:1}[which]
+            error=45 if priority<=max_priority else 22
+            event.update(which=which,role=priority,returnValue=error)
+            self.bsd_finish(pc,error,True)
+            return
+        if (number == 323 and tuple(value & 0xffffffff for value in args[:4]) == (1, 10, 4, 3)
+                and (args[5] & 0xffffffff) in (0, self.guest_pid)):
+            # process_policy: self, process scope, SET, resource-usage CPU.
+            # Like XNU with CONFIG_NOMONITORS, this runtime accepts valid
+            # CPU exception-monitor requests without starting a monitor.
+            try:
+                attribute, percent, interval, deadline = struct.unpack('<IIQQ', self.read(args[4], 24))
+            except ValueError as error:
+                if not str(error).startswith('Unmapped guest memory read'):
+                    raise
+                event.update(returnValue=14)
+                self.bsd_finish(pc, 14, True)
+                return
+            if (attribute & 0xffff) == 5:
+                error = 45 if deadline else 0
+                event.update(cpuMonitor='unavailable', cpuLimitPercent=percent,
+                             cpuLimitIntervalSeconds=interval, returnValue=error)
+                self.bsd_finish(pc, error, bool(error))
+                return
+        if number==440:
+            # syscalls.master: memorystatus_control is nosys without
+            # CONFIG_MEMORYSTATUS. This runtime has no jetsam subsystem.
+            event.update(returnValue=78);self.bsd_finish(pc,78,True);return
+        if number==446 and args[1]&0xffffffff==3:
+            # proc_rlimit_control(RLIMIT_THREAD_CPULIMITS). XNU passes the
+            # packed percentage/refill value directly, not through copyin.
+            # This scheduler has no blocking CPU ledger: report that rather
+            # than pretending to enforce the requested per-thread limit.
+            pid=args[0]&0xffffffff;flags=args[2]&0xffffffff
+            percent=flags&255;refill_ms=flags>>8
+            if pid!=0xffffffff:
+                raise ValueError('proc_rlimit_control thread limit requires a supported target lookup')
+            error=22 if not 0<percent<100 else 45
+            event.update(cpuLimitPercent=percent,cpuLimitRefillMs=refill_ms,returnValue=error)
+            self.bsd_finish(pc,error,True);return
         try:outcome=self.file_call(number,args,event)
         except ValueError as error: # xnu's copyin and copyinstr answer EFAULT for a bad user pointer, in any call. Real IconServices calls open(NULL) (r40).
             if not str(error).startswith('Unmapped guest memory read'):raise
@@ -772,13 +1017,18 @@ class MachVM:
         if outcome is not None:
             value,error=outcome;event.update(returnValue=error if error else value)
             self.bsd_finish(pc,error if error else value,bool(error));return
+        if number == 89:  # getdtablesize()
+            limit = self.descriptor_limit()
+            event.update(returnValue=limit)
+            self.bsd_finish(pc, limit)
+            return
         if number==194: # getrlimit(which,rlp): xnu strips _RLIMIT_POSIX_FLAG (0x1000), EINVAL from RLIM_NLIMITS (9) up.
             which=(args[0]&0xffffffff)&~0x1000;event.update(which=which)
             if which>=9:event.update(returnValue=22);self.bsd_finish(pc,22,True);return
             # RLIMIT_NOFILE: proc0's limit (bsd_init.c), cur NOFILE 256 and max RLIM_INFINITY, inherited because no launchd
             # here changed it; this kernel does not yet enforce it on open. RLIMIT_STACK: the main stack really mapped for
             # this process, which never grows, so soft and hard limits are both its size (not xnu's DFLSSIZ 8 MiB).
-            if which==8:limit=self.__dict__.get('nofile_limit',(256,(1<<63)-1))
+            if which==8:limit=getattr(self,'nofile_limit',self._default_nofile_limit)
             elif which==3 and getattr(self,'main_stack',None):limit=(self.main_stack[1]-self.main_stack[0],)*2
             else:raise ValueError(f'getrlimit resource {which} is not implemented; no value was synthesized')
             error=0 if self.writable_pointer(args[1],16) else 14
@@ -803,8 +1053,18 @@ class MachVM:
             event.update(returnValue=self.guest_pid);self.bsd_finish(pc,self.guest_pid);return
         if number==286: # pthread_getugid_np: no per-thread identity was ever set here.
             event.update(returnValue=3);self.bsd_finish(pc,3,True);return # ESRCH
-        if number==37: # kill(pid,sig), xnu kern_sig.c. No signal is delivered to a handler here, so only what needs none is done: the existence check
-            # (0) and SIGKILL, both only for tasks of this run (its registry), never another host process. The others stop by name.
+        if number==520: # terminate_with_payload, xnu bsd/kern/kern_sig.c.
+            # A host SIGKILL cannot implement guest exit-reason delivery. Keep
+            # unsupported termination explicit until guest signal delivery is
+            # implemented and covered by process-lifecycle tests.
+            pid=struct.unpack('<i',struct.pack('<I',args[0]&0xffffffff))[0]
+            error=22 if pid<=0 else 45 # EINVAL / ENOTSUP in Darwin.
+            event.update(pid=pid,terminationUnsupported=True)
+            event.update(returnValue=error)
+            self.bsd_finish(pc,error,bool(error));return
+        if number==37: # kill(pid,sig), xnu kern_sig.c. Signal zero checks real run membership.
+            # Actual guest signal delivery is unavailable; no guest request may
+            # force a host process to exit or fabricate successful delivery.
             from arm64_codesign import executable_of
             from arm64_process import ProcessSupport
             args=read_x(self.machine,2);pid,signum=struct.unpack('<ii',struct.pack('<II',args[0]&0xffffffff,args[1]&0xffffffff))
@@ -815,10 +1075,25 @@ class MachVM:
             if pid in (0,-1):raise ValueError(f'kill of {pid} (a group or everyone), signal {signum}, is not implemented')
             error=3 if target!=self.guest_pid and (executable_of(target) is None or ProcessSupport.task_ended(target)) else 0
             if not error and signum:
-                if target==self.guest_pid or signum!=9:raise ValueError(f'kill({pid},{signum}) is not implemented: no signal is delivered to a task here')
-                with open(f'/proc/{target}/cmdline','rb') as stream:ours=b'arm64-experiment.py' in stream.read() # a registry pid may have been reused by the host
-                if ours:os.kill(target,9)
-                else:error=3
+                raise ValueError(f'kill({pid},{signum}) requires guest signal delivery; host process termination is refused')
+            event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
+        if number==78: # mincore(addr,len,vec), xnu kern_mman.c: one byte per page. Every mapped page here is resident (MINCORE_INCORE). First asked by real SQLite in an iOS daemon.
+            address,length,vector=args[0],args[1],args[2];error=0
+            # XNU mincore_sanitize rounds the address down and the end up.
+            # SQLite probes an arbitrary tokenizer pointer, not a page base.
+            end=(address+length+self.PAGE-1)&~(self.PAGE-1)
+            start=address&~(self.PAGE-1);count=(end-start)//self.PAGE if length else 0
+            address=start
+            if end>1<<48:error=22
+            else:
+                for offset in range(0,count,65536):
+                    size=min(count-offset,65536);start=address+offset*self.PAGE
+                    if not self.writable_pointer(vector+offset,size):error=14;break
+                    data=bytearray(size)
+                    for first,last,_ in self._overlapping_regions(start,start+size*self.PAGE):
+                        lo=max(0,(first-start)//self.PAGE);hi=min(size,(last-start)//self.PAGE+1)
+                        data[lo:hi]=b'\x01'*(hi-lo)
+                    self.machine.mem_write(vector+offset,bytes(data))
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
         if number==430: # fileport_makeport(fd,*port), xnu kern_descrip.c: a send right that names the open file. First needed 2026-11-30: xpc_fd_create in real iOS daemons.
             fd,pointer=args[0]&0xffffffff,args[1];entry=self.files.get(fd);error=0
@@ -959,13 +1234,72 @@ class MachVM:
             args=[call,pid,flavor,args[5],args[6],args[7]];number=336
         if number==336: # proc_info(call,pid,flavor,arg,buffer,size)
             call,pid,flavor,buffer,size=args[0]&0xffffffff,args[1]&0xffffffff,args[2]&0xffffffff,args[4],args[5]&0xffffffff
-            if call==1 and pid==1 and flavor==0: # PROC_INFO_CALL_LISTPIDS, PROC_ALL_PIDS, numbers from memory of libproc: bytes of pids, or the bytes needed for a null buffer. Measured asker: real IDEKit, r73, under its template chooser.
-                # This process alone. Its launched helpers and the stand-in launchd exist but are left out: a pid listed here invites questions this kernel answers only for itself. A limit, not what a Mac says.
-                data=struct.pack('<i',self.guest_pid)
-                if buffer:
-                    if size<len(data):data=b''
-                    if data:self.machine.mem_write(buffer,data)
-                event.update(returnValue=len(data));self.bsd_finish(pc,len(data),False);return
+            if call == 2 and flavor == 19:  # PROC_PIDARCHINFO
+                error, architecture = self.process_architecture(pid, size)
+                if not error:
+                    if not self.writable_pointer(buffer, 8):
+                        error = 14
+                    else:
+                        self.machine.mem_write(buffer, architecture)
+                event.update(returnValue=error or 8)
+                self.bsd_finish(pc, error or 8, bool(error))
+                return
+            if call==2 and flavor==27 and pid==self.guest_pid:
+                # PROC_PIDLISTDYNKQUEUES returns the total number of actual
+                # dynamic workloops, even when the buffer holds fewer IDs.
+                error=12 if buffer and size<8 else 22 if not buffer and size else 0
+                ids=list(getattr(getattr(self,'kqueue',None),'workloops',{}))[:128*1024]
+                data=struct.pack('<'+str(min(len(ids),size//8))+'Q',*ids[:size//8]) if buffer else b''
+                if not error and data and not self.writable_pointer(buffer,len(data)):error=14
+                if not error and data:self.machine.mem_write(buffer,data)
+                event.update(returnValue=error or len(ids));self.bsd_finish(pc,error or len(ids),bool(error));return
+            if call==2 and flavor==11 and pid==0:
+                # proc_pidpathinfo: PID 0 has no executable vnode. Apply the
+                # API's buffer checks before reporting that absent image.
+                error=12 if size<1024 else 84 if size>4096 else 3
+                event.update(returnValue=error);self.bsd_finish(pc,error,True);return
+            if call==8 and pid!=self.guest_pid:
+                # No cross-task memorystatus subsystem. Report the
+                # CONFIG_MEMORYSTATUS-disabled result from proc_info.c,
+                # rather than invent another task's dirty flags.
+                event.update(returnValue=45);self.bsd_finish(pc,45,True);return
+            if call==9 and flavor>0:
+                # This runtime exports rusage_info_v0 only. Like XNU's
+                # version check, unsupported versions fail with EINVAL.
+                event.update(returnValue=22);self.bsd_finish(pc,22,True);return
+            if call==2 and flavor==25:
+                # PROC_PIDEXITREASONBASICINFO (proc_info_private.h). XNU
+                # permits the parent, including for a zombie, and returns
+                # ENOENT when no OS_REASON object was attached. This
+                # runtime does not create OS_REASON objects on child exit.
+                from arm64_codesign import executable_of
+                error=22 if size<24 else 0
+                if not error:
+                    try:
+                        if pid!=self.guest_pid and executable_of(pid) is None:raise FileNotFoundError()
+                        with open(f'/proc/{pid}/stat') as stream:fields=stream.read().rsplit(')',1)[1].split()
+                    except OSError:error=3
+                    else:error=2 if int(fields[1])==self.guest_pid else 13
+                event.update(returnValue=error);self.bsd_finish(pc,error,True);return
+            if call==2 and flavor==30:
+                # PROC_PIDPLATFORMINFO returns the platform actually
+                # recorded by the executable's LC_BUILD_VERSION.
+                from arm64_codesign import executable_of
+                from arm64_process import binary_platform
+                path=self.main_path if pid==self.guest_pid else executable_of(pid)
+                if size<4:error=22
+                elif not path or not os.path.exists(f'/proc/{pid}'):error=3
+                elif not self.writable_pointer(buffer,4):error=14
+                else:
+                    platform=binary_platform(path)
+                    if platform is None:raise ValueError('PROC_PIDPLATFORMINFO for an image without LC_BUILD_VERSION is not implemented')
+                    self.machine.mem_write(buffer,struct.pack('<I',platform));error=0
+                event.update(returnValue=error or 4);self.bsd_finish(pc,error or 4,bool(error));return
+            if call==1:  # PROC_INFO_CALL_LISTPIDS; pid is the selector, flavor its argument.
+                from arm64_guest_processes import list_pids
+                value,error=list_pids(self,pid,flavor,buffer,size)
+                event.update(returnValue=error or value,processListType=pid)
+                self.bsd_finish(pc,error or value,bool(error));return
             if call==8 and flavor==1 and pid==self.guest_pid: # PROC_INFO_CALL_DIRTYCONTROL, PROC_DIRTYCONTROL_TRACK: xnu memorystatus_dirty_track, as real libxpc's xpc_transactions_enable asks.
                 # Kept and never acted on: no one here exits a clean process, which is the only thing tracking permits. memorystatus_validate_track_flags's rules, in its order.
                 flags=args[3]&0xffffffff
@@ -1264,6 +1598,30 @@ class MachVM:
             event.update(descriptor=descriptor,volume=hex(volume))
             if descriptor not in self.files:
                 event.update(returnValue=9);self.bsd_finish(pc,9,True);return # EBADF
+            if (count,common,volume,directory,file_attributes,fork)==(5,0x80000000,0,0,0,0x20):
+                options = args[4] & 0xffffffff
+                entry = self.files[descriptor]
+                error = 0
+                if not options & 0x20 or options & ~0x2e:
+                    error = 22
+                elif not entry.get('host') or entry.get('pipe'):
+                    error = 22
+                else:
+                    try:
+                        host, path = entry['host'], entry['path']
+                        info = os.stat(host)
+                        handle = entry.get('handle')
+                        if handle is not None and not os.path.samestat(info,os.fstat(handle.fileno())):
+                            raise FileNotFoundError(2,'The open file no longer has this path')
+                        payload = self.attribute_payload(path,host,info,common,0,0,options,fork=fork)
+                        length = 4 + len(payload)
+                        fits = min(size,length)
+                        if size < 4: error = 34
+                        elif not self.writable_pointer(buffer,fits): error = 14
+                        else: self.machine.mem_write(buffer,(struct.pack('<I',length if options & 4 else fits)+payload)[:fits])
+                    except OSError as problem:
+                        error = self.DARWIN_ERRNO.get(problem.errno,problem.errno)
+                event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
             # ATTR_VOL_INFO|ATTR_VOL_MOUNTFLAGS|ATTR_VOL_CAPABILITIES only; other requests stop by name.
             if (count,common,volume,directory,file_attributes,fork)!=(5,0,0x80024000,0,0,0) or size<40:
                 raise ValueError(f'fgetattrlist size={size} common={common:#x} volume={volume:#x} directory={directory:#x} file={file_attributes:#x} fork={fork:#x} is not implemented')
@@ -1330,7 +1688,18 @@ class MachVM:
                     else:
                         if operation==11:
                             text=(signed['identity'] or '').encode()+bytes(1);blob=struct.pack('>II',0,8+len(text))+text # fake header (magic 0) + identifier, kern_proc.c
-                        else:blob=signed['entitlements' if operation==7 else 'der']
+                        else:
+                            blob=signed['entitlements' if operation==7 else 'der']
+                            simulator_root=getattr(self,'trusted_simulator_entitlements_root',None)
+                            if operation==7 and simulator_root and (number!=170 or token[7]==1):
+                                # iOS simulator roles are embedded separately from the
+                                # macOS code-signing blob in the installed Apple package.
+                                try:
+                                    owned=target==self.guest_pid or os.getpgid(target)==os.getpgrp()
+                                except OSError:
+                                    owned=False
+                                if owned:
+                                    blob=arm64_codesign.simulator_xml_entitlements(path,simulator_root) or blob
                         if blob is None:
                             # No such blob: xnu copies out an empty fake header (magic 0, length 8).
                             blob=struct.pack('>II',0,8)
@@ -1348,6 +1717,11 @@ class MachVM:
                     elif not self.writable_pointer(address,20):error=14
                     else:self.machine.mem_write(address,digest)
                 elif operation==14:error=22 # CS_OPS_TEAMID: Apple platform binaries carry no team id
+                elif operation==17:
+                    # A parsed CodeDirectory does not establish an AMFI
+                    # validation category. This runtime has no trust-cache /
+                    # certificate classifier; do not invent PLATFORM status.
+                    error=45 if signed else 22
                 elif operation==6: # CS_OPS_PIDOFFSET: the executable's offset in its file, u64 (a fat slice's offset). Asked by real tccd.
                     offset=arm64_codesign.slice_offset(path)
                     if size<8:error=34
@@ -1403,6 +1777,7 @@ class MachVM:
         self.events.append(event)
     # O_NONBLOCK, O_NOFOLLOW, O_NOCTTY, O_DIRECTORY, O_CLOEXEC, O_CLOFORK are meaningful or harmless on a read-only view.
     OPEN_FLAGS=0x4|0x100|0x8000|0x20000|0x100000|0x1000000|0x8000000|0x20000000|0x40000000 # 0x8000000 O_CLOFORK. 0x40000000 O_EXEC, with O_DIRECTORY that is O_SEARCH (bsd/sys/fcntl.h). 0x20000000 O_NOFOLLOW_ANY, checked in open_path. 0x8000 O_EVTONLY.
+    OPEN_FLAGS=OPEN_FLAGS|0x200000 # O_SYMLINK: the final link itself, for the event-only form below.
     @staticmethod
     def stat_bytes(info):
         """Darwin's 144-byte struct stat, with 64-bit inodes, from a real host stat result."""
@@ -1415,8 +1790,8 @@ class MachVM:
 
         Constants/validation: xnu bsd/sys/mman.h, kern_mman.c and libsyscall's
         wrappers/unix03/mmap.c. Other forms stop before modifying mappings.
-        A file mapping shows the host file itself, paged in on demand, so its size costs nothing up front. This view is read-only, so a read-only
-        MAP_SHARED shows what a private one does. Writable MAP_SHARED stops by name.
+        A file mapping shows the host file itself, paged in on demand. Writable MAP_SHARED on a
+        read-write descriptor in the guest's writable home uses the shared host backing.
         """
         import stat
         address,length,protection,flags,descriptor,offset=args[:6]
@@ -1425,14 +1800,28 @@ class MachVM:
         event.update(flags=hex(flags),protection=protection,descriptor=descriptor,offset=offset)
         # MAP_RESILIENT_MEDIA 0x4000 (kern_mman.c): zero-fill pages whose backing store fails to page in. Here the file is read in full up front, so nothing can fail later.
         # MAP_RESILIENT_CODESIGN 0x2000, name from memory of mman.h: tolerate pages that fail code signing. Nothing here enforces code signing, so it changes nothing.
-        if flags&~(0x1000|0x10|0x2|0x1|0x40000|0x4000|0x2000):
+        # MAP_NOCACHE is a VM paging policy. This runtime has no guest
+        # page cache; the mapping still exposes the file's actual bytes.
+        # Linux may cache its backing file independently.
+        if flags&0x400:event['noGuestPageCache']=True
+        if flags&~(0x1000|0x10|0x2|0x1|0x40000|0x4000|0x2000|0x400|0x200|0x800):
             raise ValueError(f'mmap flags {flags:#x} are not implemented')
+        # MAP_JIT uses anonymous private backing. Follow kern_mman.c's
+        # invalid-combination checks before allocating anything. This runtime
+        # already executes guest-generated code from its real VM mappings;
+        # hardened-runtime entitlement and per-thread W^X policy are not modeled.
+        if flags&0x800:
+            if not anonymous or flags&(0x10|0x1|0x2000|0x4000):return 0,22
+            event['jitMapping']=True
+        # MAP_HASSEMAPHORE (0x200) is an advisory flag, not a different
+        # backing object. The existing shared file mapping remains real.
         if flags&0x4000 and anonymous:return 0,22
         if flags&3 not in (1,2):return 0,22
         # Anonymous MAP_SHARED: with one process nothing can see it but this one, so it is ordinary zeroed memory. A fork would need more; none can happen with it mapped, since fork stops by name.
         # A file in the writable home opened read-write, mapped MAP_SHARED and writable: the host file itself, so writes reach the file and every task mapping it sees them. Measured asker: real IconServices' icon store index, -[NSData(ISMutableStoreIndex)], in a real icon service. Anything else writable and shared stops by name.
         shared_entry=self.files.get(descriptor) if flags&1 and not anonymous else None
-        shared_writable=bool(shared_entry and shared_entry.get('writable') and shared_entry.get('access')==2 and protection==3)
+        shared_writable=bool(shared_entry and shared_entry.get('writable') and
+                             shared_entry.get('access')==2 and protection in (2,3))
         if flags&1 and not anonymous and protection&~1 and not shared_writable:raise ValueError(f'mmap MAP_SHARED with protection {protection:#x} anonymous={anonymous} is not implemented')
         if protection&~7:raise ValueError(f'mmap protection {protection:#x} is not implemented')
         if not length or length>=(1<<63) or offset>=(1<<63) or offset+length>=(1<<63):return 0,22
@@ -1467,9 +1856,15 @@ class MachVM:
         current=protection|(1 if protection&6 else 0)
         # xnu kern_mman.c: a file opened read-only and mapped shared has no write in its maximum protection; private keeps it, since writes go to a private copy.
         maximum=5 if flags&1 and not anonymous and not shared_writable else 7 # MAP_ANON: VM_PROT_ALL.
-        result,mapped=self.map_anonymous(address,span,(self.VM_FLAGS_OVERWRITE if fixed else 0)|(vm_flags&self.VM_FLAGS_PURGABLE),0,current,maximum)
+        file_host=None
+        if contents is not None and flags&1 and getattr(self.machine,'macrun_shared_backend',False):
+            file_host=HostRegion.from_file(handle.fileno(),span,offset,contents)
+            file_host.region.check_protection(0,span,current)
+            self._pending_file_host=file_host
+        try:result,mapped=self.map_anonymous(address,span,(self.VM_FLAGS_OVERWRITE if fixed else 0)|(vm_flags&self.VM_FLAGS_PURGABLE),0,current,maximum)
+        finally:self.__dict__.pop('_pending_file_host',None)
         if result:return 0,{1:14,2:13,3:12,4:22,6:12}.get(result,22)
-        if contents:
+        if contents and file_host is None:
             if mapped not in self.hosts:raise ValueError(f'mmap file with protection {protection:#x} over an unbacked reservation is not implemented')
             # Over the anonymous span just mapped, so bytes from end of file to the end of the last guest page stay zero. The host's pages are smaller than
             # the guest's, and reading a host page wholly past the end of a file would raise SIGBUS in this process. MAP_PRIVATE: the host file is never written.
@@ -1477,12 +1872,50 @@ class MachVM:
             libc=ctypes.CDLL(None,use_errno=True);libc.mmap.restype=ctypes.c_void_p
             libc.mmap.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_long]
             host,base=self.hosts[mapped]
-            placed=libc.mmap(host.address+base,contents,3,0x11 if shared_writable else 0x12,handle.fileno(),offset) # PROT_READ|PROT_WRITE, MAP_SHARED or MAP_PRIVATE, MAP_FIXED
-            if placed!=host.address+base:
-                self.unmap_owned(mapped,mapped+span);return 0,5 # EIO
+            if getattr(self.machine,'macrun_shared_backend',False):
+                # MAP_PRIVATE takes an independent file snapshot into the
+                # existing shared memfd. Host and CPU retain the same bytes;
+                # later private writes cannot modify the original file or a
+                # second mapping. Visibility of subsequent file changes is
+                # unspecified for MAP_PRIVATE. EOF tail stays zero-filled.
+                copied=0
+                try:
+                    while copied<contents:
+                        chunk=os.pread(handle.fileno(),min(contents-copied,1024*1024),offset+copied)
+                        if not chunk:raise OSError(5,'File changed while creating private mapping')
+                        host.region.write(base+copied,chunk);copied+=len(chunk)
+                except BaseException:
+                    self.unmap_owned(mapped,mapped+span);raise
+            else:
+                placed=libc.mmap(host.address+base,contents,3,0x11 if shared_writable else 0x12,handle.fileno(),offset) # PROT_READ|PROT_WRITE, MAP_SHARED or MAP_PRIVATE, MAP_FIXED
+                if placed!=host.address+base:
+                    self.unmap_owned(mapped,mapped+span);return 0,5 # EIO
         if not fixed:self.next_address=max(self.next_address,mapped+span)
         return mapped,0
 
+    def bsd_msync(self,args,event):
+        address,length,flags=args[:3];flags&=0xffffffff
+        if address&(self.PAGE-1) or not length or address+length>1<<48:return 0,22
+        if flags&0x11==0x11:return 0,22
+        if flags&~0x13:raise ValueError(f'msync flags {flags:#x} need implementation')
+        end=(address+length+self.PAGE-1)&~(self.PAGE-1);cursor=address;parts=[]
+        while cursor<end:
+            owner=self.allocations.containing(cursor)
+            if owner is None:
+                if next(self._overlapping_regions(cursor,cursor+1),None) is not None:
+                    raise ValueError('msync on a nonowned image mapping needs implementation')
+                return 0,12
+            base,span=owner;stop=min(end,base+span)
+            if base not in self.hosts:raise ValueError('msync on an unbacked reservation needs implementation')
+            host,offset=self.hosts[base];parts.append((host.address+offset+cursor-base,stop-cursor));cursor=stop
+        import ctypes
+        libc=ctypes.CDLL(None,use_errno=True);sync=libc.msync
+        sync.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int];sync.restype=ctypes.c_int
+        host_flags=(1 if flags&1 else 4)|(2 if flags&2 else 0)
+        for pointer,size in parts:
+            if sync(pointer,size,host_flags):return 0,ctypes.get_errno()
+        event.update(synchronizedBytes=end-address,hostMsyncFlags=host_flags)
+        return 0,0
     def bsd_munmap(self,args):
         """BSD munmap73; holes are allowed, nonowned images/stack stop by name."""
         address,length=args[:2]
@@ -1504,6 +1937,9 @@ class MachVM:
         descriptor=3
         while descriptor in self.files:descriptor+=1
         return descriptor
+    def descriptor_limit(self):
+        soft_limit, _ = getattr(self, 'nofile_limit', self._default_nofile_limit)
+        return min(soft_limit, self._max_files_per_process)
     def file_call(self,number,args,event):
         """Read-only file syscalls over the guest's view. Returns (value, errno or 0); None if not a file call."""
         if number==284:
@@ -1517,42 +1953,9 @@ class MachVM:
             if number==199:return 0,29
             raise ValueError(f'BSD call {number} on a kqueue descriptor is not implemented')
         if number==197:return self.bsd_mmap(args,event)
-        if number in (234,235,240,241): # getxattr, fgetxattr, listxattr, flistxattr: xnu bsd/vfs/vfs_syscalls.c, in its order of checks.
-            # This view holds no Darwin extended attributes: its files came through Linux, which kept none (checked on host files). So every list is
-            # empty and every read is ENOATTR. Inferred difference: a real Mac's files can carry some, such as com.apple.provenance.
-            descriptor_form=number in (235,241);options=(args[5] if number in (234,235) else args[3])&0xffffffff
-            event.update(options=hex(options))
-            if options&0x18:return 0,22 # XATTR_NOSECURITY, XATTR_NODEFAULT
-            if descriptor_form and options&1:return 0,22 # XATTR_NOFOLLOW has no meaning for a descriptor.
-            if options&~0x21:raise ValueError(f'extended attribute call {number} options {options:#x} are not implemented') # NOFOLLOW and SHOWCOMPRESSION (nothing here is compressed) are fine.
-            if descriptor_form:
-                if (args[0]&0xffffffff) not in self.files:return 0,9
-            else:
-                path=self.c_string(args[0]);event.update(path=path)
-                if self.host_path(path) is None and (not (options&1) or self.link_at(path) is None):return 0,2
-            if number in (240,241):return 0,0
-            name=self.c_string(args[1]);event.update(attribute=name)
-            if not name:return 0,22
-            if len(name.encode())>127:return 0,63 # XATTR_MAXNAMELEN
-            return 0,93 # ENOATTR
-        if number in (236,237,238,239): # setxattr, fsetxattr, removexattr, fremovexattr: xnu vfs_syscalls.c.
-            descriptor_form=number in (237,239);options=(args[5] if number in (236,237) else args[2])&0xffffffff
-            event.update(options=hex(options))
-            if options&0x18:return 0,22
-            if descriptor_form and options&1:return 0,22
-            if options&~0x27:raise ValueError(f'extended attribute call {number} options {options:#x} are not implemented')
-            if descriptor_form:
-                entry=self.files.get(args[0]&0xffffffff)
-                if entry is None:return 0,9
-                if self.writable_host(entry['path']) is None:return 0,30 # EROFS
-            else:
-                path=self.c_string(args[0]);event.update(path=path)
-                target=self.writable_host(path)
-                if target is None or not os.path.lexists(target):return (0,2) if self.host_path(path) is None and self.link_at(path) is None else (0,30)
-            name=self.c_string(args[1]);event.update(attribute=name)
-            if not name:return 0,22
-            if len(name.encode())>127:return 0,63
-            return (0,93) if number in (238,239) else (0,45) # ENOATTR on remove; ENOTSUP on set (volume holds no Darwin xattrs).
+        if number in (234,235,236,237,238,239,240,241):
+            from arm64_xattr import call
+            return call(self,number,args,event)
         if number==73:return self.bsd_munmap(args)
         if number==42: # pipe(), xnu sys_pipe.c: the read end in x0, the write end in x1. Measured asker: real NSPipe, under real DVTTask, r70.
             reader=self.lowest_descriptor();self.files[reader]=None
@@ -1642,10 +2045,22 @@ class MachVM:
                 resolved=target or self.host_path(path)
                 if not (resolved and os.path.isdir(resolved)):raise ValueError(f'open with O_UNIQUE of something other than a directory is not implemented: {path}')
                 flags&=~0x2000
-            if flags&~(self.OPEN_FLAGS|3|0x200|0x400|((0x800|8|0x20) if target is not None else 0)|(0x10 if target is not None or not flags&3 else 0)):raise ValueError(f'open flags {flags:#x} are not implemented: {path}') # O_SHLOCK 0x10 on a read-only open: nothing else writes this view, so a shared lock is always granted.
+            if flags&~(self.OPEN_FLAGS|3|8|0x200|0x400|0x800|(0x20 if target is not None else 0)|(0x10 if target is not None or not flags&3 else 0)):raise ValueError(f'open flags {flags:#x} are not implemented: {path}') # O_APPEND/O_EXCL are understood on the read-only view too; writes there fail below.
             # xnu namei: O_NOFOLLOW_ANY starts the link count at its maximum, so any symlink in the path is ELOOP; O_NOFOLLOW does that for the last component.
             if flags&0x20000000 and self.symlink_in_path(path,False):return 0,62
             if flags&0x100 and self.symlink_in_path(path,True):return 0,62
+            if flags&0x200000:
+                if not flags&0x8000 or flags&(3|0x600):
+                    raise ValueError(f'O_SYMLINK data access flags {flags:#x} are not implemented: {path}')
+                link=target if target and os.path.islink(target) else self.link_at(path)
+                host=link or self.host_path(path)
+                if host is None:return 0,2
+                handle=HostEventHandle(os.open(host,os.O_PATH|os.O_NOFOLLOW))
+                descriptor=self.lowest_descriptor()
+                self.files[descriptor]=dict(path=path,host=host,directory=not bool(link) and os.path.isdir(host),
+                    position=0,handle=handle,access=1,eventonly=True,
+                    cloexec=bool(flags&0x01000000),clofork=bool(flags&0x08000000))
+                return descriptor,0
             host=self.host_path(path)
             if host is None and not flags&0x200:return 0,2 # ENOENT
             if (flags&3 or flags&0x600) and target is not None:return self.open_writable(path,target,flags,mode)
@@ -1656,6 +2071,14 @@ class MachVM:
             if flags&0x40000000:self.files[descriptor]['access']=1 # Not readable, so a read is EBADF.
             return descriptor,0
     def file_call_rest(self,number,args,event):
+        if number in (65,405):return self.bsd_msync(args,event)
+        if number==488:
+            # Darwin RENAME_SWAP exchanges names; RENAME_EXCL must not replace.
+            flags=args[4]&0xffffffff
+            if flags==6:return 0,22 # XNU rejects RENAME_SWAP | RENAME_EXCL.
+            if flags not in (0,2,4):raise ValueError(f'renameatx_np flags {flags:#x} are not implemented')
+            event['renameFlags']=flags
+            return self.file_call_rest(465,args,event)
         if number in (154,415,201,95,408,131,124,139,15,138,123,16):return self.writable_call(number,args)
         if number in (242,245,249): # fsctl(path,cmd,data,options), ffsctl(fd,cmd,data,options), fsctlat(dirfd,path,cmd,data,options), xnu vfs_syscalls.c fsctl_internal.
             base=1 if number==249 else 0
@@ -1820,7 +2243,17 @@ class MachVM:
                         if error:return 0,error
                     destination=self.writable_host(other);event.update(destination=other)
                     if destination is None:return 0,30 # EROFS: the destination is on the read-only view.
-                    os.rename(target,destination)
+                    if event.get('renameFlags') in (2,4):
+                        import ctypes
+                        exchange=ctypes.CDLL(None,use_errno=True).renameat2
+                        exchange.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+                        exchange.restype=ctypes.c_int
+                        # Linux RENAME_EXCHANGE=2, RENAME_NOREPLACE=1. Both
+                        # execute atomically, including the destination check.
+                        flags=2 if event['renameFlags']==2 else 1
+                        if exchange(-100,os.fsencode(target),-100,os.fsencode(destination),flags):
+                            error=ctypes.get_errno();raise OSError(error,os.strerror(error))
+                    else:os.rename(target,destination)
                 elif number==137 or number==472 and args[2]&0x80:os.rmdir(target)
                 else:os.unlink(target)
             except OSError as error:return 0,self.DARWIN_ERRNO.get(error.errno,error.errno)
@@ -2179,6 +2612,29 @@ class MachVM:
             if target:self.machine.mem_write(args[1],target)
             return len(target),0
         return None
+    def process_architecture(self, pid, size):
+        if size < 8:
+            return 12, None
+        if pid == self.guest_pid and self.main_header is not None:
+            return 0, bytes(self.read(self.main_header+4, 8))
+        if not 0 < pid < 0x80000000:
+            return 3, None
+        from arm64_codesign import executable_of
+        from arm64_dyld import audit, select_arm64_slice
+        from arm64_process import ProcessSupport
+        path = executable_of(pid)
+        if path is None or ProcessSupport.task_ended(pid):
+            return 3, None
+        try:
+            if os.getpgid(pid) != os.getpgrp():
+                return 3, None
+            image = select_arm64_slice(audit.read_macho(path), allow_arm64e=True)
+        except (OSError, ValueError, struct.error):
+            return 3, None
+        if image is None:
+            return 3, None
+        return 0, struct.pack('<II', 0x0100000c, image['cpuSubtype'])
+
     def main_uuid(self):
         """The main executable's LC_UUID, or zeros for a binary that has none."""
         if self.main_header is None:return bytes(16)
@@ -2263,6 +2719,70 @@ class MachVM:
         """Return (complex, reply body). Only defined routines exist; anything else blocks."""
         # NDR_record, little-endian. Always the kernel's own: some requests carry no body to copy.
         ndr=bytes((0,0,0,0,1,0,0,0))
+        if port['kind']=='task' and message==4829:
+            from arm64_vm_reallocate import reallocate
+            return reallocate(self,name,body,ndr)
+        if port['kind']=='task' and message==4804:
+            # mach_vm_read: an actual private copy, returned by an OOL
+            # descriptor. The caller owns and deallocates the copied pages.
+            if len(body)!=24:raise ValueError('Malformed mach_vm_read request')
+            source,size=struct.unpack_from('<QQ',body,8)
+            if size>256*1024*1024:raise ValueError(f'mach_vm_read exceeds the copy budget: {size}')
+            if source+size>1<<64:return False,ndr+struct.pack('<i',1)
+            try:contents=bytes(self.read(source,size)) if size else b''
+            except (ValueError,UcError):return False,ndr+struct.pack('<i',1)
+            cursor=source
+            for low,high,protection in self._overlapping_regions(source,source+size):
+                if low<=cursor<=high:
+                    if not protection&1:return False,ndr+struct.pack('<i',2)
+                    cursor=high+1
+                    if cursor>=source+size:break
+            if size and cursor<source+size:return False,ndr+struct.pack('<i',1)
+            address=0
+            if size:
+                error,address=self.map_anonymous(0,size,1,0,3)
+                if error:return False,ndr+struct.pack('<i',error)
+                self.machine.mem_write(address,contents)
+            self.record(dict(kind='mach_vm',action='read',source=hex(source),bytes=size,copy=hex(address)))
+            return True,struct.pack('<IQBBBBI',1,address,0,1,0,1,size)+ndr+struct.pack('<I',size)
+        if port['kind']=='host' and message==425:
+            # host_priv.defs kext_request. No kernel extension manager is
+            # present here. Reject before consuming/copying request data;
+            # the caller retains its input on a transport-level error.
+            if len(body)!=36 or struct.unpack_from('<I',body)[0]!=1 or body[15]!=1:
+                raise ValueError('Malformed kext_request request')
+            return False,ndr+struct.pack('<i',46)
+        if port['kind']=='host' and message==225:
+            # mach_host.defs / host.c host_set_atm_diagnostic_flag. This
+            # kernel has no CONFIG_ATM facility; apply XNU's entitlement
+            # check, then its KERN_NOT_SUPPORTED branch, without changing
+            # the diagnostic commpage value.
+            if len(body)!=12:raise ValueError('Malformed host_set_atm_diagnostic_flag request')
+            import plistlib
+            from arm64_codesign import signature
+            signed=signature(self.main_path) or {}
+            xml=signed.get('entitlements')
+            entitlements=plistlib.loads(xml[8:]) if xml else {}
+            error=46 if entitlements.get('com.apple.private.set-atm-diagnostic-flag') is True else 8
+            return False,ndr+struct.pack('<i',error)
+        if port['kind']=='host' and message==216:
+            # mach_host.defs host_statistics. HOST_CPU_LOAD_INFO consists of
+            # four cumulative 100 Hz counters. Translate the hosting Linux
+            # scheduler's user/system/idle/nice totals into that layout.
+            if len(body)!=16:raise ValueError('Malformed host_statistics request')
+            flavor,count=struct.unpack_from('<iI',body,8)
+            if flavor!=3:return False,ndr+struct.pack('<i',4)
+            if count<4:return False,ndr+struct.pack('<i',5)
+            try:
+                with open('/proc/stat') as stream:cpu=stream.readline().split()
+            except OSError:return False,ndr+struct.pack('<i',5)
+            if not cpu or cpu[0]!='cpu' or len(cpu)<9:raise ValueError('Host CPU statistics are unavailable')
+            ticks=list(map(int,cpu[1:]))
+            user,nice,system,idle,iowait,irq,softirq,steal=ticks[:8]
+            values=(user,system+irq+softirq,idle+iowait+steal,nice)
+            rate=os.sysconf('SC_CLK_TCK')
+            counters=tuple((value*100//rate)&0xffffffff for value in values)
+            return False,ndr+struct.pack('<iI4I',0,4,*counters)
         if port['kind']=='host' and message==206: # host_get_clock_service(host,clock_id,&clock)
             if len(body)!=12:raise ValueError('Malformed host_get_clock_service request')
             clock=struct.unpack_from('<i',body,8)[0]
@@ -2308,6 +2828,10 @@ class MachVM:
         if port['kind']=='task' and message==3405: # task_info(task,flavor,info,&count)
             if len(body)!=16:raise ValueError('Malformed task_info request')
             flavor,count=struct.unpack_from('<ii',body,8)
+            if flavor==17:
+                # TASK_DYLD_INFO: this loader has not published a native
+                # dyld_all_image_infos block. Do not invent a guest pointer.
+                return False,ndr+struct.pack('<i',4 if count<5 else 46)
             if flavor==15: # TASK_AUDIT_TOKEN: auid, euid, egid, ruid, rgid, pid, asid, pidversion.
                 if count<8:return False,ndr+struct.pack('<i',4)
                 # A live process's pid version is nonzero (libxpc asserts it); this is the PID's first generation.
@@ -2532,7 +3056,7 @@ class MachVM:
         # The task's own well-known kernel ports keep their names when references reach zero.
         if not port['urefs']:
             if port.get('receive'):port['send']=False
-            elif port['kind'] not in ('task','thread','host'):self.remove_port(name,port)
+            elif port['kind'] not in ('task','thread','host') and not port.get('transit_refs',0):self.remove_port(name,port)
         return 0
     def port_mod_refs(self,task,name,right,delta):
         if task!=self.SELF:return 16
@@ -2545,7 +3069,7 @@ class MachVM:
             if port.get('receive') and not port.get('send'):return 17
             if port['urefs']+delta<0:return 18
             port['urefs']+=delta
-            if not port['urefs'] and port['kind'] not in ('task','thread','host'):self.remove_port(name,port)
+            if not port['urefs'] and port['kind'] not in ('task','thread','host') and not port.get('transit_refs',0):self.remove_port(name,port)
             return 0
         if right==1: # MACH_PORT_RIGHT_RECEIVE: only releasing it is meaningful.
             if not port.get('receive'):return 17
@@ -2574,6 +3098,10 @@ class MachVM:
     def allocate(self,task,pointer,size,flags,mask=0,protection=3):
         if task!=self.SELF:return 16 # KERN_INVALID_TASK
         if not self.writable_pointer(pointer):return 1 # KERN_INVALID_ADDRESS
+        if flags&0x400000:
+            # Bit 22 is outside vm_statistics.h VM_FLAGS_USER_ALLOCATE.
+            # Reject this unsupported request before creating a mapping.
+            return 4
         if flags&~self.VM_MAP_FLAGS:raise ValueError(f'Unsupported Mach VM allocation flags {flags:#x}')
         if protection&~7:return 4 # KERN_INVALID_ARGUMENT
         if size==0:
@@ -2595,23 +3123,36 @@ class MachVM:
                 # A new anonymous purgeable object starts nonvolatile, even
                 # when VM_FLAGS_OVERWRITE replaced an older mapping.
                 self.__dict__.setdefault('purgable',{})[address]=[span,0]
+            if not result and flags&self.VM_FLAGS_PERMANENT:self.__dict__.setdefault('permanent_ranges',[]).append((address,address+span))
             return result,address
         reserve=self.is_unbacked_reservation(span,protection,max_protection)
         if reserve:
             if self.unbacked_bytes()+span>self.UNBACKED_LIMIT:return 6,0
         elif span>self.budget.limit-self.budget.used:return 6,0 # KERN_RESOURCE_SHORTAGE
         if alignment&(alignment-1):raise ValueError(f'Unsupported Mach VM alignment mask {mask:#x}')
-        if anywhere:address=(self.next_address+alignment-1)&~(alignment-1)
+        if anywhere and flags&8:
+            # VM_FLAGS_RANDOM_ADDR: choose a genuinely random, aligned hole.
+            # Bound retries like XNU's vm_map_random_address_for_size; no pages
+            # or budget are consumed when no candidate fits.
+            import secrets
+            slots=((1<<47)-span)//alignment
+            if slots<=1:return 3,0
+            for _ in range(1000):
+                address=(1+secrets.randbelow(slots-1))*alignment
+                if self.available(address,span):break
+            else:return 3,0
+        elif anywhere:address=(self.next_address+alignment-1)&~(alignment-1)
         else:
             address=requested&~(self.PAGE-1)
             if address&(alignment-1):return 4,0
         if not self.available(address,span):return 3,0 # KERN_NO_SPACE
         self.map_region(address,span,protection,max_protection)
         if flags&self.VM_FLAGS_PURGABLE:self.__dict__.setdefault('purgable',{})[address]=[span,0]
+        if flags&self.VM_FLAGS_PERMANENT:self.__dict__.setdefault('permanent_ranges',[]).append((address,address+span))
         if not reserve:self.budget.claim(span)
         self.allocations[address]=span;self.mapped_bytes+=span
         if max_protection!=7:self.max_protections[address]=max_protection
-        if anywhere:self.next_address=address+span
+        if anywhere and not flags&8:self.next_address=address+span
         return 0,address
     LAZY_BYTES=256*1024*1024
     # Permanent no-access address space uses no host pages. Bound it
@@ -2632,7 +3173,7 @@ class MachVM:
         (about 5 s per call at 24 GiB). It has no hosts entry, so a tagged access to it stays a visible fault."""
         if self.is_unbacked_reservation(span,protection,max_protection):
             self.unbacked.append((address,address+span));return
-        host=HostRegion(span,span>=self.LAZY_BYTES)
+        host=self.__dict__.pop('_pending_file_host',None) or HostRegion(span,span>=self.LAZY_BYTES)
         self.machine.mem_map_ptr(address,span,protection,host.address)
         self.hosts[address]=(host,0)
     def tagged_fault(self,machine,access,address,size,value,user):
@@ -2646,10 +3187,11 @@ class MachVM:
         owner=self.allocations.containing(clean)
         if owner is None or owner[0] not in self.hosts:return False
         base,length=owner;host,offset=self.hosts[base];alias=tag<<56|base
-        machine.mem_map_ptr(alias,length,7,host.address+offset)
+        initial=0 if getattr(host.region,'is_shared_file',False) else 7
+        machine.mem_map_ptr(alias,length,initial,host.address+offset)
         for first,last,protection in list(self._overlapping_regions(base,base+length)):
             low,high=max(first,base),min(last+1,base+length)
-            if low<high and protection!=7:machine.mem_protect(alias+low-base,high-low,protection)
+            if low<high and protection!=initial:machine.mem_protect(alias+low-base,high-low,protection)
         self.tags.add(tag);return True
     def madvise_zero(self,address,length):
         """MADV_ZERO per xnu vm_map_zero: errno 0, or EINVAL for a hole, or EPERM unless every entry is writable and not executable."""
@@ -2699,29 +3241,37 @@ class MachVM:
     def overwrite_anonymous(self,requested,span,alignment,protection,max_protection):
         """VM_FLAGS_OVERWRITE at a fixed address: replace this task's mappings in the range.
         xnu vm_map_enter restores the old entries if the new map fails, so every check here
-        runs before anything is removed. Replacing memory this kernel does not own, such as
-        images or the stack, blocks by name rather than discarding it."""
+        runs before anything is removed. Writable shared-cache data can be replaced:
+        JavaScriptCore makes its configuration page permanent this way. Other
+        images and the stack still stop by name."""
         if alignment&(alignment-1):raise ValueError(f'Unsupported Mach VM alignment {alignment:#x}')
         address=requested&~(self.PAGE-1);end=address+span
         if address&(alignment-1):return 4,0
         if address<self.PAGE or end>1<<48 or end<=address:return 3,0 # KERN_NO_SPACE
+        if any(address<last and first<end for first,last in self.__dict__.get('permanent_ranges',())):return 2,0
+        pager=getattr(getattr(self.read,'__self__',None),'pager',None)
+        if pager is not None:
+            try:cache_mapping=pager.cache.mapping(address)
+            except ValueError:cache_mapping=None
+            if cache_mapping is None or end>cache_mapping.address+cache_mapping.size or not cache_mapping.protection&2 or cache_mapping.protection&4:pager=None
         owned=[(max(address,base),min(end,base+length)) for base,length in self.allocations.overlapping(address,end)]
         for first,last in [(a,b+1) for a,b,p in self._overlapping_regions(address,end)]+[(f,l) for f,l in self.reserved() if address<l and f<end]:
             cursor=max(first,address);stop=min(last,end)
             for start,finish in owned:
                 if cursor<stop and start<=cursor:cursor=max(cursor,finish)
-            if cursor<stop:raise ValueError(f'VM_FLAGS_OVERWRITE over memory outside guest Mach VM allocations is not implemented: {cursor:#x}')
+            if cursor<stop and pager is None:raise ValueError(f'VM_FLAGS_OVERWRITE over memory outside guest Mach VM allocations is not implemented: {cursor:#x}')
         replaced=sum(last-first for first,last in owned)
         unbacked_replaced=sum(max(0,min(end,last)-max(address,first)) for first,last in self.unbacked)
         reserve=self.is_unbacked_reservation(span,protection,max_protection)
         if reserve:
             if self.unbacked_bytes()-unbacked_replaced+span>self.UNBACKED_LIMIT:return 6,0
-        elif span-(replaced-unbacked_replaced)>self.budget.limit-self.budget.used:return 6,0
+        elif span-(replaced-unbacked_replaced)>self.budget.limit-self.budget.used+(pager.detach_charge(address,end) if pager is not None else 0):return 6,0
         purgeable=[base for base,value in self.__dict__.get('purgable',{}).items()
                    if base<end and address<base+value[0]]
         if any(base<address or base+self.purgable[base][0]>end for base in purgeable):
             raise ValueError('Partial overwrite of an existing purgeable object is not implemented')
         self.unmap_owned(address,end)
+        if pager is not None:pager.detach(address,end)
         self.map_region(address,span,protection,max_protection)
         if not reserve:self.budget.claim(span)
         self.allocations[address]=span;self.mapped_bytes+=span
@@ -2785,6 +3335,7 @@ class MachVM:
         if task!=self.SELF:return 16
         if not size:return 0
         start=address&~(self.PAGE-1);end=(address+size+self.PAGE-1)&~(self.PAGE-1)
+        if any(start<last and first<end for first,last in self.__dict__.get('permanent_ranges',())):return 2
         for owned in [a for a in self.__dict__.get('purgable',{}) if start<=a<end]:del self.purgable[owned]
         if end<=start or end>1<<48:return 4 # KERN_INVALID_ARGUMENT
         pieces=[];covered=start

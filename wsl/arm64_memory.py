@@ -12,6 +12,36 @@ class Budget:
         if size<0 or size>self.used: raise ValueError('Invalid mapped-memory budget release')
         self.used-=size
 
+class PrivateFileMapping:
+    """A file-backed COW mapping owned by the pager, without CPython's duplicate FD."""
+
+    libc = None
+
+    def __init__(self, descriptor, size, offset):
+        import ctypes
+        import mmap
+
+        if self.libc is None:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.mmap.restype = ctypes.c_void_p
+            libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_long]
+            libc.munmap.restype = ctypes.c_int
+            libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            type(self).libc = libc
+        address = self.libc.mmap(None, size, mmap.PROT_READ | mmap.PROT_WRITE,
+                                 mmap.MAP_PRIVATE, descriptor, offset)
+        if address == ctypes.c_void_p(-1).value:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        self.address = address
+        self.size = size
+        self.unmap = self.libc.munmap
+
+    def __del__(self):
+        if getattr(self, 'address', None) is not None:
+            self.unmap(self.address, self.size)
+
 class ImagePager:
     PAGE=4096
     CHUNK=16384
@@ -50,6 +80,25 @@ class ImagePager:
         """One region for a whole segment, over a private map of its own file: pages nobody touches cost no memory, and a write stays in this process. Each extra Unicorn region slows every later map. Opt-in, LUMENWING_SEGMENT_MAP. True when mapped; False when this image has no file to map, and the chunks below serve it."""
         path=getattr(region.image,'file_path',None)
         if path is None or (getattr(region.image,'file_base',0)+region.offset)%self.PAGE:return False
+        if hasattr(self.machine,'mem_map_private_file'):
+            import os
+            self.budget.claim(region.span);mapped=[]
+            try:
+                length=min(region.length,region.span);whole=length&~(self.PAGE-1)
+                if whole:
+                    descriptor=os.open(path,os.O_RDONLY)
+                    try:self.machine.mem_map_private_file(region.start,whole,region.protection&7,descriptor,getattr(region.image,'file_base',0)+region.offset)
+                    finally:os.close(descriptor)
+                    mapped.append((region.start,whole))
+                if whole<region.span:
+                    self.machine.mem_map(region.start+whole,region.span-whole,region.protection&7);mapped.append((region.start+whole,region.span-whole))
+                    if length>whole:self.machine.mem_write(region.start+whole,bytes(region.image.data[region.offset+whole:region.offset+length]))
+            except BaseException:
+                for address,size in reversed(mapped):self.machine.mem_unmap(address,size)
+                self.budget.release(region.span);raise
+            for page in range(region.start,region.start+region.span,self.PAGE):self.pages[page]=self.PAGE
+            self.mapped_bytes+=region.span
+            return True
         import ctypes,mmap,os
         libc=ctypes.CDLL(None,use_errno=True);libc.mmap.restype=ctypes.c_void_p
         libc.mmap.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_long]

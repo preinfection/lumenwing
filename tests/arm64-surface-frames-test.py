@@ -1,9 +1,10 @@
 """Portable frame protocol checks; all pixels are labelled synthetic fixtures."""
-import json,pathlib,socket,sys,tempfile,unittest
+import ctypes.util,json,os,pathlib,socket,sys,tempfile,unittest
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'wsl'))
-from arm64_surface_frames import Reader,write_frame
-from arm64_surface_stream import FrameStreamPublisher,receive_frame,stream_endpoint,stream_connection,local_stream_host
+from arm64_surface_frames import Reader,frame_record,write_frame
+from arm64_surface_stream import FrameStreamPublisher,frame_buffers,receive_frame,stream_endpoint,stream_connection,local_stream_host
+from arm64_zstd import Zstandard
 
 class FrameTests(unittest.TestCase):
     def test_explicit_address_and_legacy_descriptors(self):
@@ -88,6 +89,37 @@ class FrameTests(unittest.TestCase):
             finally:
                 publisher.close()
             self.assertFalse(descriptor.exists())
+
+    def test_opt_in_compression_sends_exact_pixels_and_has_raw_fallback(self):
+        library = os.environ.get('LUMENWING_TEST_ZSTD_LIBRARY') or ctypes.util.find_library('zstd')
+        if not library:
+            self.skipTest('Zstandard is not installed')
+        zstd = Zstandard(library)
+        metadata = dict(self.metadata(), width=64, height=64, stride=256)
+        pixels = bytes(range(256)) * 64
+        _, encoded = frame_buffers(frame_record(metadata, pixels), zstd)
+        self.assertLess(len(encoded), len(pixels))
+        random = os.urandom(len(pixels))
+        _, fallback = frame_buffers(frame_record(metadata, random), zstd)
+        self.assertIs(fallback, random)
+        with tempfile.TemporaryDirectory() as folder:
+            descriptor = pathlib.Path(folder) / 'stream.json'
+            publisher = FrameStreamPublisher(descriptor, zstd=zstd)
+            try:
+                publisher.publish(metadata, pixels)
+                host, port, token = stream_connection(descriptor)
+                with socket.create_connection((host, port), timeout=3) as peer:
+                    peer.sendall(token)
+                    with self.assertRaisesRegex(ValueError, 'encoding is unsupported'):
+                        receive_frame(peer, allow_synthetic=True)
+                with socket.create_connection((host, port), timeout=3) as peer:
+                    peer.sendall(token)
+                    frame = receive_frame(peer, allow_synthetic=True, mutable_pixels=True, zstd=zstd)
+                    self.assertIsInstance(frame.pixels, bytearray)
+                    self.assertEqual(frame.pixels, pixels)
+                    self.assertNotIn('frame_transport', frame.metadata)
+            finally:
+                publisher.close()
 
 class StreamBatch(unittest.TestCase):
     def test_partial_scatter_send_preserves_all_bytes(self):

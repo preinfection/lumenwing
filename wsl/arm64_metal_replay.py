@@ -3,7 +3,7 @@ import ctypes as c
 import hashlib,json,mmap,re,struct,time
 from collections import OrderedDict
 from pathlib import Path
-from arm64_metal_recording import RETURNS,MAX_BLOB,MAX_TOTAL
+from arm64_metal_recording import ENCODER_ENDS,RETURNS,MAX_BLOB,MAX_TOTAL
 
 TYPES={'void':None,'ptr':c.c_void_p,'string':c.c_char_p,'bool':c.c_bool,
        'u64':c.c_uint64,'i64':c.c_int64,'u32':c.c_uint32,'i32':c.c_int32,
@@ -11,12 +11,21 @@ TYPES={'void':None,'ptr':c.c_void_p,'string':c.c_char_p,'bool':c.c_bool,
 SETTERS={'pipeline','depth_stencil','stencil_reference_values','blend_color','viewport','scissor',
     'cull_mode','front_facing_winding','vertex_texture','fragment_texture','vertex_sampler',
     'fragment_sampler','vertex_buffer','fragment_buffer','vertex_bytes','fragment_bytes'}
-ALLOWED=set(RETURNS)|{kind+'_release' for kind in set(RETURNS.values())}
+ALLOWED=set(RETURNS)|{kind+'_release' for kind in set(RETURNS.values()) if kind+'_end' not in ENCODER_ENDS}|ENCODER_ENDS
 ALLOWED.update('render_encoder_set_'+name for name in SETTERS)
-ALLOWED.update({'render_encoder_end','render_encoder_draw_primitives','render_encoder_draw_indexed_primitives',
+ALLOWED.update({'render_encoder_draw_primitives','render_encoder_draw_indexed_primitives',
     'device_name','device_max_buffer_length','device_supports_family','device_max_threads_per_threadgroup',
     'buffer_contents','buffer_length','buffer_did_modify_range','function_type','texture_replace_region',
-    'texture_get_bytes','command_buffer_commit','command_buffer_wait_until_completed','command_buffer_status'})
+    'texture_get_bytes','command_buffer_commit','command_buffer_wait_until_completed','command_buffer_status',
+    'command_buffer_error','pixel_format_is_ycbcr',
+    'library_function_count','library_extern_function_count','library_function_name_at','library_extern_function_name_at',
+    'blit_encoder_copy_texture_to_texture','blit_encoder_generate_mipmaps','blit_encoder_synchronize_texture',
+    'blit_encoder_update_fence','blit_encoder_wait_fence',
+    'compute_encoder_set_pipeline','compute_encoder_set_buffer','compute_encoder_set_texture',
+    'compute_encoder_set_sampler','compute_encoder_set_bytes','compute_encoder_set_threadgroup_memory_length',
+    'compute_encoder_use_buffer','compute_encoder_use_texture','compute_encoder_update_fence','compute_encoder_wait_fence',
+    'compute_encoder_dispatch_threads','compute_encoder_dispatch_threadgroups',
+    'compute_pipeline_max_threads','compute_pipeline_thread_width','compute_pipeline_static_tg_mem'})
 
 
 class Replay:
@@ -133,7 +142,7 @@ class Replay:
                     gpu_duration_ms=(values[1]-values[0])*1000 if available and values[1]>=values[0]>0 else None))
             before=time.perf_counter_ns();answer=fn(*args);after=time.perf_counter_ns()
             count,elapsed=self.times.get(name,(0,0));self.times[name]=(count+1,elapsed+after-before);self.calls+=1
-            if name.endswith('_release') or name=='render_encoder_end':
+            if name.endswith('_release') or name in ENCODER_ENDS:
                 identity=row['args'][0].get('handle')
                 if identity is not None:
                     self.handles.pop(identity);self.kinds.pop(identity,None)

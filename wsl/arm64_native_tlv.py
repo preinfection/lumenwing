@@ -10,6 +10,11 @@ class State(c.Structure):
         ('hits',c.c_uint64),('misses',c.c_uint64),('updates',c.c_uint64),('clears',c.c_uint64),('error',c.c_uint64),('cache',c.c_void_p)]
 
 class NativeTLV:
+    def __new__(cls,bridge,path,entry,intercept):
+        if getattr(bridge.machine,'macrun_shared_backend',False):
+            from shared_native_helpers import SharedNativeTLV
+            return SharedNativeTLV(bridge,path,entry,intercept)
+        return super().__new__(cls)
     def __init__(self,bridge,path,entry,intercept):
         self.bridge=bridge;self.machine=machine=bridge.machine;self.library=library=c.CDLL(path);self.state=state=State()
         if library.macrun_tlv_abi()!=1:raise ValueError('Native TLV ABI mismatch')

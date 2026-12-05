@@ -1,10 +1,12 @@
 """The read-only watch: real os_log's encoded arguments, and a watch problem never reaches the guest."""
+import json
 import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'wsl'))
@@ -78,6 +80,66 @@ class Strings(unittest.TestCase):
     def test_an_inline_string_with_its_length_byte(self):
         w = self.reader({0x108: bytes((0x04,)), 0x110: bytes((3,)), 0x111: b'abc'})
         self.assertEqual(w.cf_string(0x100), 'abc')
+
+
+class SymbolLookup(unittest.TestCase):
+    def test_direct_exports_need_no_full_symbol_scan_and_new_images_are_seen(self):
+        import arm64_progress
+        image=SimpleNamespace(path='/usr/lib/example.dylib',export_trie={'_first':dict(flags=0,resolver=None,address=123)})
+        images=[image];w=watch.Watch.__new__(watch.Watch);w.loader=lambda:SimpleNamespace(images=images)
+        with patch.object(arm64_progress,'Table',side_effect=AssertionError('unnecessary symbol scan')):
+            self.assertEqual(w.find({'example.dylib':('_first',)}),{'_first':123})
+            self.assertEqual(w.find({'example.dylib':('_first',)}),{'_first':123})
+            images.append(SimpleNamespace(path='/usr/lib/later.dylib',export_trie={'_later':dict(flags=0,resolver=None,address=456)}))
+            self.assertEqual(w.find({'later.dylib':('_later',)}),{'_later':456})
+
+    def test_private_symbols_scan_once_and_reexport_misses_can_resolve_later(self):
+        import arm64_progress,arm64_dyld
+        image=SimpleNamespace(path='/usr/lib/example.dylib',export_trie={})
+        w=watch.Watch.__new__(watch.Watch);w.loader=lambda:SimpleNamespace(images=[image])
+        table=SimpleNamespace(addresses=[123],strings=[0],text=lambda _: '_private')
+        with patch.object(arm64_progress,'Table',return_value=table) as scans,patch.object(arm64_dyld,'find_export',side_effect=[None,456]):
+            wanted={'example.dylib':('_private','_reexport')}
+            self.assertEqual(w.find(wanted),{'_private':123})
+            self.assertEqual(w.find(wanted),{'_private':123,'_reexport':456})
+            self.assertEqual(scans.call_count,1)
+
+
+class ThreadDumps(unittest.TestCase):
+    def test_symbols_follow_the_child_address_space_and_cache_survives_new_images(self):
+        import arm64_progress
+        from arm64_window_input import dump_threads
+        from unicorn.arm64_const import UC_ARM64_REG_PC
+        child=SimpleNamespace(path='/child.dylib',slide=0,segments=[(0x1000,0x1000,0,0,5)])
+        loader=SimpleNamespace(images=[child])
+        class Reader:
+            def read(self,*args):raise AssertionError('No guest memory should be read for a zero frame pointer')
+        reader=Reader();reader.loader=loader
+        pc=[0x1100]
+        machine=SimpleNamespace(reg_read=lambda reg:pc[0] if reg==UC_ARM64_REG_PC else 0)
+        thread=SimpleNamespace(state='blocked',context=None,describe=lambda:dict(thread=1,state='blocked'))
+        kernel=SimpleNamespace(machine=machine,read=reader.read,threads={1:thread})
+        def table(image):return SimpleNamespace(name=lambda address:image.path+' symbol')
+        with tempfile.TemporaryDirectory() as temp,patch.object(arm64_progress,'Table',side_effect=table) as scans:
+            folder=Path(temp)/'input';folder.mkdir()
+            def capture():
+                (Path(temp)/'threads-dump-request').touch()
+                dump_threads(kernel,str(folder))
+                return json.loads((Path(temp)/'threads-dump.json').read_text())[0]['frames'][0]
+            self.assertEqual(capture()['image'],'child.dylib')
+            self.assertEqual(capture()['name'],'/child.dylib symbol')
+            self.assertEqual(scans.call_count,1)
+            loader.images.append(SimpleNamespace(path='/later.dylib',slide=0,segments=[(0x3000,0x1000,0,0,5)]))
+            pc[0]=0x3100
+            self.assertEqual(capture()['image'],'later.dylib')
+            self.assertEqual(scans.call_count,2)
+            pc[0]=0x1100
+            self.assertEqual(capture()['name'],'/child.dylib symbol')
+            self.assertEqual(scans.call_count,2)
+            reader.loader=SimpleNamespace(images=[SimpleNamespace(path='/replacement.dylib',slide=0,segments=[(0x1000,0x1000,0,0,5)])])
+            self.assertEqual(capture()['image'],'replacement.dylib')
+            self.assertEqual(scans.call_count,3)
+            self.assertFalse((Path(temp)/'threads-dump.tmp').exists())
 
 
 if __name__ == '__main__':

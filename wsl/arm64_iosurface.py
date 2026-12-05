@@ -21,7 +21,17 @@ def set_value_request(inband):
     if struct.unpack_from('<II',inband,12)!=(0xd3,0x82000002):raise ValueError(f'IOSurface set-value form {inband[:24].hex()} is not implemented')
     cursor=20;items=[]
     for last in (False,True):
+        if cursor+4>len(inband):raise ValueError('Truncated IOSurface set-value item')
         word=struct.unpack_from('<I',inband,cursor)[0];cursor+=4;kind=(word>>24)&0x7f;size=word&0xffffff
+        if word==0x01000001 and not last:
+            # RenderBox serializes its content headroom as an OSDictionary
+            # holding the IOKit float symbol and a four-byte OSData value.
+            tag=bytes.fromhex('0c000008')+b'iokit-float\0'+bytes.fromhex('0400008a')
+            if cursor+len(tag)+4>len(inband) or inband[cursor:cursor+len(tag)]!=tag:
+                raise ValueError('Unsupported IOSurface set-value dictionary')
+            cursor+=len(tag)
+            items.append(struct.unpack_from('<f',inband,cursor)[0]);cursor+=4
+            continue
         if kind==4 and not last and cursor+8<=len(inband): # r70, real CoreImage: a number value, its size in bits, always 8 bytes of payload, as in properties above.
             items.append(struct.unpack_from('<Q',inband,cursor)[0]);cursor+=8;continue
         if kind!=9 or bool(word>>31)!=last or cursor+size>len(inband):raise ValueError(f'IOSurface set-value item {word:#x} is not implemented')
@@ -98,6 +108,58 @@ class Manager:
 
     def get(self,surface_id):return self.surfaces.get(surface_id)
 
+    def allocate_id(self):
+        # IOSurface IDs belong to the whole kernel, including its other tasks.
+        folder=os.environ.get('LUMENWING_PROC_REGISTRY')
+        if folder:
+            import fcntl
+            os.makedirs(folder,exist_ok=True)
+            with open(os.path.join(folder,'iosurface-counter'),'a+b') as stream:
+                fcntl.flock(stream,fcntl.LOCK_EX);stream.seek(0)
+                ident=int(stream.read() or b'0')+1
+                if not 0<ident<=0xffffffff:raise ValueError('IOSurface ID space exhausted')
+                stream.seek(0);stream.truncate();stream.write(str(ident).encode());stream.flush()
+        else:
+            ident=self.next_id
+            while ident in self.surfaces:ident+=1
+        self.next_id=max(self.next_id,ident+1)
+        return ident
+
+    def import_shared(self,fields,pixels_fd,control_fd):
+        """A Mach send right retains the same pixels and control page in another task."""
+        keys=('id','width','height','stride','pixel_format','bytes_per_element','alloc_size','seed')
+        if set(fields)!=set(keys) or any(type(fields[k]) is not int for k in keys):raise ValueError('Invalid shared IOSurface metadata')
+        ident,width,height,stride,fmt,bpe,size,seed=(fields[k] for k in keys)
+        if not (0<ident<=0xffffffff and 0<width<=16384 and 0<height<=16384 and 0<bpe<=16 and width*bpe<=stride<=262144
+                and stride*height<=size<=64*1024*1024 and size%self.kernel.PAGE==0 and 0<=fmt<=0xffffffff and 0<=seed<=0xffffffff):
+            raise ValueError('Invalid shared IOSurface extent')
+        # Returning the same right must resolve to the same local object. File identity
+        # also prevents accepting a conflicting surface with an existing global ID.
+        identity=lambda fd:(os.fstat(fd).st_dev,os.fstat(fd).st_ino)
+        existing=self.get(ident)
+        if existing is not None:
+            if (identity(existing.region.ensure_shared_fd())!=identity(pixels_fd)
+                    or identity(existing.control.ensure_shared_fd())!=identity(control_fd)):
+                raise ValueError('Shared IOSurface ID names different backing')
+            return existing
+        if sum(s.alloc_size for s in self.surfaces.values() if not s.__dict__.get('released'))+size>128*1024*1024:
+            raise ValueError('Shared IOSurface import exceeds128MiB budget')
+        pixels=SurfaceRegion.from_shared_fd(pixels_fd,size);control=SurfaceRegion.from_shared_fd(control_fd,self.kernel.PAGE)
+        def alias(region,span):
+            result,address=self.kernel.map_anonymous(0,span,1,0,3,3)
+            if result:raise ValueError('Shared IOSurface mapping exceeds guest memory budget')
+            self.kernel.machine.mem_unmap(address,span)
+            self.kernel.machine.mem_map_ptr(address,span,3,region.address)
+            self.kernel.hosts[address]=(region,0)
+            return address
+        address=alias(pixels,size);control_address=alias(control,self.kernel.PAGE)
+        surface=Surface(ident,width,height,stride,fmt,bpe,size,pixels,address,control,control_address,seed)
+        # Writes may come from another task's mapping, bypassing local CPU hooks.
+        surface.__dict__['pixel_crc']=zlib.crc32(bytes(stride*height))
+        self.surfaces[ident]=surface;self.next_id=max(self.next_id,ident+1)
+        self.kernel.record(dict(kind='iosurface',action='import shared',id=ident,bytes=size,address=hex(address)))
+        return surface
+
     def from_port(self,name):
         port=self.kernel.ports.get(name)
         return self.get(port['surface_id']) if port and port['kind']=='iosurface' else None
@@ -156,9 +218,9 @@ class Manager:
         if region is None:return NO_MEMORY,None
         control,control_address=self.backing(self.kernel.PAGE)
         if control is None:return NO_MEMORY,None
-        surface=Surface(self.next_id,width,height,stride,pixel_format,bpe,size,region,address,control,control_address)
+        surface=Surface(self.allocate_id(),width,height,stride,pixel_format,bpe,size,region,address,control,control_address)
         ctypes.memmove(control.address+12,struct.pack('<I',surface.seed),4) # IOSurfaceClientGetSeed reads control+12.
-        self.next_id+=1;self.surfaces[surface.id]=surface;client['surfaces'][surface.id]=surface
+        self.surfaces[surface.id]=surface;client['surfaces'][surface.id]=surface
         def written(machine,access,where,length,value,user):surface.has_writes=True;surface.generation+=1
         # arm64_fast_memory: a write hook anywhere slows every guest store, so that mode compares the pixel bytes when someone asks (touched).
         if getattr(self.kernel.machine,'fast_memory',None) is None:self.kernel.machine.hook_add(UC_HOOK_MEM_WRITE,written,begin=address,end=address+stride*height-1)

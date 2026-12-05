@@ -19,7 +19,11 @@ RETURNS={
     'buffer_new_page_aligned':'buffer','buffer_clone':'buffer',
     'library_new_with_data':'library','render_pipeline_new':'render_pipeline',
     'depth_stencil_new':'depth_stencil','sampler_new':'sampler','event_new':'event','fence_new':'fence',
+    'texture_new_view':'texture','blit_encoder_new':'blit_encoder',
+    'compute_encoder_new':'compute_encoder','compute_pipeline_new':'compute_pipeline',
+    'compute_pipeline_new_with_linked':'compute_pipeline',
 }
+ENCODER_ENDS={'render_encoder_end','blit_encoder_end','compute_encoder_end'}
 FUNCTIONS={'library_new_function_with_descriptor','library_new_function',
     'library_new_extern_function','library_new_function_specialized',
     'library_new_function_specialized_zero_rest'}
@@ -116,6 +120,9 @@ class Recording:
         if name=='device_open_direct':
             if index==1:raise ValueError('Direct driver function pointers cannot be recorded')
         if name=='device_name' and index==1:return dict(out=int(args[2]))
+        if name=='command_buffer_error' and index==1:return dict(out=int(args[2]))
+        if name in ('library_function_name_at','library_extern_function_name_at') and index==2:
+            return dict(out=int(args[3]))
         if name=='device_max_threads_per_threadgroup' and index==1:return dict(out=24)
         if name=='texture_get_bytes' and index==1:
             size=(int(args[3]) or int(args[2])*max(1,int(args[8])))*max(1,int(args[9]))
@@ -132,6 +139,10 @@ class Recording:
             return self.descriptor(value,648,[*(8+72*i for i in range(count)),584,616])
         if name=='render_pipeline_new' and index==1:
             return self.descriptor(value,720,(0,8),[(o,s,o<688) for o,s in zip(range(624,720,16),(8,8,8,8,24,32))])
+        if name=='compute_pipeline_new_with_linked' and index in (2,4):
+            count=int(args[index+1])
+            if not 0<=count<=1024:raise ValueError('Metal linked function count exceeds 1024')
+            return self.descriptor(value,count*8,range(0,count*8,8)) if count else dict(null=True)
         if name in FUNCTIONS:
             if index in (1,2) and kind is c.c_char_p:return self.blob(value+b'\0') if value else dict(null=True)
             if name.endswith('with_descriptor') and index==3:return self.constants(value,int(args[4]))
@@ -139,12 +150,13 @@ class Recording:
         if name=='texture_replace_region' and index==9:
             size=(int(args[11]) or int(args[10])*max(1,int(args[5])))*max(1,int(args[6]))
             return self.memory(value,size)
-        if name in ('render_encoder_set_vertex_bytes','render_encoder_set_fragment_bytes') and index==1:
+        if name in ('render_encoder_set_vertex_bytes','render_encoder_set_fragment_bytes','compute_encoder_set_bytes') and index==1:
             return self.memory(value,int(args[2]))
         raise ValueError(f'Metal recording does not yet describe {name} pointer argument {index}')
 
     def sync_inputs(self,name,args):
-        if not (name.startswith('render_encoder_') or name in ('buffer_did_modify_range','buffer_new_linear_texture')):return
+        if not (name.startswith(('render_encoder_','compute_encoder_','blit_encoder_')) or
+                name in ('buffer_did_modify_range','buffer_new_linear_texture')):return
         wanted=set()
         for arg in args:
             if isinstance(arg,int) and arg in self.handles:
@@ -191,12 +203,14 @@ class Recording:
                     self.buffers[handle]=(contents(answer),int(length(answer)))
                     if self.buffers[handle][1]>64*1024*1024:raise ValueError('Recorded GPU buffer exceeds 64 MiB')
                 if name=='buffer_new_linear_texture':self.dependencies[handle]={self.handles[pointer(args[0])]}
+                if name=='texture_new_view':
+                    self.dependencies[handle]=self.dependencies.get(self.handles[pointer(args[0])],set())
             elif name=='buffer_contents':row['memory_result']=self.handles[pointer(args[0])]
             elif prototype[0]!='void':row['result']=answer
             if name=='texture_get_bytes' and answer:
                 size=encoded[1]['out'];row['readback']=self.blob(c.string_at(pointer(args[1]),size))
             self.write(row)
-            if name.endswith('_release') or name=='render_encoder_end':
+            if name.endswith('_release') or name in ENCODER_ENDS:
                 address=pointer(args[0]);handle=self.handles.pop(address,None)
                 if handle is not None:
                     self.buffers.pop(handle,None);self.snapshots.pop(handle,None);self.dependencies.pop(handle,None)

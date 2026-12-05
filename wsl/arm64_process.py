@@ -32,6 +32,9 @@ def attach_current_process(kernel):
     process=_CURRENT_PROCESS.get()
     if process is not None:process.attach(kernel)
 
+def current_process_support():
+    return _CURRENT_PROCESS.get()
+
 def current_argv0(default):
     value=_CURRENT_ARGV0.get()
     return default if value is None else value
@@ -43,6 +46,7 @@ class ExecRequest(ValueError):
     argv:tuple
     env:dict
     special_ports:dict=None # posix_spawn port actions: which special port -> this task's name for it
+    dataless_policy:object=None
     def __str__(self):return f'exec-in-place requested: {self.guest_path}'
 
 _PARENT_IMAGE=[]
@@ -71,10 +75,10 @@ def child_environment(pid):
     live=os.environ.get('LUMENWING_LIVE_DIR')
     if live:
         folder=os.path.join(live,f'child-{pid}');os.makedirs(folder,exist_ok=True);os.environ['LUMENWING_LIVE_DIR']=folder
+        # Keep diagnostic requests scoped to each child when the log hooks are off, too.
+        if watched or os.environ.get('LUMENWING_CHILD_WATCH'):os.environ['LUMENWING_CHILD_WATCH']=folder
         if watched:
-            # The parent run watches its guest (watch-on): the child keeps its own guest watch, written to its own live folder, so a launched
-            # service's os_log, exceptions and XPC names can be read apart from its parent's.
-            open(os.path.join(folder,'watch-on'),'w').close();os.environ['LUMENWING_CHILD_WATCH']=folder
+            open(os.path.join(folder,'watch-on'),'w').close()
     else:os.environ.pop('LUMENWING_CHILD_WATCH',None)
 
 class ProcessSupport:
@@ -85,6 +89,7 @@ class ProcessSupport:
     def __init__(self,spawn_children=False):
         self.kernel=None;self.files={};self.next_descriptor=3;self.signal_mask=0
         self.cloexec=set();self.transitions=[]
+        self.io_policies={}
         self.spawn_children=spawn_children;self.children={};self.finished_children=[]
         self.file_extensions=None
         if os.environ.get('LUMENWING_FILE_EXTENSIONS')=='1':
@@ -111,6 +116,7 @@ class ProcessSupport:
         if self.spawn_children:self.attach_world(kernel)
         from arm64_codesign import TaskPaths;kernel.other_task_paths=TaskPaths(getattr(self,'other_task_paths',{})) # falls back to the run's registry
         kernel.files=self.files;kernel.next_descriptor=self.next_descriptor;kernel.signal_mask=self.signal_mask
+        kernel.io_policies=dict(self.io_policies)
         original=kernel.bsd_trap if 'bsd_trap' in vars(kernel) else (lambda number,pc,k=kernel:type(k).bsd_trap(k,number,pc))
         import arm64_sockets
         kernel.BSD_SYSCALLS=kernel.BSD_SYSCALLS|{59,244}|({7,400}|arm64_sockets.SOCKET_CALLS if self.spawn_children else set())
@@ -196,6 +202,9 @@ class ProcessSupport:
             elif kind==1:actions.append(('close',fd))
             elif kind==2:actions.append(('dup2',fd,struct.unpack_from('<i',raw,at+8)[0]))
             elif kind==3:actions.append(('inherit',fd))
+            elif kind==4: # PSFA_FILEPORT_DUP2 uses a Mach port name in the descriptor field.
+                port_name, target = struct.unpack_from('<Ii', raw, at+4)
+                actions.append(('fileport_dup2', port_name, target))
             else:raise ValueError(f'posix_spawn file action kind {kind} is not implemented')
         return actions
     def port_actions(self,size,pointer):
@@ -214,18 +223,31 @@ class ProcessSupport:
         return ports
     def check_file_actions(self,actions):
         """The error real posix_spawn would return, in the parent, before any child exists. EBADF for a descriptor not open at that action."""
-        open_now=set(self.kernel.files)|{1,2} # The captured output streams are open without an entry here.
+        k=self.kernel
+        open_now=set(k.files)|{1,2} # The captured output streams are open without an entry here.
+        unchanged=set(k.files)
         for action in actions:
             if action[0]=='close':
                 if action[1] not in open_now:return 9
                 open_now.discard(action[1])
+                unchanged.discard(action[1])
             elif action[0]=='open':
                 error=self.open_action(action,check=True)
                 if error:return error
                 open_now.add(action[1])
+                unchanged.discard(action[1])
             elif action[0]=='dup2':
                 if action[1] not in open_now:return 9
                 open_now.add(action[2])
+                if action[1]!=action[2]:unchanged.discard(action[2])
+            elif action[0]=='fileport_dup2':
+                port=k.ports.get(action[1],{})
+                if port.get('kind')!='fileport' or not port.get('urefs'):return 22
+                target=action[2]
+                if not 0<=target<k.descriptor_limit():return 9
+                if target in unchanged and k.files[target].get('guard'):return 1
+                open_now.add(target)
+                unchanged.discard(target)
             elif action[1] not in open_now:return 9
         return 0
     def open_action(self,action,check=False):
@@ -239,7 +261,9 @@ class ProcessSupport:
         if host is None and not oflag&0x200:return 2
         if not writing:
             if check:return 0
-            return dict(path=path,host=host,directory=os.path.isdir(host),position=0,handle=None if os.path.isdir(host) else open(host,'rb'))
+            entry=dict(path=path,host=host,directory=os.path.isdir(host),position=0,handle=None if os.path.isdir(host) else open(host,'rb'))
+            directories=k.__dict__.get('directories')
+            return directories.hold_entry(entry) if directories is not None else entry
         if check:return 0 if os.path.isdir(os.path.dirname(target)) else 2
         descriptor,error=k.open_writable(path,target,oflag,mode)
         if error:raise ValueError(f'posix_spawn open action of {path!r} failed in the child: {error}')
@@ -247,9 +271,10 @@ class ProcessSupport:
     def apply_file_actions(self,actions,close_others):
         """In the forked child, in order, as xnu exec_handle_file_actions does. Descriptors sharing one open file share one entry, so a close leaves the others working."""
         k=self.kernel;files=k.files;keep=set()
+        port_entries={id(k.ports[action[1]]['entry']) for action in actions if action[0]=='fileport_dup2'}
         def release(fd):
             entry=files.pop(fd,None);self.cloexec.discard(fd)
-            if entry and entry['handle'] is not None and not any(other is entry for other in files.values()):entry['handle'].close()
+            if entry and id(entry) not in port_entries and entry['handle'] is not None and not any(other is entry for other in files.values()):entry['handle'].close()
         for action in actions:
             if action[0]=='close':release(action[1])
             elif action[0]=='open':
@@ -260,6 +285,12 @@ class ProcessSupport:
                     if source not in files:raise ValueError(f'posix_spawn dup2 of captured stream {source} to {target} is not implemented')
                     entry=files[source];release(target);files[target]=entry
                 self.cloexec.discard(target);keep.add(target)
+            elif action[0]=='fileport_dup2':
+                _,port_name,target=action
+                entry=k.ports[port_name]['entry']
+                release(target)
+                files[target]=entry
+                keep.add(target)
             else:
                 self.cloexec.discard(action[1]);keep.add(action[1])
         if close_others: # POSIX_SPAWN_CLOEXEC_DEFAULT: only what the actions named survives. Captured streams 1 and 2 have no entry here and stay.
@@ -293,7 +324,7 @@ class ProcessSupport:
             return 0,0
         try:
             if number==244:
-                _,path_pointer,descriptor,argv,envp=args[:5];flags=0;actions=[];child_signals=None;special_ports={}
+                _,path_pointer,descriptor,argv,envp=args[:5];flags=0;actions=[];child_signals=None;special_ports={};dataless_policy=None
                 if descriptor:
                     # 27.2 __posix_spawn descriptor: nine LP64 size/pointer pairs.
                     fields=struct.unpack('<18Q',bytes(k.read(descriptor,144)))
@@ -321,6 +352,16 @@ class ProcessSupport:
                         checked=bytearray(attributes)
                         if self.spawn_children and size==256:
                             child_signals=struct.unpack_from('<II',attributes,4);checked[4:12]=bytes(8);checked[200:216]=bytes(16);checked[36:40]=bytes(4);event.update(qosClamp=struct.unpack_from('<Q',attributes,80)[0]);checked[80:88]=bytes(8);checked[88:92]=bytes(4);checked[16:32]=bytes(16);checked[112:128]=bytes([255])*16;event.update(childSignalMask=hex(child_signals[1]))
+                            options=struct.unpack_from('<I',attributes,128)[0]
+                            if options==4:
+                                # Native 27.2 setdataless_iopolicy_np stores the
+                                # requested policy OR 4 at +152 and sets bit 4
+                                # at +128. Its stores were verified in libSystem.
+                                encoded=struct.unpack_from('<I',attributes,152)[0]
+                                if encoded not in (4,5,6):return 0,22
+                                dataless_policy=encoded&3
+                                checked[128:132]=bytes(4);checked[152:156]=bytes(4)
+                                event.update(datalessPolicy=dataless_policy)
                         if size!=256 or hashlib.sha256(bytes(checked[2:])).hexdigest()!='cd617177687efd270817e7aea1e0e5dc6be176002981f925b76b5b7f19669d67':
                             raise ValueError('posix_spawn nondefault or unrecognized attributes are not implemented: nonzero bytes '+repr([(i,b) for i,b in enumerate(checked) if b][:40]))
                 if not flags&SETEXEC and not self.spawn_children:raise ValueError('posix_spawn child creation is not implemented; no child PID was synthesized')
@@ -360,6 +401,7 @@ class ProcessSupport:
         # previous address space. A successful SETEXEC must never return to libc.
         request=ExecRequest(host,path,values,env)
         if number==244:
+            request.dataless_policy=dataless_policy
             if any(name and name not in k.ports for value in special_ports.values() for name in (value if isinstance(value,list) else [value])):return 0,22
             request.special_ports=special_ports
             if flags&SETEXEC:
@@ -372,19 +414,29 @@ class ProcessSupport:
             if error:return 0,error
             mask=child_signals[1] if flags&0x8 and child_signals else None
             return self.spawn_child(args[0],request,event,actions,bool(flags&CLOEXEC_DEFAULT),bool(flags&0x2),mask)
+        directories=k.__dict__.get('directories')
+        if directories is not None:directories.promote_for_exec()
         raise request
     def spawn_child(self,pid_pointer,request,event,actions=(),close_others=False,new_group=False,signal_mask=None):
         """xnu posix_spawn without SETEXEC. All the exec checks passed, so the failure paths above leave no child. The forked host process
         leaves through ExecRequest like any exec: it unwinds this kernel and builds the requested image, keeping the inherited descriptors."""
         k=self.kernel
         if pid_pointer and not k.writable_pointer(pid_pointer,4):return 0,14
-        parent=k.guest_pid;group=k.guest_pgid;reader,writer=os.pipe();ours,theirs=socket.socketpair()
+        parent=k.guest_pid;group=k.guest_pgid
         launchd=(request.special_ports or {}).get(4) or k.special_ports.get(4)
         registered=(request.special_ports or {}).get('registered')
         if registered is None:registered=k.__dict__.get('registered_ports',())
         registered=[name if (k.ports.get(name) or {}).get('kind') in ('guest','service') else 0 for name in registered]
-        pid=os.fork()
+        reader,writer=os.pipe()
+        try:
+            ours,theirs=socket.socketpair()
+            try:pid=os.fork()
+            except OSError:
+                ours.close();theirs.close();raise
+        except OSError:
+            os.close(reader);os.close(writer);raise
         if pid==0:
+            child_environment(os.getpid())
             os.close(reader);ours.close()
             self.world.close_sockets();self.world=None;self.parent_link=(theirs,launchd,registered)
             for child in self.children.values():os.close(child['pipe'])
@@ -392,9 +444,10 @@ class ProcessSupport:
             self.children={};self.finished_children=[];self.child_report=writer
             self.task_identity=k.task_identity=(os.getpid(),parent,os.getpid() if new_group else group)
             if signal_mask is not None:self.signal_mask=k.signal_mask=signal_mask # commit_exec keeps the kernel's.
+            directories=k.__dict__.get('directories')
+            if directories is not None:directories.promote_for_exec()
             self.apply_file_actions(actions,close_others)
             self.other_task_paths={parent:k.main_path} # The parent's path, kept for the new image's kernel.
-            child_environment(os.getpid())
             if self.file_extensions is not None:self.file_extensions=self.file_extensions.fork()
             keep_parent_shared()
             raise request
@@ -405,7 +458,8 @@ class ProcessSupport:
             # What the child's inherited bootstrap (or registered) right is: one send, held there until it lets go.
             k._port(name);port=k.ports[name];port['transit_refs']=port.get('transit_refs',0)+1;port['send_transit']=port.get('send_transit',0)+1
             link.exported.setdefault(name,[0,0])[0]+=1
-        self.children[pid]=dict(pipe=reader,data=b'',path=request.guest_path)
+        from owned_child_cleanup import capture_owned_child
+        self.children[pid]=dict(pipe=reader,data=b'',path=request.guest_path,host_identity=capture_owned_child(pid))
         for link_up in self.world.links:
             if link_up.label=='parent':link_up.send('forked',os.getpid())
         from arm64_codesign import TaskPaths;k.other_task_paths=getattr(k,'other_task_paths',None) or TaskPaths();k.other_task_paths[pid]=request.guest_path
@@ -457,6 +511,9 @@ class ProcessSupport:
             if child.get('eof'):continue
             self.read_child(child)
             if child.get('eof') and kqueue is not None:kqueue.child_exited(pid,child['status'])
+        if self.__dict__.get('_boot_simulator_helpers') is not None:
+            from arm64_simulator_helper_startup import poll
+            poll(self)
     def reap(self,candidates,status):
         """A child that has finished: its PID, with its wait status written. A child that died without reporting, or that stopped, stops the parent by name: no status is made up."""
         for pid in candidates:
@@ -501,6 +558,7 @@ class ProcessSupport:
     def report_and_exit(self,exit_code,error=None,result=None):
         """The end of a forked child: its result goes to the parent, and the host process really exits with its exit code. It never returns to the caller of the parent's run."""
         result=result or {}
+        if self.world is not None:self.world.terminate_receive_rights()
         for link in self.world.links if self.world is not None else ():link.flush(5) # messages already sent must arrive although this task ends
         data=json.dumps(dict(exitCode=exit_code,error=error,stdout=result.get('stdout',''),stderr=result.get('stderr',''))).encode()
         full=json.dumps(dict(exitCode=exit_code,error=error,stdout=result.get('stdout',''),stderr=result.get('stderr',''),pc=result.get('pc'),blockedContext=result.get('blockedContext'),
@@ -518,6 +576,9 @@ class ProcessSupport:
         os._exit(exit_code if exit_code is not None else 127)
     def commit_exec(self,request):
         k=self.kernel;self.files=k.files;self.next_descriptor=k.next_descriptor;self.signal_mask=k.signal_mask
+        self.io_policies=dict(k.__dict__.get('io_policies',{}))
+        if request.dataless_policy is not None:
+            self.io_policies[(0,3)]=request.dataless_policy or 1
         for fd in self.cloexec:
             entry=self.files.pop(fd,None)
             if entry and entry['handle'] is not None and not any(other is entry for other in self.files.values()):entry['handle'].close()
@@ -529,32 +590,91 @@ class ProcessSupport:
             for link in self.world.links:
                 if link.label=='parent':link.send('execed',os.getpid())
         if self.world is not None:self.carried_world=self.world.carry();self.world=None
+        retire=getattr(k.machine,'retire_for_exec',None)
+        if retire is not None:retire()
         self.kernel=None
     def close(self):
-        for entry in self.files.values():
-            if entry['handle'] is not None:entry['handle'].close()
-        self.files.clear()
-        self.kernel=None
-        # A host-side rule, not macOS behavior: a guest process left running past its parent's run would hold memory nobody is watching.
-        # Diagnostic runs can let owned children write their terminal traces
-        # before the same bounded host cleanup. This is not a guest exit code.
-        graceful=os.environ.get('LUMENWING_CHILD_REPORT_ON_CLOSE')=='1'
-        deadline=time.monotonic()+1 if graceful else 0
-        if graceful:
-            for pid in self.__dict__.get('children',{}):
-                try:os.kill(pid,signal.SIGTERM)
-                except ProcessLookupError:pass
-        for pid,child in list(self.__dict__.get('children',{}).items()):
-            os.close(child['pipe'])
+        # Preserve the failing host operation before cleanup when allocation
+        # failed before a guest report could be created. Do not alter the error.
+        import sys
+        error=sys.exc_info()[1];live=os.environ.get('LUMENWING_LIVE_DIR')
+        if isinstance(error,OSError) and error.errno==12 and live:
             try:
-                reaped=0
-                while graceful and time.monotonic()<deadline:
-                    reaped,_=os.waitpid(pid,os.WNOHANG)
-                    if reaped:break
-                    time.sleep(.005)
-                if not reaped:os.kill(pid,signal.SIGKILL);os.waitpid(pid,0)
-            except OSError:pass
-        self.__dict__.get('children',{}).clear()
+                import traceback
+                with open(os.path.join(live,'host-allocation-error.json'),'w') as stream:
+                    json.dump(dict(pid=os.getpid(),at=time.time(),error=str(error),
+                                   traceback=''.join(traceback.format_exception(type(error),error,error.__traceback__,chain=False))),stream)
+            except Exception:pass
+        cleanup_errors=[]
+        try:
+            from owned_child_cleanup import retire_children
+            result=retire_children(self.__dict__.get('children',{}),self.read_child)
+            self.host_child_cleanup=result
+            if result['remaining'] or result['refused']:
+                raise RuntimeError('Owned child cleanup incomplete: '+json.dumps(result))
+        except BaseException as failure:cleanup_errors.append(failure)
+        try:
+            for entry in self.files.values():
+                if entry['handle'] is not None:entry['handle'].close()
+            self.files.clear()
+        except BaseException as failure:cleanup_errors.append(failure)
+        self.kernel=None
+        for machine in reversed(self.__dict__.pop('_deferred_cpu_images',[])):
+            try:machine.retire_for_exec()
+            except BaseException as failure:cleanup_errors.append(failure)
+        if cleanup_errors:
+            if error is not None:
+                for failure in cleanup_errors:error.add_note('Host cleanup also failed: '+repr(failure))
+            else:
+                for failure in cleanup_errors[1:]:cleanup_errors[0].add_note('Additional host cleanup failure: '+repr(failure))
+                raise cleanup_errors[0]
+
+    def serve_after_exit(self,seconds,result,*,replace_boot_timer=False,guest_environment=None):
+        """Keep this host's bootstrap/IPC broker alive after a successful CLI exit.
+
+        The guest tool has finished. Its services remain real child tasks, and
+        only the host broker is polled; the exited guest CPU is never resumed.
+        Opt-in and bounded, for a standalone simulator session without Xcode.
+        """
+        if not seconds or self.child_report is not None or not self.spawn_children or self.world is None:return
+        if not 0<seconds<=86400:raise ValueError('Service host duration must be between 1 and 86400 seconds')
+        started=time.monotonic();deadline=started+seconds
+        folder=os.environ.get('LUMENWING_LIVE_DIR')
+        result['serviceHost']=dict(guestExited=True,guestExitCode=result.get('exitCode'),limitSeconds=seconds)
+        import arm64_runner
+        early=self.__dict__.get('_boot_simulator_helpers')
+        helpers=early.manager if early is not None else None
+        if helpers is None and folder and os.environ.get('LUMENWING_SIM_HELPERS'):
+            from arm64_service_helpers import SimulatorHelpers
+            helpers=SimulatorHelpers(folder,json.loads(os.environ['LUMENWING_SIM_HELPERS']),guest_environment)
+        if replace_boot_timer:
+            # Allow the poll loop to end normally before interrupting blocked
+            # host work with the CLI's existing signal handler.
+            signal.setitimer(signal.ITIMER_REAL, seconds+5)
+        try:
+            if folder:
+                with open(os.path.join(folder,'guest-completed.json'),'w') as stream:json.dump(result['serviceHost'],stream)
+            while self.world.links and time.monotonic()<deadline:
+                runner=arm64_runner.Runner.active
+                request=getattr(runner,'stop_request',None)
+                if request is not None:raise request
+                if folder and os.path.exists(os.path.join(folder,'services-stop')):break
+                self.world.poll()
+                if helpers is not None:
+                    if early is not None:
+                        from arm64_simulator_helper_startup import poll
+                        poll(self,after_exit=True,require_providers=result.get('exitCode')!=0)
+                    else:helpers.poll(self)
+                if folder and os.path.exists(os.path.join(folder,'state-dump-request')):
+                    os.unlink(os.path.join(folder,'state-dump-request'))
+                    import arm64_state_dump;arm64_state_dump.dump(self.kernel,folder)
+                time.sleep(.005)
+            result['serviceHost']['elapsedSeconds']=round(time.monotonic()-started,3)
+            self.poll_children()
+            result['serviceHost']['children']=[dict(pid=p,waitStatus=c.get('status')) for p,c in self.children.items()]
+        finally:
+            if replace_boot_timer:
+                signal.setitimer(signal.ITIMER_REAL, 0)
 
 SIM_CACHE='System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64'
 SIM_PLATFORMS=frozenset((7,8,9,12)) # iOS, tvOS, watchOS, visionOS simulators (mach-o/loader.h PLATFORM_*)
@@ -599,6 +719,14 @@ def simulator_options(options,env,path=None):
     os.environ['LUMENWING_SIM_GUEST_ROOT']=guest
     os.environ['LUMENWING_SIM_ROOT']=host # for code that must tell a simulator process from a Mac one
 
+def _exec_timing(phase,path,**fields):
+    target=os.environ.get('LUMENWING_EXEC_TIMING')
+    if target:
+        row=dict(at=time.monotonic(),pid=os.getpid(),phase=phase,path=str(path),**fields)
+        fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
+        try:os.write(fd,(json.dumps(row,default=str)+'\n').encode())
+        finally:os.close(fd)
+
 def run_exec_chain(run_one,path,process=None,max_execs=16,**options):
     """run_one(path, process_support=..., argv0=..., **options) is injected.
 
@@ -623,16 +751,23 @@ def run_exec_chain(run_one,path,process=None,max_execs=16,**options):
                     raise
                 if len(history)>=max_execs:raise ValueError('exec chain exceeds implementation budget') from error
                 prior=getattr(error,'result',{})
+                _exec_timing('exec_requested',path,next=cause.host_path,argv=list(cause.argv),
+                    host_us=prior.get('hostMicroseconds'),emu_us=prior.get('emulatedMicroseconds'),
+                    quiet_calls=prior.get('quietHostCalls'),syscalls=prior.get('systemCalls'))
                 history.append(dict(path=str(path),status='replaced-by-exec',exitCode=None))
                 stdout+=prior.get('stdout','');stderr+=prior.get('stderr','')
+                _exec_timing('commit_begin',path)
                 process.commit_exec(cause);path=cause.host_path
+                _exec_timing('commit_done',path)
                 if process.child_report is not None and not history[:-1]:stdout=stderr='' # A spawned child's first image: what is captured so far is its parent's, copied by fork.
                 options.update(arguments=list(cause.argv[1:]),argv0=cause.argv[0],environment=cause.env)
                 simulator_options(options,cause.env,cause.host_path)
                 cause.__traceback__=None;cause.__context__=None;cause.__cause__=None
             # Release retired Unicorn/hook cycles before constructing another
             # address space. Do not retain an ExecRequest traceback to that space.
+            _exec_timing('gc_begin',path)
             gc.collect()
+            _exec_timing('gc_done',path)
             if os.environ.get('LUMENWING_FRESH_CODE')=='1':
                 import arm64_live
                 fresh=arm64_live.refresh()

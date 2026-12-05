@@ -1,7 +1,7 @@
 """Single-task Mach message queues, rights and scheduler-backed receives.
 
 Contracts: XNU mach/message.h, ipc_kmsg.c and ipc_mqueue.c. No Mach daemon,
-notification or reply is invented. Complex OOL/voucher/port-set cases stop.
+notification or reply is invented.
 Service handlers run as virtual kernel services, not guest user processes.
 """
 import collections,os,struct,time
@@ -16,6 +16,17 @@ SEND_TIMED_OUT=0x10000004;SEND_TOO_SMALL=0x10000008;SEND_INVALID_RIGHT=0x1000000
 RCV_INVALID_NAME=0x10004002;RCV_TIMED_OUT=0x10004003;RCV_TOO_LARGE=0x10004004
 RCV_INVALID_DATA=0x10004008;RCV_PORT_DIED=0x10004009
 BLOCKED=object()
+PORT_DISPOSITIONS={16:16,17:17,18:18,19:17,20:17,21:18}
+PORT_TYPE_MASK=0x1dc00
+EXCEPTION_PORT_TYPE=0x8000
+
+class InvalidDescriptorRight(ValueError):
+    pass
+
+def _message_ports(message):
+    for descriptor in message.descriptors:
+        if descriptor.get('kind')=='ool_ports':yield from descriptor['ports']
+        elif descriptor.get('right') is not None or descriptor.get('dead'):yield descriptor
 
 class _ReceiveWaiters(collections.deque):
     """Index only ports with receivers, retaining port and receiver FIFO order."""
@@ -59,16 +70,19 @@ class Message:
     sender_audit:bytes=b''
     arrival:int=0
     auxiliary:bytes=b''
+    dead_reply_kind:int=0
 
 class IPCKernel(ThreadedMachVM):
     IPC_VERSION=1
-    BSD_SYSCALLS=ThreadedMachVM.BSD_SYSCALLS|{0,180,191,329,334,347,357,410,423,499}
-    PORT_FLAGS=ThreadedMachVM.PORT_FLAGS|0x800|0x10000 # MPO_CONNECTION_PORT, mach/port.h. 0x10000: asked for by real QuartzCore's render context; the name MPO_CONNECTION_PORT_WITH_PORT_ARRAY is from memory, unverified. Kept as a port with no extra behavior: it would only limit which messages the port accepts.
+    BSD_SYSCALLS=ThreadedMachVM.BSD_SYSCALLS|{0,180,191,329,334,347,357,410,423,433,434,499}
+    PORT_FLAGS=ThreadedMachVM.PORT_FLAGS|0x800|EXCEPTION_PORT_TYPE|0x10000
     def port_construct(self,task,options,context,pointer):
         if task!=self.SELF:return 16
         flags=struct.unpack('<I',bytes(self.read(options,4)))[0]
+        port_type=flags&PORT_TYPE_MASK
+        if flags&EXCEPTION_PORT_TYPE and port_type!=EXCEPTION_PORT_TYPE:return 4
         service=None
-        if flags&0x1dc00==0x800:
+        if port_type==0x800:
             service=struct.unpack('<I',bytes(self.read(options+8,4)))[0]
             if not service:return 4 # mach_port_construct rejects a null service name.
             if service!=0xfffffffe:
@@ -99,6 +113,8 @@ class IPCKernel(ThreadedMachVM):
         self.vouchers=Vouchers(self)
         from arm64_timers import Timers
         self.timers=Timers(self)
+        from arm64_exception_delivery import attach as attach_exceptions
+        attach_exceptions(self)
     def bootstrap(self,*args,**kwargs):
         if not self.special_ports.get(4):
             from arm64_launchd import Launchd
@@ -165,13 +181,56 @@ class IPCKernel(ThreadedMachVM):
     def _copyout_right(self,right):
         if right is None:return 0
         port=self._port(right.name)
-        if port is None or port['kind']=='dead':return 0xffffffff
+        if port is None:return 0xffffffff
+        if port['kind']=='dead':
+            port['transit_refs']-=1
+            if right.kind==17:port['send_transit']-=1
+            if not port['urefs'] and not port['transit_refs']:self.remove_port(right.name,port)
+            return 0xffffffff
         port['transit_refs']-=1
         if right.kind==17:port['send_transit']-=1
         if right.kind==16:port['receive']=True;port.pop('in_transit',None)
         elif right.kind==17:port['urefs']+=1;port['send']=True
         else:port['send_once']=port.get('send_once',0)+1
         return right.name
+    def _discard_message(self,message):
+        """Destroy rights and release the body of a dequeued message without copyout."""
+        for right in (message.reply,message.voucher,*(d['right'] for d in _message_ports(message))):
+            # Kernel-generated messages use zero for an absent voucher.
+            if not right:continue
+            port=self.ports.get(right.name)
+            if port is None:continue
+            port['transit_refs']-=1
+            if right.kind==17:
+                port['send_transit']-=1
+                self._check_no_senders(right.name)
+                if (not port['urefs'] and not port['transit_refs'] and port['kind'] not in
+                        ('guest','service','task','task_name','thread','host')):
+                    self.remove_port(right.name,port)
+            elif right.kind==16:
+                port.pop('in_transit',None)
+                port['receive']=True
+                self.remove_port(right.name,port)
+            elif port['kind']!='dead':
+                # ipc_object_destroy sends MACH_NOTIFY_SEND_ONCE when an unused
+                # send-once right is destroyed, including a remote reply right.
+                notice=Message(0,right.name,0,0,71,b'',destination_type=18,sender_audit=bytes(32))
+                if port.get('link'):port['link'].forward(right.name,port,notice)
+                elif port.get('receive') or port.get('in_transit'):self._enqueue(right.name,notice)
+    def _parse_port_descriptor(self,name,disposition):
+        port=self._port(name) if name not in (0,0xffffffff) else None
+        if (disposition==16 and port is not None and
+                port.get('flags',0)&PORT_TYPE_MASK==EXCEPTION_PORT_TYPE):
+            # XNU marks the receive right immovable. A send right is still
+            # usable, independently of the unsupported exception registration.
+            raise InvalidDescriptorRight('exception-port receive right is immovable')
+        if name==0xffffffff or (port is not None and port['kind']=='dead' and disposition in (17,18,19)):
+            return dict(kind='port',name=name,disposition=PORT_DISPOSITIONS.get(disposition,17),right=None,
+                        dead=True,move_dead=name!=0xffffffff and disposition!=19)
+        right=self._right(name,disposition)
+        return dict(kind='port',name=name,disposition=right.kind if right else 17,right=right)
+    def _copyout_descriptor_port(self,descriptor):
+        return 0xffffffff if descriptor.get('dead') else self._copyout_right(descriptor['right'])
     def _parse(self,args):
         data,options,bits_size,names,voucher_id,descriptors_name,sizes,timeout=args
         bits=bits_size&0xffffffff;size=bits_size>>32
@@ -186,11 +245,19 @@ class IPCKernel(ThreadedMachVM):
         if bits&0x80000000:
             if len(payload)<4:raise ValueError('Malformed complex IPC body')
             count=struct.unpack_from('<I',payload)[0]
-            if count>64:raise ValueError('IPC descriptor count exceeds implementation budget')
-            cursor=4
+            # Expanded inline-port capacity for IconServices surface replies.
+            # Every descriptor occupies at least 12 bytes in the send buffer.
+            if count>(len(payload)-4)//12:raise ValueError('Malformed IPC descriptor count')
+            if count>96:raise ValueError('IPC descriptor count exceeds implementation budget')
+            cursor=4;port_array_count=0;out_of_line_count=0
             for _ in range(count):
                 if len(payload)<cursor+12:raise ValueError('Malformed IPC descriptor')
                 name,padding,pad2,disposition,kind=struct.unpack_from('<IIHBB',payload,cursor)
+                if kind in (1,2):
+                    # Keep the previous cap on descriptors that copy memory or
+                    # reference port arrays, independent of inline port count.
+                    out_of_line_count+=1
+                    if out_of_line_count>64:raise ValueError('IPC OOL descriptor count exceeds implementation budget')
                 if kind==1: # mach_msg_ool_descriptor64_t: address, deallocate:8, copy:8, pad:8, type:8, size. The bytes are copied at send.
                     if len(payload)<cursor+16:raise ValueError('Malformed IPC OOL descriptor')
                     address,deallocate,copy,_,_,length=struct.unpack_from('<QBBBBI',payload,cursor)
@@ -198,20 +265,26 @@ class IPCKernel(ThreadedMachVM):
                     if length>16*1024*1024:raise ValueError(f'IPC OOL descriptor of {length} bytes exceeds the 16 MiB budget')
                     descriptors.append(dict(kind='ool',data=bytes(self.read(address,length)) if length else b'',right=None,deallocate=(address,length) if deallocate and length else None))
                     cursor+=16;continue
-                if kind!=0:raise ValueError(f'IPC descriptor type {kind} (guarded) is not implemented')
-                dead=self._port(name) if name else None
-                if dead is not None and dead['kind']=='dead' and disposition in (17,18,19): # ipc_right_copyin: a dead name copies in as IP_DEAD; the receiver sees MACH_PORT_DEAD
-                    if disposition!=19 and dead.get('urefs',0)>0:
-                        dead['urefs']-=1
-                        if not dead['urefs']:self.remove_port(name,dead)
-                    descriptors.append(dict(kind='port',name=name,disposition=18 if disposition==18 else 17,right=None,dead=True));cursor+=12;continue
-                right=self._right(name,disposition)
-                descriptors.append(dict(kind='port',name=name,disposition=right.kind if right else 17,right=right));cursor+=12
+                if kind==2: # mach_msg_ool_ports_descriptor64_t
+                    if len(payload)<cursor+16:raise ValueError('Malformed IPC port array descriptor')
+                    address,deallocate,copy,disposition,_,entries=struct.unpack_from('<QBBBBI',payload,cursor)
+                    port_array_count+=entries
+                    if port_array_count>16384:raise ValueError('IPC port array count exceeds implementation budget')
+                    if copy not in (0,1) or disposition not in PORT_DISPOSITIONS:
+                        raise ValueError(f'IPC port array copy option {copy} or disposition {disposition} is not implemented')
+                    size=entries*4
+                    names=struct.iter_unpack('<I',self.read(address,size)) if size else ()
+                    ports=[self._parse_port_descriptor(value,disposition) for (value,) in names]
+                    descriptors.append(dict(kind='ool_ports',ports=ports,disposition=PORT_DISPOSITIONS[disposition],
+                                            deallocate=(address,size) if deallocate and size else None))
+                    cursor+=16;continue
+                if kind!=0:raise ValueError(f'IPC descriptor type {kind} is not implemented')
+                descriptors.append(self._parse_port_descriptor(name,disposition));cursor+=12
             payload=payload[cursor:]
         return Message(bits,remote,local,voucher,voucher_id>>32,payload,descriptors,reply,17,self._audit())
     def _wire(self,message,name,options):
-        reply_name=self._copyout_right(message.reply)
-        remote_type=message.reply.kind if message.reply else 0
+        reply_name=0xffffffff if message.dead_reply_kind else self._copyout_right(message.reply)
+        remote_type=message.dead_reply_kind or (message.reply.kind if message.reply else 0)
         body=b''
         if message.bits&0x80000000:
             body=struct.pack('<I',len(message.descriptors))
@@ -224,33 +297,47 @@ class IPCKernel(ThreadedMachVM):
                         self.machine.mem_write(address,data)
                     body+=struct.pack('<QBBBBI',address,0,1,0,1,len(data))
                     continue
-                right=descriptor['right'];copied=0xffffffff if descriptor.get('dead') else self._copyout_right(right)
-                body+=struct.pack('<IIHBB',copied,0,0,right.kind if right else 17,0)
+                if descriptor.get('kind')=='ool_ports':
+                    ports=descriptor['ports'];address=0
+                    if ports:
+                        error,address=self.map_anonymous(0,len(ports)*4,1,0,3)
+                        if error:raise ValueError('OOL port array receive allocation failed')
+                        names=[self._copyout_descriptor_port(port) for port in ports]
+                        self.machine.mem_write(address,struct.pack(f'<{len(names)}I',*names))
+                    body+=struct.pack('<QBBBBI',address,1,1,descriptor['disposition'],2,len(ports))
+                    continue
+                copied=self._copyout_descriptor_port(descriptor)
+                body+=struct.pack('<IIHBB',copied,0,0,descriptor.get('disposition',17),0)
         body+=message.body
         voucher_name=0
         if message.voucher:
             if options&0x800:voucher_name=self._copyout_right(message.voucher)
-            else:self.ports[message.voucher.name]['transit_refs']-=1
+            else:
+                port=self.ports[message.voucher.name]
+                port['transit_refs']-=1;port['send_transit']-=1
         bits=(message.bits&0x80000000)|remote_type|(message.destination_type<<8)|(17<<16 if voucher_name else 0)
         size=24+len(body)
         header=struct.pack('<6I',bits,size,reply_name,name,voucher_name,message.id)
+        return header+body+bytes((-size)&3)+self._trailer(name,options,message.sender_audit)
+    def _trailer(self,name,options,token):
         state=self.ipc_ports[name];seqno=state['seqno'];state['seqno']+=1
         element=(options>>24)&15
         trailer_size={0:8,1:12,2:20,3:52,4:60,7:68,8:68}[element]
-        token=message.sender_audit
         uid,gid=struct.unpack_from('<II',token,4)
         trailer=struct.pack('<III2I',0,trailer_size,seqno,uid,gid)+token+struct.pack('<QII',self.ports[name].get('context',0),0,0) # no MAC filter/label policy configured.
-        return header+body+bytes((-size)&3)+trailer[:trailer_size]
+        return trailer[:trailer_size]
     def _size(self,message,options):
-        size=24+len(message.body)+(4+sum(16 if d.get('kind')=='ool' else 12 for d in message.descriptors) if message.bits&0x80000000 else 0)
+        size=24+len(message.body)+(4+sum(16 if d.get('kind') in ('ool','ool_ports') else 12 for d in message.descriptors) if message.bits&0x80000000 else 0)
         return size,((size+3)&~3)+{0:8,1:12,2:20,3:52,4:60,7:68,8:68}[(options>>24)&15]
     def _take(self,name,capacity,options,receive_aux=None):
         actual=self._ready(name)
         queue=self.ipc_ports[actual]['queue'];message=queue[0];size,needed=self._size(message,options)
         if capacity<needed or (receive_aux and receive_aux[1]<max(8,len(message.auxiliary))):
             if not options&4:
-                if message.reply or message.descriptors or message.voucher:raise ValueError('Discarding oversized IPC with transferred rights is not implemented')
                 queue.popleft();self._space_returned(actual)
+                self._discard_message(message)
+                self.record(dict(kind='mach',action='discard oversized message',message=message.id,port=hex(actual),
+                                 size=size,capacity=capacity,descriptors=len(message.descriptors),reply=bool(message.reply)))
             return RCV_TOO_LARGE,message,size,actual
         taken=queue.popleft();self._space_returned(actual)
         return SUCCESS,taken,size,actual
@@ -261,9 +348,30 @@ class IPCKernel(ThreadedMachVM):
         return min(available,key=lambda p:self.ipc_ports[p]['queue'][0].arrival) if available else None
     def _copyout(self,buffer,name,options,status,message,capacity,receive_aux=None):
         if status==RCV_TOO_LARGE:
-            if options&4 and capacity>=8:
-                if not self.writable_pointer(buffer+4,4):return RCV_INVALID_DATA
-                self.machine.mem_write(buffer+4,struct.pack('<I',self._size(message,options)[0]))
+            if options&4:
+                fields=[(buffer+4,self._size(message,options)[0])] if capacity>=8 else []
+                if options&8 and capacity>=16:fields.append((buffer+12,name))
+                if receive_aux:fields.append((receive_aux[0],len(message.auxiliary)))
+                for address,value in fields:
+                    if not self.writable_pointer(address,4):return RCV_INVALID_DATA
+                    self.machine.mem_write(address,struct.pack('<I',value))
+                return status
+            # XNU mach_msg_receive_error copies out just the header and trailer
+            # after ipc_kmsg_copyout_dest_to_user destroys the payload and rights.
+            if capacity<24 or not self.writable_pointer(buffer,min(capacity,32)):
+                return RCV_INVALID_DATA
+            bits=(message.bits&0x80000000)|(message.destination_type<<8)
+            if message.reply:bits|=message.reply.kind
+            if message.voucher:bits|=message.voucher.kind<<16
+            header=struct.pack('<6I',bits,24,0,name,0,message.id)
+            trailer=self._trailer(name,options,bytes(32))
+            output=(header+trailer)[:capacity]
+            if not self.writable_pointer(buffer,len(output)):return RCV_INVALID_DATA
+            self.machine.mem_write(buffer,output)
+            if receive_aux:
+                address,_=receive_aux
+                if not self.writable_pointer(address,8):return RCV_INVALID_DATA
+                self.machine.mem_write(address,struct.pack('<II',8 if message.auxiliary else 0,0))
             return status
         _,needed=self._size(message,options)
         if not self.writable_pointer(buffer,needed):return RCV_INVALID_DATA
@@ -303,6 +411,20 @@ class IPCKernel(ThreadedMachVM):
             for waiter in list(waiters):
                 if waiter['deadline'] is not None and waiter['deadline']<=now:
                     waiters.remove(waiter);self.wake(waiter['thread'],RCV_TIMED_OUT)
+    def _mark_dead_name(self,port):
+        if port['kind']=='dead':return
+        # This kernel stores local send-once rights alongside send rights.
+        # Both are owned references; conversion must not lose send-once
+        # ownership. Exported/in-transit rights are accounted separately.
+        port['urefs']=min(0xffff,port['urefs']+port.pop('send_once',0))
+        port.update(kind='dead',receive=False,send=False)
+    def _fire_dead_name(self,right,name):
+        # XNU ipc_right_check: a pending dead-name notice owns one user
+        # reference. Account once on conversion, even if its receiver died.
+        # MACH_PORT_UREFS_MAX remains pegged rather than wrapping.
+        port=self.ports[name]
+        if port['urefs']<0xffff:port['urefs']+=1
+        self._fire_request(right,72,name)
     def _fire_request(self,right,number,name):
         """ipc_notify_send_possible, _dead_name or _port_deleted: NDR and the name, on the request's send-once right. A dead notify port drops it, as ipc_notify_should_send."""
         target=self._port(right.name)
@@ -326,7 +448,7 @@ class IPCKernel(ThreadedMachVM):
         if dead:
             # Only a send-possible request is immediate on a dead name; a dead-name request has no options, so it is KERN_INVALID_ARGUMENT.
             if kind!=66 or right is None:return 4
-            self._consume(right);port['urefs']+=1;self._fire_request(right,72,name)
+            self._consume(right);self._fire_dead_name(right,name)
             self.machine.mem_write(previous,struct.pack('<I',0));return 0
         old=port.pop('request',None)
         self.machine.mem_write(previous,struct.pack('<I',self._copyout_right(old['right']) if old else 0))
@@ -410,18 +532,24 @@ class IPCKernel(ThreadedMachVM):
                 if options&0x10 and timeout==0:return SEND_TIMED_OUT
                 # A Mac makes this sender wait for room. Here the message goes in over the limit, noted: nothing is lost or reordered, and only the sender's pace differs.
                 event.update(queueOverLimit=len(state['queue']))
-            message=self._parse(args);message.destination_type=18 if disposition==18 else 17;message.auxiliary=aux_send
-            transfers=[Right(destination,message.destination_type,disposition),message.reply,message.voucher]+[d['right'] for d in message.descriptors]
+            try:message=self._parse(args)
+            except InvalidDescriptorRight:return SEND_INVALID_RIGHT
+            message.destination_type=18 if disposition==18 else 17;message.auxiliary=aux_send
+            port_descriptors=list(_message_ports(message))
+            transfers=[Right(destination,message.destination_type,disposition),message.reply,message.voucher]+[d['right'] for d in port_descriptors]
             for source in (16,17,18):
                 needs=collections.Counter(r.name for r in transfers if r and r.source==source)
                 for name,amount in needs.items():
                     item=self.ports[name];available=int(bool(item.get('receive'))) if source==16 else item['urefs'] if source==17 else item.get('send_once',0)
                     if amount>available:return SEND_INVALID_RIGHT
+            dead_moves=collections.Counter(d['name'] for d in port_descriptors if d.get('move_dead'))
+            if any(amount>self.ports[name]['urefs'] for name,amount in dead_moves.items()):return SEND_INVALID_RIGHT
             self._consume(Right(destination,message.destination_type,disposition),transfer=False)
-            self._consume(message.reply)
-            self._consume(message.voucher)
+            for right in transfers[1:]:self._consume(right)
+            for name,amount in dead_moves.items():
+                dead=self.ports[name];dead['urefs']-=amount
+                if not dead['urefs'] and not dead.get('transit_refs'):self.remove_port(name,dead)
             for descriptor in message.descriptors:
-                self._consume(descriptor['right'])
                 if descriptor.get('deallocate'): # A sent OOL region with deallocate set leaves the sender.
                     self.deallocate(self.SELF,*descriptor['deallocate'])
             for right in transfers:
@@ -460,6 +588,14 @@ class IPCKernel(ThreadedMachVM):
     def _service(self,port,name,message):
         handler=port.get('handler')
         if not callable(handler):raise ValueError('Virtual service has no message handler')
+        # This handler is the receiver. Deliver its descriptor rights just as
+        # _write does for a guest receive; retaining a registered bootstrap port
+        # in transit left it impossible to COPY_SEND in a later lookup reply.
+        for descriptor in message.descriptors:
+            if descriptor.get('kind')=='ool_ports':
+                descriptor['names']=[self._copyout_descriptor_port(port) for port in descriptor.pop('ports')]
+            elif descriptor.get('right') is not None:
+                descriptor['name']=self._copyout_right(descriptor['right'])
         received=dict(bits=(message.reply.kind if message.reply else 0)|(message.destination_type<<8)|(message.bits&0x80000000),
                       remote=message.local,local=name,voucher=message.voucher.name if message.voucher else 0,id=message.id,body=message.body,auxiliary=message.auxiliary,sender_audit=message.sender_audit,
                       descriptors=[{k:v for k,v in d.items() if k!='right'} for d in message.descriptors])
@@ -474,9 +610,14 @@ class IPCKernel(ThreadedMachVM):
                 data=bytes(descriptor['data'])
                 if len(data)>16*1024*1024:raise ValueError('Service OOL reply exceeds16MiB budget')
                 descriptors.append(dict(kind='ool',data=data,right=None));continue
-            right=self._right(descriptor['name'],descriptor['disposition'])
+            disposition=descriptor['disposition']
+            if descriptor['name']==0:
+                if disposition not in PORT_DISPOSITIONS:raise ValueError('Invalid null service-reply port disposition')
+                descriptors.append(dict(kind='port',name=0,disposition=PORT_DISPOSITIONS[disposition],right=None))
+                continue
+            right=self._right(descriptor['name'],disposition)
             self._consume(right)
-            descriptors.append(dict(kind='port',name=descriptor['name'],disposition=right.kind if right else 17,right=right))
+            descriptors.append(dict(kind='port',name=descriptor['name'],disposition=right.kind,right=right))
         destination=message.reply.name;target=self._port(destination)
         if target:target['transit_refs']-=1
         if target is None or target['kind']=='dead':return
@@ -632,6 +773,22 @@ class IPCKernel(ThreadedMachVM):
             task,name,flavor,info,count_pointer=args;name&=0xffffffff;flavor&=0xffffffff
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             if task&0xffffffff!=self.SELF:return self.mach_return(pc,event,16)
+            if flavor==2:
+                if not self.writable_pointer(count_pointer,4):return self.mach_return(pc,event,1)
+                count=struct.unpack('<I',bytes(self.read(count_pointer,4)))[0]
+                if count<10:return self.mach_return(pc,event,5)
+                if name in (0,0xffffffff):return self.mach_return(pc,event,17)
+                port=self._port(name)
+                if port is None:return self.mach_return(pc,event,15)
+                if not port.get('receive') or port['kind']=='portset':return self.mach_return(pc,event,17)
+                if not self.writable_pointer(info,40):return self.mach_return(pc,event,1)
+                state=self.ipc_ports[name]
+                once=port.get('send_once',0)+port.get('transit_refs',0)-port.get('send_transit',0)
+                flags=(2 if port.get('guard') is not None else 0)|(4 if port.get('strict_guard') else 0)
+                values=(bool(port.get('sets')),state['seqno'],port.get('make_send_count',0),state['qlimit'],len(state['queue']),once,
+                        bool(self._has_send(port) or port.get('send_transit',0)),bool(port.get('pdrequest')),bool(port.get('nsrequest')),flags)
+                self.machine.mem_write(info,struct.pack('<10I',*values));self.machine.mem_write(count_pointer,struct.pack('<I',10))
+                return self.mach_return(pc,event,0)
             if flavor!=1:raise ValueError(f'mach_port_get_attributes flavor {flavor} is not implemented; no reply was synthesized')
             if not self.writable_pointer(count_pointer,4) or not self.writable_pointer(info,4):return self.mach_return(pc,event,1)
             count=struct.unpack('<I',bytes(self.read(count_pointer,4)))[0]
@@ -670,10 +827,10 @@ class IPCKernel(ThreadedMachVM):
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             return self.mach_return(pc,event,self.timers.call(number,args))
         if number==-95:
-            # mk_timer_arm_leeway(port, flags, deadline, leeway). Measured on r58: real UpdateCycle (UC::DriverCore::continueProcessing -> LoopTapCFRunLoop::timerArm) passes a timer port, flags 1,
-            # a deadline on the guest clock, leeway 0; argument order from memory of XNU, consistent with those values. Flags and leeway only tune how late the system may fire it, so firing at the deadline is correct.
+            # XNU mk_timer_arm_trap_internal tests MK_TIMER_CRITICAL (bit 0)
+            # and accepts the other flag bits. Leeway permits a later firing,
+            # so the existing deadline scheduler satisfies that allowance.
             args=read_x(self.machine,4)
-            if args[1] not in (0,1):raise ValueError(f'mk_timer_arm_leeway with unread flags {args[1]:#x}')
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             return self.mach_return(pc,event,self.timers.call(-93,[args[0],args[2]]))
         if number in (-43,-70):
@@ -750,7 +907,18 @@ class IPCKernel(ThreadedMachVM):
             references.append((len(payload),os.path.normpath(path).encode()+b'\0'));payload+=bytes(8)
         if common&0x40000000 and options&8:payload+=bytes(4) # Lacking, so zero under PACK_INVAL, and not in the returned set above. Without it: dropped, with no gap (getattrlist_fixupattrs).
         # xnu getvolattrlist's order. Every value is what this view's statfs64 reports: one read-only volume, not APFS and not pretending, mounted at "/".
+        volume_info=os.statvfs(host) if volume&0x008000fc else None
+        volume_block=(volume_info.f_frsize or volume_info.f_bsize) if volume_info else 0
         if volume&1:payload+=struct.pack('<I',0) # ATTR_VOL_FSTYPE: no Darwin filesystem number.
+        if volume&2:payload+=struct.pack('<I',0x4244) # XNU's generic filesystem signature when no native signature exists.
+        if volume&4:payload+=struct.pack('<q',volume_block*volume_info.f_blocks)
+        if volume&8:payload+=struct.pack('<q',volume_block*volume_info.f_bfree)
+        if volume&0x10:payload+=struct.pack('<q',volume_block*volume_info.f_bavail)
+        # XNU packs SPACEUSED here, before MINALLOCATION, rather than in bit order.
+        if volume&0x800000:payload+=struct.pack('<q',volume_block*(volume_info.f_blocks-volume_info.f_bfree))
+        if volume&0x20:payload+=struct.pack('<q',volume_block)
+        if volume&0x40:payload+=struct.pack('<q',volume_block) # Same generic allocation-clump fallback as XNU.
+        if volume&0x80:payload+=struct.pack('<I',volume_info.f_bsize)
         if volume&0x1000:
             references.append((len(payload),b'/\0'));payload+=bytes(8) # ATTR_VOL_MOUNTPOINT
         if volume&0x2000:
@@ -764,9 +932,12 @@ class IPCKernel(ThreadedMachVM):
             # UUID of the virtual view's backing volume, not an APFS identity.
             payload+=uuid.uuid5(uuid.NAMESPACE_OID,f'macrun-view:{os.stat(host).st_dev}:{os.statvfs(host).f_fsid}').bytes
         if volume&0x80000:payload+=struct.pack('<I',0) # ATTR_VOL_MOUNTEXTFLAGS: none.
+        # The virtual mount imposes no per-volume quota or reserved allocation.
+        if volume&0x10000000:payload+=struct.pack('<q',0)
+        if volume&0x20000000:payload+=struct.pack('<q',0)
         if volume&0x40000000:
             # Supported virtual attributes / no native Darwin driver attributes. Must say all this kernel can answer: real CoreServicesInternal filters its whole request table by this, once per process, and real parseAttributeBuffer only marks a file's attributes valid if name, FSID, type, modify, change, access times, owner, group, mode and flags (0x79c0d) came back. Measured, r74: an answer without the last few made real TFSInfo::Initialize give -43 for "/", and real NSLocalSavePanel crash in real FinderKit.
-            payload+=struct.pack('<10I',0xae27de2f,0xc07ef001,4,0x3e2d,0,0,0,0,0,0)
+            payload+=struct.pack('<10I',0xae27de2f,0xf0fef0ff,4,0x3e2d,0,0,0,0,0,0)
         if volume&0x100000:
             references.append((len(payload),b'macrun\0'));payload+=bytes(8) # ATTR_VOL_FSTYPENAME
         if volume&0x200000:payload+=struct.pack('<I',0) # ATTR_VOL_FSSUBTYPE
@@ -800,7 +971,7 @@ class IPCKernel(ThreadedMachVM):
         args=read_x(self.machine,5)
         count,reserved,common,volume,directory,file,fork=struct.unpack('<HHIIIII',bytes(self.read(args[1],24)))
         # reserved is not read: xnu checks only the count, from memory. Real CarbonCore FSMount::_getattrs passes an attrlist it may not have zeroed, r75.
-        if count==5 and not common&~0xee27de2f and not directory&~0x3f and not file&~0x3e2f and not fork&~0x20 and not volume&~0xc07ef001:
+        if count==5 and not common&~0xee27de2f and not directory&~0x3f and not file&~0x3e2f and not fork&~0x20 and not volume&~0xf0fef0ff:
             path=self.c_string(args[0]);event=dict(kind='bsd',number=220,pc=hex(pc),path=path,common=hex(common),volume=hex(volume),directory=hex(directory));self.record(event)
             host=(self.link_at(path) if args[4]&1 else None) or self.host_path(path) # FSOPT_NOFOLLOW: the link itself, as libc's realpath asks.
             if host is None:self.bsd_return(pc,event,0,2);return True
@@ -810,16 +981,19 @@ class IPCKernel(ThreadedMachVM):
             if options&~0x22f:raise ValueError(f'getattrlist options {options:#x} are not implemented')
             # xnu takes a volume request down a separate path (getvolattrlist) whose common attributes differ; only those already derived go there.
             # PACK_INVAL_ATTRS only adds defaults for attributes a volume lacks, and every one accepted here is answered.
-            if volume and (common&~0x8806060e if common!=0x80000200 else 0):raise ValueError(f'getattrlist volume request common={common:#x} options={options:#x} is not implemented')
+            if volume and (common&~0x8806860e if common!=0x80000200 else 0):raise ValueError(f'getattrlist volume request common={common:#x} options={options:#x} is not implemented')
             if options&8 and not common&0x80000000:self.bsd_return(pc,event,0,22);return True # PACK_INVAL requires RETURNED_ATTRS: EINVAL.
             if volume and fork:raise ValueError(f'getattrlist volume request with extended attributes {fork:#x} is not implemented')
             if fork and not options&0x20:self.bsd_return(pc,event,0,22);return True # xnu: extended attributes require FSOPT_ATTR_CMN_EXTENDED.
             # ATTR_CMN_DATA_PROTECT_FLAGS: this view is not APFS and has no protection classes, and xnu answers a filesystem lacking an asked attribute with EINVAL
             # unless the caller takes RETURNED_ATTRS. Real Foundation reads the failure as "no class". A real Mac's APFS would report one.
             if common&0x40000000 and not common&0x80000000:self.bsd_return(pc,event,0,22);return True
-            info=os.lstat(host) if options&1 else os.stat(host)
-            if volume and common&0x200:info=os.stat(self.host_path('/') or host) # INFERENCE: a volume's creation time is its root folder's. First asked by real CoreData, opening a store.
-            payload=self.attribute_payload(path,host,info,common,volume,directory,options,fork=fork,file=file)
+            try:
+                info=os.lstat(host) if options&1 else os.stat(host)
+                if volume and common&0x200:info=os.stat(self.host_path('/') or host) # INFERENCE: a volume's creation time is its root folder's. First asked by real CoreData, opening a store.
+                payload=self.attribute_payload(path,host,info,common,volume,directory,options,fork=fork,file=file)
+            except OSError as error:
+                self.bsd_return(pc,event,0,self.DARWIN_ERRNO.get(error.errno,error.errno));return True
             if isinstance(payload,int):self.bsd_return(pc,event,0,payload);return True
             # xnu: a buffer under 4 bytes is ERANGE; a short one gets what fits, and the length word says so unless FSOPT_REPORT_FULLSIZE.
             needed=4+len(payload);fit=min(args[3],needed);error=0
@@ -830,6 +1004,13 @@ class IPCKernel(ThreadedMachVM):
             self.bsd_return(pc,event,0,error);return True
         return False
     def bsd_trap(self,number,pc):
+        engine=self.__dict__.get('exceptions')
+        if engine is not None and engine.software_signal(number,pc):return
+        if number in (93,407):
+            from arm64_select import call
+            args=read_x(self.machine,8);event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args],thread=self.current.ident)
+            self.record(event)
+            return call(self,args,pc,event)
         if number==410: # __sigsuspend_nocancel(mask): waits for a signal. No signal is ever delivered in this guest, so the thread stays parked: how a real XPC service's main thread ends xpc_main, its work done on other threads.
             event=dict(kind='bsd',number=number,pc=hex(pc));self.record(event);self.active_event=event
             self.block(pc,dict(on='sigsuspend'))
@@ -865,21 +1046,6 @@ class IPCKernel(ThreadedMachVM):
                 unique=(self.main_uuid() if pid==self.guest_pid else bytes(16))+struct.pack('<QQiiQQ',pid,parent,1,1,0,0)
                 data={3:bsd,13:struct.pack('<IIII16s8I',pid,parent,group,status,name[:15],0,*ids,0),17:unique,18:bsd+unique,20:bytes(40)}[flavor]
                 self.machine.mem_write(args[4],data);return self.bsd_return(pc,event,needed,0)
-            if args[0]==1 and args[1]==6: # PROC_INFO_CALL_LISTPIDS, PROC_PPID_ONLY (proc_listchildpids): the run's tasks whose parent is the pid asked about.
-                from arm64_codesign import executable_of
-                event=dict(kind='bsd',number=number,pc=hex(pc),call=1,list=6,parent=args[2]);self.record(event);found=[]
-                for entry in os.listdir(os.environ['LUMENWING_PROC_REGISTRY']) if os.environ.get('LUMENWING_PROC_REGISTRY') else ():
-                    if not entry.isdigit():continue
-                    try:
-                        with open(f'/proc/{entry}/stat') as stream:parent=int(stream.read().rsplit(')',1)[1].split()[1])
-                    except OSError:continue
-                    if parent==args[2]&0xffffffff:found.append(int(entry))
-                data=struct.pack(f'<{len(found)}i',*found)
-                if args[4]:
-                    data=data[:args[5]&~3]
-                    if data and not self.writable_pointer(args[4],len(data)):return self.bsd_return(pc,event,0,14)
-                    if data:self.machine.mem_write(args[4],data)
-                return self.bsd_return(pc,event,len(data),0)
             if args[0]==2 and args[2] in (2,3): # PROC_PIDTBSDINFO, and PROC_PIDTASKALLINFO, which is that then proc_taskinfo; this virtual task only.
                 needed=136 if args[2]==3 else 232
                 event=dict(kind='bsd',number=number,pc=hex(pc),call=2,pid=args[1],flavor=args[2]);self.record(event)
@@ -1042,6 +1208,11 @@ class IPCKernel(ThreadedMachVM):
         if remaining>0:time.sleep(min(remaining,60_000_000_000)/1e9)
         self.timers.expire()
     def remove_port(self,name,port):
+        # Match _port()'s normalization when a receive-only name is destroyed
+        # before any queue operation: its allocation placeholder is not a
+        # user send reference. Notification credits are added after this.
+        if port.get('receive') and not port.get('send') and name not in self.ipc_ports:
+            port['urefs']=0
         if port.get('server_held'):
             # A port a built-in server owns (its memory objects) shares the guest's name space, so the client's last send right going away
             # used to delete the server's own object; measured 2026-11-29: the next client was handed a dead name. Only the send right goes.
@@ -1067,7 +1238,8 @@ class IPCKernel(ThreadedMachVM):
         # xnu ipc_right_delta: a receive right dying under a send right leaves a dead name, and ipc_port_dnnotify says dead name; an entry going away says port deleted.
         request=port.pop('request',None)
         if request:
-            self._fire_request(request['right'],72 if port.get('receive') and port.get('send') and port['urefs'] else 65,name)
+            if port.get('receive') and ((port.get('send') and port['urefs']) or port.get('send_once',0)):self._fire_dead_name(request['right'],name)
+            else:self._fire_request(request['right'],65,name)
         state=self.ipc_ports.get(name)
         if port['kind']=='portset':
             for member in port['members']:
@@ -1075,19 +1247,35 @@ class IPCKernel(ThreadedMachVM):
             if state:
                 while state['waiters']:self.wake(state['waiters'].popleft()['thread'],RCV_PORT_DIED)
             return super().remove_port(name,port)
+        discarded=()
         if state and port.get('receive'):
-            if any(m.reply or m.descriptors or m.voucher for m in state['queue']):raise ValueError('Destroying a port with in-transit IPC rights is not implemented')
             while state['waiters']:self.wake(state['waiters'].popleft()['thread'],RCV_PORT_DIED)
-            state['queue'].clear()
+            discarded=state['queue'];state['queue']=collections.deque()
             for psname in list(port.get('sets',())):
                 if psname in self.ports:self.ports[psname]['members'].discard(name)
             port['sets']=set()
-            if port.get('send') and port['urefs']:
-                port.update(kind='dead',receive=False,send=False);return
-        return super().remove_port(name,port)
+        if port.get('receive') and ((port.get('send') and port['urefs']) or port.get('send_once',0) or port.get('transit_refs',0)):
+            # Receive-right destruction conserves outstanding rights even
+            # when the queue has never been materialized by _port().
+            self._mark_dead_name(port)
+            for message in discarded:self._discard_message(message)
+            return
+        result=super().remove_port(name,port)
+        for message in discarded:self._discard_message(message)
+        return result
     def port_mod_refs(self,task,name,right,delta):
         if task!=self.SELF:return 16
         port=self.ports.get(name)
+        if port and port['kind']=='guest' and right==2:
+            # ipc_right_delta: a send-once right may be inspected (delta 0)
+            # or destroyed (-1), but cannot acquire additional user refs.
+            if not port.get('send_once',0):return 17
+            signed=delta-(1<<32) if delta&(1<<31) else delta
+            if signed==0:return 0
+            if signed!=-1:return 18
+            self._consume(Right(name,18,18))
+            self._discard_message(Message(0,0,0,0,0,b'',reply=Right(name,18,18)))
+            return 0
         if port and port['kind']=='portset':
             if right!=3:return 17
             signed=delta-(1<<32) if delta&(1<<31) else delta
@@ -1099,7 +1287,7 @@ class IPCKernel(ThreadedMachVM):
             signed=delta-(1<<32) if delta&(1<<31) else delta
             if port['urefs']+signed<0:return 18
             port['urefs']+=signed
-            if not port['urefs']:super().remove_port(name,port)
+            if not port['urefs'] and not port.get('transit_refs',0):super().remove_port(name,port)
             return 0
         if port and port['kind']=='guest' and right==0:
             self._port(name)
@@ -1114,6 +1302,12 @@ class IPCKernel(ThreadedMachVM):
         return super().port_mod_refs(task,name,right,delta)
     def port_deallocate(self,task,name):
         port=self.ports.get(name)
+        if task==self.SELF and port and port['kind']=='dead':return self.port_mod_refs(task,name,4,0xffffffff)
+        if task==self.SELF and port and port['kind']=='guest' and not self._has_send(port) and port.get('send_once',0):
+            # ipc_right_dealloc sends MACH_NOTIFY_SEND_ONCE for an unused
+            # reply right. The ordinary send-right path would return 17 and
+            # leave both the reply right and its waiting client stranded.
+            return self.port_mod_refs(task,name,2,0xffffffff)
         if task==self.SELF and port and port['kind']=='guest':return self.port_mod_refs(task,name,0,0xffffffff)
         return super().port_deallocate(task,name)
     def kernel_rpc(self,port,name,message,bits,body):
@@ -1125,6 +1319,54 @@ class IPCKernel(ThreadedMachVM):
             arm64_scout.note(self,'kernel rpc',f'{message} to a {port["kind"]} port: {arm64_scout.described(error)}',f'MIG {arm64_scout.MIG_BAD_ID}')
             return False,bytes((0,0,0,0,1,0,0,0))+struct.pack('<i',arm64_scout.MIG_BAD_ID)
     def _kernel_rpc(self,port,name,message,bits,body):
+        engine=self.__dict__.get('exceptions')
+        if engine is not None:
+            reply=engine.rpc(port,name,message,bits,body)
+            if reply is not None:return reply
+        if port['kind'] in ('task','task_name') and message==3405 and len(body)==16 and struct.unpack_from('<I',body,8)[0]==22:
+            # TASK_VM_INFO needs resident/compressed/footprint ledgers which
+            # this kernel does not keep. Refuse that data explicitly, with
+            # XNU's short-count validation for the oldest 36-word revision.
+            count=struct.unpack_from('<I',body,12)[0];ndr=bytes((0,0,0,0,1,0,0,0))
+            return False,ndr+struct.pack('<i',4 if count<36 else 46)
+        if port['kind']=='thread' and message==3613:
+            # There is no Mach exception-delivery engine in this runtime.
+            # Refuse installing a handler explicitly rather than registering
+            # one which would never receive exceptions. Clearing the absent
+            # per-thread table is a real no-op.
+            if (len(body)!=36 or struct.unpack_from('<I',body)[0]!=1 or
+                    body[14]!=19 or body[15]!=0):raise ValueError('Malformed thread_set_exception_ports request')
+            ndr=bytes((0,0,0,0,1,0,0,0));handler=struct.unpack_from('<I',body,4)[0];mask=struct.unpack_from('<I',body,24)[0]
+            thread=next((t for t in self.threads.values() if t.port==name),None)
+            if thread is None or mask&~0x3ffe:return False,ndr+struct.pack('<i',4)
+            if thread.state=='exited':return False,ndr+struct.pack('<i',5)
+            return False,ndr+struct.pack('<i',46 if handler else 0)
+        if port['kind']=='thread' and message==3614:
+            # thread_get_exception_ports, ipc_tt.c: a live thread whose
+            # exception-action table has never been installed returns zero
+            # handlers. Setting/swapping handlers is still unsupported.
+            if len(body)!=12:raise ValueError('Malformed thread_get_exception_ports request')
+            ndr=bytes((0,0,0,0,1,0,0,0));mask=struct.unpack_from('<I',body,8)[0]
+            thread=next((t for t in self.threads.values() if t.port==name),None)
+            if thread is None or mask&~0x3ffe:return False,ndr+struct.pack('<i',4)
+            if thread.state=='exited':return False,ndr+struct.pack('<i',5)
+            if getattr(thread,'exception_actions',None) is not None:raise ValueError('Reading installed thread exception actions is not implemented')
+            # MIG's handler array is fixed at 32 descriptors even when the
+            # SameCount scalar arrays are empty. The native client validates
+            # all descriptor types before reading masksCnt.
+            null_port=struct.pack('<IIHBB',0,0,0,17,0)
+            return True,struct.pack('<I',32)+null_port*32+ndr+struct.pack('<I',0)
+        if port['kind'] in ('task','task_name') and message==3405 and len(body)==16 and struct.unpack_from('<I',body,8)[0] in (3,18):
+            # TASK_BASIC_INFO_64_2 (task_info.h): ten words, including the task's
+            # resident-memory ledger and terminated-thread user/system times.
+            # This kernel does not maintain those ledgers. Return an explicit
+            # KERN_NOT_SUPPORTED instead of claiming mapped bytes are resident
+            # or inventing CPU times. TASK_THREAD_TIMES_INFO (3, four words)
+            # needs per-thread user/system accounting, also absent. XNU permits
+            # task_info on a name port.
+            ndr=bytes((0,0,0,0,1,0,0,0));flavor,count=struct.unpack_from('<II',body,8)
+            if count<(4 if flavor==3 else 10):return False,ndr+struct.pack('<i',4)
+            return False,ndr+struct.pack('<i',46)
         if port['kind']=='task' and message==4817:
             from arm64_memory_entry import make_entry
             return make_entry(self,bits,body)
@@ -1186,8 +1428,15 @@ class IPCKernel(ThreadedMachVM):
                             host,start=self.hosts[base];obj=dict(obj,region=host,region_shift=start+obj['shared_address']-base);break
                     else:raise ValueError(f"Shared memory entry at {obj['shared_address']:#x} is not over host memory this kernel owns")
                 requested,size,mask,flags,offset,copy,current,maximum,inheritance=struct.unpack_from('<QQQiQiiii',body,24)
-                ndr=bytes((0,0,0,0,1,0,0,0));span=(size+self.PAGE-1)&~(self.PAGE-1)
-                if not size or offset&(self.PAGE-1) or offset+span>obj['size'] or inheritance not in (0,1,2):return False,ndr+struct.pack('<i',4)
+                ndr=bytes((0,0,0,0,1,0,0,0));page_mask=self.PAGE-1
+                return_data_address=bool(flags&0x100000)
+                if not return_data_address and offset&page_mask:return False,ndr+struct.pack('<i',4)
+                # vm_map_enter_mem_object adds the named entry's data offset
+                # before choosing the backing pages and the returned address.
+                data_offset=(offset+obj.get('data_offset',0))&page_mask if return_data_address else 0
+                offset=(offset+obj.get('data_offset',0))&~page_mask if return_data_address else offset
+                span=(size+data_offset+page_mask)&~page_mask
+                if not size or offset+span>obj['size'] or inheritance not in (0,1,2):return False,ndr+struct.pack('<i',4)
                 if 'snapshot' in obj and (offset or span!=obj['size']):return False,ndr+struct.pack('<i',4) # A copied named entry maps whole.
                 if (current|maximum)&~0x47:return False,ndr+struct.pack('<i',4)
                 # vm_map_enter_mem_object: IS_MASK requests the intersection
@@ -1196,12 +1445,6 @@ class IPCKernel(ThreadedMachVM):
                 if maximum&0x40:maximum=(maximum&7)&obj['protection']
                 if (current|maximum)&~obj['protection']:return False,ndr+struct.pack('<i',17) # KERN_INVALID_RIGHT, named-entry permission mismatch.
                 if current&~maximum:return False,ndr+struct.pack('<i',2)
-                # xnu mach/vm_statistics.h: RETURN_DATA_ADDR returns the target
-                # data rather than page base. They coincide for aligned entries.
-                # Source: apple-oss-distributions/xnu, osfmk/mach/vm_statistics.h.
-                return_data_address=bool(flags&0x100000)
-                if return_data_address and obj.get('data_offset',0):
-                    raise ValueError('Memory-object RETURN_DATA_ADDR with a nonzero data-offset is not implemented')
                 if flags&~(self.VM_MAP_FLAGS|0x100000):raise ValueError(f'Unsupported memory-object map flags {flags:#x}')
                 source=None if 'snapshot' in obj else obj['region']
                 shift=obj.get('region_shift',0)+offset;alias_installed=False
@@ -1210,7 +1453,7 @@ class IPCKernel(ThreadedMachVM):
                 # private copy or a failed map releases the reservation.
                 if source is not None:source.retain(shift,span)
                 try:
-                    error,address=self.map_anonymous(requested,size,flags&~0x100000,mask,current,maximum)
+                    error,address=self.map_anonymous(requested,span,flags&~0x100000,mask,current,maximum)
                     if error:return False,ndr+struct.pack('<i',error)
                     if 'snapshot' in obj:
                         self.machine.mem_write(address,obj['snapshot'][offset:offset+span])
@@ -1225,8 +1468,10 @@ class IPCKernel(ThreadedMachVM):
                         provisional.release(provisional_shift,span)
                 finally:
                     if source is not None and not alias_installed:source.release(shift,span)
-                self.record(dict(kind='memory_object',action='map',name=hex(object_name),address=hex(address),bytes=size,copy=bool(copy),role=obj.get('role'),returnDataAddress=return_data_address))
-                return False,ndr+struct.pack('<iQ',0,address)
+                data_address=address+data_offset
+                self.record(dict(kind='memory_object',action='map',name=hex(object_name),address=hex(data_address),bytes=size,copy=bool(copy),
+                                 role=obj.get('role'),returnDataAddress=return_data_address,mappingBase=hex(address),dataOffset=data_offset))
+                return False,ndr+struct.pack('<iQ',0,data_address)
         if port['kind']=='task' and message==3218: # mach_port_set_attributes(task,name,flavor,info[],count), xnu osfmk/ipc/mach_port.c
             if len(body)<20:raise ValueError('Malformed mach_port_set_attributes request')
             target,flavor,count=struct.unpack_from('<IiI',body,8)
@@ -1234,6 +1479,11 @@ class IPCKernel(ThreadedMachVM):
             ndr=bytes((0,0,0,0,1,0,0,0));item=self.ports.get(target)
             # Both flavors below: invalid name KERN_INVALID_RIGHT(17); ipc_port_translate_receive: no entry 15, no receive 17.
             translate=17 if target in (0,0xffffffff) else 15 if item is None else 17 if not item.get('receive') or item['kind']=='portset' else 0
+            if flavor==4:
+                # Current XNU mach_port.c MACH_PORT_DNREQUESTS_SIZE only
+                # checks count and translates the receive right. The old
+                # request-table preallocation argument is no longer used.
+                return False,ndr+struct.pack('<i',5 if count<1 else translate)
             if flavor==1: # MACH_PORT_LIMITS_INFO: count<1 KERN_FAILURE(5); qlimit>MACH_PORT_QLIMIT_MAX(1024) KERN_INVALID_VALUE(18).
                 if count<1:return False,ndr+struct.pack('<i',5)
                 qlimit=struct.unpack_from('<I',body,20)[0];error=18 if qlimit>1024 else translate
@@ -1334,3 +1584,6 @@ class IPCKernel(ThreadedMachVM):
             return False,ndr+struct.pack('<iI',0,8)+token
         if port['kind']=='voucher':return self.vouchers.rpc(port,message,body)
         return super().kernel_rpc(port,name,message,bits,body)
+
+import arm64_port_lifetime_audit as _port_audit
+_port_audit.install_kernel(IPCKernel)

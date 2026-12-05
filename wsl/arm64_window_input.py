@@ -157,11 +157,24 @@ def dump_threads(kernel, folder):
     out = []
     try:
         import arm64_progress
-        loader = getattr(getattr(kernel, 'bridge', None), 'loader', None) or getattr(kernel, 'loader', None)
+        bridge = getattr(kernel, 'bridge', None) or getattr(getattr(kernel, 'read', None), '__self__', None)
+        loader = getattr(bridge, 'loader', None) or getattr(kernel, 'loader', None)
         if loader is None:  # The kernel holds no link to it; found once, only for names.
             import gc, arm64_dyld
             loader = next((item for item in gc.get_objects() if isinstance(item, arm64_dyld.Loader)), None)
-        try: symbols = arm64_progress.Symbols(loader) if loader is not None else None
+        try:
+            symbols = getattr(kernel, 'thread_dump_symbols', None)
+            if loader is None:
+                symbols = None
+            elif symbols is None or symbols.loader is not loader:
+                symbols = kernel.thread_dump_symbols = arm64_progress.Symbols(loader)
+            if symbols is not None:
+                images = tuple(id(image) for image in loader.images)
+                if getattr(kernel, 'thread_dump_images', None) != images:
+                    symbols.count = -1
+                    symbols.names.clear()
+                    symbols.tables = {key: table for key, table in symbols.tables.items() if key in images}
+                    kernel.thread_dump_images = images
         except Exception: symbols = None  # names are a convenience; the threads are what the dump is for
         def name(address, lookup=symbols.name if symbols is not None else None):
             # A frame that cannot be named is still a frame: measured 2026-11-30 in a child task, a lookup raised "operation forbidden on
@@ -187,12 +200,18 @@ def dump_threads(kernel, folder):
                     break
                 fp = parent
             out.append(dict(thread.describe(), frames=frames))
-        (pathlib.Path(folder).parent / 'threads-dump.json').write_text(_json.dumps(out, default=str))
+        target = pathlib.Path(folder).parent / 'threads-dump.json'
+        temporary = target.with_suffix('.tmp')
+        temporary.write_text(_json.dumps(out, default=str))
+        temporary.replace(target)
         server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
         windows = {ident: {key: (value if isinstance(value, (int, float, str, bool, type(None), tuple, list)) else (dict(value) if isinstance(value, dict) else repr(value)[:200])) for key, value in window.items() if not isinstance(value, (bytes, bytearray, memoryview))} for ident, window in (server.windows.items() if server is not None else ())}
         (pathlib.Path(folder).parent / 'windows-dump.json').write_text(_json.dumps(windows, default=lambda value: repr(value)[:200]))
     except Exception as problem:
-        (pathlib.Path(folder).parent / 'threads-dump.json').write_text(_json.dumps(dict(error=repr(problem), partial=out), default=str))
+        target = pathlib.Path(folder).parent / 'threads-dump.json'
+        temporary = target.with_suffix('.tmp')
+        temporary.write_text(_json.dumps(dict(error=repr(problem), partial=out), default=str))
+        temporary.replace(target)
 
 
 def _handle_requests_fast(kernel, folder, watcher):

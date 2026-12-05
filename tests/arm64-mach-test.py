@@ -4,6 +4,39 @@ from pathlib import Path
 spec=importlib.util.spec_from_file_location('experiment',Path(__file__).resolve().parents[1]/'wsl/arm64-experiment.py')
 runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
 class MachTests(unittest.TestCase):
+    def test_mincore_residency_holes_and_full_large_vector(self):
+        from arm64_mach import MachVM
+        from types import SimpleNamespace
+        from unicorn import arm64_const as regs
+        page=MachVM.PAGE;count=65537;address=0x10000;vector=0x100000000
+        arguments=(address,count*page,vector,0,0,0,0,0)
+        writes=[];finished=[]
+        kernel=SimpleNamespace(PAGE=page,files={},record=lambda event:None,
+            machine=SimpleNamespace(reg_read=lambda r:arguments[r-regs.UC_ARM64_REG_X0],
+                                    mem_write=lambda a,b:writes.append((a,bytes(b)))),
+            file_call=lambda *a:None,writable_pointer=lambda a,n:True,
+            _overlapping_regions=lambda a,b:iter((x for x in [(address,address+page-1,3),
+                (address+2*page,address+count*page-1,3)] if x[0]<b and x[1]>=a)),
+            bsd_finish=lambda pc,value,failed:finished.append((value,failed)))
+        MachVM.bsd_trap(kernel,78,0)
+        self.assertEqual(finished.pop(),(0,False))
+        self.assertEqual([len(b) for a,b in writes],[65536,1])
+        data=b''.join(b for a,b in writes)
+        self.assertEqual(data,b'\x01\x00'+b'\x01'*(count-2))
+        self.assertEqual(writes[-1][0],vector+65536)
+        writes.clear();arguments=(address,0,0,0,0,0,0,0)
+        kernel.writable_pointer=lambda a,n:False
+        MachVM.bsd_trap(kernel,78,0)
+        self.assertEqual(finished.pop(),(0,False));self.assertFalse(writes)
+        arguments=(address,page,0,0,0,0,0,0)
+        MachVM.bsd_trap(kernel,78,0)
+        self.assertEqual(finished.pop(),(14,True));self.assertFalse(writes)
+        kernel.writable_pointer=lambda a,n:a==vector
+        arguments=(address+1,page,vector,0,0,0,0,0)
+        MachVM.bsd_trap(kernel,78,0)
+        self.assertEqual(finished.pop(),(0,False))
+        self.assertEqual(writes.pop(),(vector,b'\x01\x00'))
+
     def test_large_regular_read_copies_in_bounded_chunks_and_keeps_pread_position(self):
         from arm64_mach import MachVM
         from io import BytesIO
@@ -123,7 +156,8 @@ ret''')
             defines=''.join(f'#define N{name} {cache.lookup("/usr/lib/libSystem.B.dylib",name):#x}ULL\n' for name in symbols)
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);file=root/'main.c';binary=root/'main';file.write_text(defines+source)
-            subprocess.run(['clang-15','-target','arm64-apple-macos11','-nostdlib','-fuse-ld=lld','-O1','-fno-stack-protector','-Wl,-e,_main',str(file),'-o',str(binary)],check=True,capture_output=True,text=True)
+            try:subprocess.run(['clang-15','-target','arm64-apple-macos11','-nostdlib','-fuse-ld=lld','-O1','-fno-stack-protector','-Wl,-e,_main',str(file),'-o',str(binary)],check=True,capture_output=True,text=True)
+            except subprocess.CalledProcessError as error:raise AssertionError(f'Native fixture compilation failed: {error.stderr}') from error
             return runtime.run_image(binary,library_root=root,host_bridge=True,shared_cache=str(path),unsigned_pac=True,instructions=5000000,timeout_us=30000000,memory_mb=64,guest_heap_mb=4,**kwargs)
     def test_startup_runs_real_libc_initialization_first(self):
         result=self.native_guest('int main(void){return 42;}')
@@ -209,7 +243,7 @@ int main(void){
                              ('sys(266,(long)"x",0x200,0,0,0,0,&failed)',"shm_open creating 'x'"),
                              ('sys(97,2,1,0,0,0,0,&failed)','socket domain=2 type=1'),
                              ('sys(169,0,99,0,0,0,0,&failed)','csops operation=99'),
-                             ('sys(336,2,1,17,0,0,0,&failed)','proc_info call=2 pid=1 flavor=17')):
+                             ('sys(336,2,1,32767,0,0,0,&failed)','proc_info call=2 pid=1 flavor=32767')):
             with self.subTest(body=body):
                 with self.assertRaisesRegex(runtime.ExecutionBlocked,message):
                     self.native_guest(self.RAW_SYSCALL+'int main(void){int failed=0;'+body+';return 42;}')
@@ -229,6 +263,409 @@ int main(void){
         self.assertEqual(result['exitCode'],42)
         with self.assertRaisesRegex(runtime.ExecutionBlocked,r'sysctl \[6, 9999\] is not implemented; no value was synthesized'):
             self.native_guest(self.RAW_SYSCALL+'int main(void){int failed=0,mib[2]={6,9999};long length=8,value;sys(202,(long)mib,2,(long)&value,(long)&length,0,0,&failed);return 42;}')
+    def test_native_sysctl_procname_stores_name_truncates_reads_and_bounds_writes(self):
+        result=self.native_guest(r'''
+int main(void){
+    int mib[2]={1,62};char name[64]={0};unsigned long length=sizeof(name);
+    int(*query)(int*,unsigned,void*,unsigned long*,const void*,unsigned long)=(void*)N_sysctl;
+    if(query(mib,2,name,&length,0,0)||length!=5||name[0]!='m'||name[4])return 90;
+    char replacement[32];for(int i=0;i<32;i++)replacement[i]='a'+i%26;
+    if(query(mib,2,0,0,replacement,32))return 91;
+    length=sizeof(name);if(query(mib,2,name,&length,0,0)||length!=33||name[32])return 92;
+    for(int i=0;i<32;i++)if(name[i]!=replacement[i])return 93;
+    length=3;name[0]=name[1]=name[2]=0;
+    if(query(mib,2,name,&length,0,0)||length!=3||name[0]!='a'||name[1]!='b'||name[2])return 94;
+    char invalid[33]={0};
+    if(query(mib,2,0,0,invalid,33)!=-1)return 95;
+    length=sizeof(name);
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("kern.procname",name,&length,0,0)||length!=33||name[0]!='a'||name[31]!=replacement[31])return 96;
+    return 42;
+}''',['_sysctl','_sysctlbyname'])
+        self.assertEqual(result['exitCode'],42,[e for e in result.get('machTraps',[]) if e.get('number')==202][-8:])
+        oversized=[e for e in result['machTraps'] if e.get('number')==202 and e.get('arguments',[None]*6)[5]=='0x21']
+        self.assertEqual([e['returnValue'] for e in oversized],[22])
+
+    def test_native_sysctl_osenvironment_without_device_tree_has_no_data(self):
+        result=self.native_guest(r'''
+int main(void){
+    unsigned char data[16];for(int i=0;i<16;i++)data[i]=0xa5;
+    unsigned long length=sizeof(data);
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("hw.osenvironment",data,&length,0,0)!=-1||length!=16)return 90;
+    for(int i=0;i<16;i++)if(data[i]!=0xa5)return 91;
+    return 42;
+}''',['_sysctlbyname'])
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+        calls=[e for e in result['machTraps'] if e.get('number')==202]
+        self.assertEqual(calls[-1]['returnValue'],22)
+
+    def test_native_sysctl_minimalboot_matches_the_empty_boot_arguments(self):
+        result=self.native_guest(r'''
+int main(void){
+    int value=-1;unsigned long length=sizeof(value);
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("kern.minimalboot",&value,&length,0,0)||length!=4||value)return 90;
+    value=-1;length=sizeof(value);
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("kern.darkboot",&value,&length,0,0)||length!=4||value)return 92;
+    char args[8]={1};length=sizeof(args);
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("kern.bootargs",args,&length,0,0)||length!=1||args[0])return 91;
+    return 42;
+}''',['_sysctlbyname'])
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_getifaddrs_reports_the_guests_empty_interface_list(self):
+        result=self.native_guest(r'''
+int main(void){
+    void *list=(void*)1;
+    if(((int(*)(void**))N_getifaddrs)(&list)||list)return 90;
+    ((void(*)(void*))N_freeifaddrs)(list);
+    return 42;
+}''',['_getifaddrs','_freeifaddrs'])
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_renameatx_without_flags_moves_the_real_file(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home:
+            directory=Path(home)/'private/tmp';directory.mkdir(parents=True)
+            (directory/'before').write_bytes(b'actual rename payload')
+            with patch.dict(os.environ,{'LUMENWING_WRITABLE_ROOT':home,'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                result=self.native_guest(r'''
+int main(void){
+    return ((int(*)(int,const char*,int,const char*,unsigned))N_renameatx_np)(-2,"/private/tmp/before",-2,"/private/tmp/after",0)?90:42;
+}''',['_renameatx_np'])
+            self.assertEqual(result['exitCode'],42,result.get('error'))
+            self.assertFalse((directory/'before').exists())
+            self.assertEqual((directory/'after').read_bytes(),b'actual rename payload')
+
+    def test_native_developer_mode_query_has_no_absent_policy_data(self):
+        result=self.native_guest(r'''
+int main(void){
+    int value=55;unsigned long length=4;
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("security.mac.amfi.developer_mode_status",&value,&length,0,0)!=-1||value!=55)return 90;
+    return 42;
+}''',['_sysctlbyname'])
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+        self.assertEqual([e['returnValue'] for e in result['machTraps'] if e.get('number')==202][-1],2)
+
+    def test_native_atm_diagnostic_request_requires_its_real_entitlement(self):
+        result=self.native_guest(r'''
+int main(void){
+    unsigned host=((unsigned(*)(void))N_mach_host_self)();
+    return ((int(*)(unsigned,unsigned))N_host_set_atm_diagnostic_flag)(host,1)==8?42:90;
+}''',['_mach_host_self','_host_set_atm_diagnostic_flag'])
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_fileset_uuid_query_without_a_kernel_collection(self):
+        result=self.native_guest(r'''
+int main(void){
+    const char* names[]={"kern.filesetuuid","kern.kernelcacheuuid","kern.systemfilesetuuid","kern.auxiliaryfilesetuuid"};
+    for(int n=0;n<4;n++){
+        unsigned char value[64];for(int i=0;i<64;i++)value[i]=55;
+        unsigned long length=sizeof value;
+        if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)(names[n],value,&length,0,0)!=-1)return 90;
+        if(*((int*(*)(void))N___error)()!=2||length!=sizeof value)return 91;
+        for(int i=0;i<64;i++)if(value[i]!=55)return 92;
+    }
+    return 42;
+}''',['_sysctlbyname','___error'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_kernel_uuid_is_empty_without_a_macho_kernel(self):
+        result=self.native_guest(r'''
+int main(void){
+    char value[37];for(int i=0;i<37;i++)value[i]=55;
+    unsigned long length=sizeof value;
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("kern.uuid",value,&length,0,0)||length!=1||value[0])return 90;
+    for(int i=1;i<37;i++)if(value[i]!=55)return 91;
+    return 42;
+}''',['_sysctlbyname'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_optional_kernel_facilities_report_their_absence(self):
+        result=self.native_guest(r'''
+int main(void){
+    int pid=((int(*)(void))N_getpid)();
+    if(((int(*)(unsigned,int,unsigned,void*,unsigned long))N_memorystatus_control)(14,pid,1,0,0)!=-1||*((int*(*)(void))N___error)()!=78)return 90;
+    int value=55;unsigned long length=sizeof value;
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("hw.jetsam_properties_product_type",&value,&length,0,0)!=-1||*((int*(*)(void))N___error)()!=2||value!=55)return 91;
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("security.mac.platform_exec_logging",&value,&length,0,0)||value||length!=4)return 92;
+    return 42;
+}''',['_memorystatus_control','_sysctlbyname','___error','_getpid'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_unsupported_process_metrics_preserve_the_callers_buffer(self):
+        result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;long pid=((int(*)(void))N_getpid)();
+    if(sys(336,8,pid+1,3,0,0,0,&failed)!=45||!failed)return 90;
+    unsigned char value[512];for(int i=0;i<512;i++)value[i]=55;
+    if(((int(*)(int,int,void*))N_proc_pid_rusage)(pid,6,value)!=-1||*((int*(*)(void))N___error)()!=22)return 91;
+    for(int i=0;i<512;i++)if(value[i]!=55)return 92;
+    int enable=1;unsigned long length=4;
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("security.mac.platform_exec_logging",0,0,&enable,4)!=-1||*((int*(*)(void))N___error)()!=45)return 93;
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("security.mac.platform_exec_logging",&enable,&length,0,0)||enable)return 94;
+    return 42;
+}''',['_getpid','_proc_pid_rusage','_sysctlbyname','___error'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_thread_cpu_limit_reports_the_absent_blocking_ledger(self):
+        result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;
+    if(sys(446,-1,3,0x1e5a,0,0,0,&failed)!=45||!failed)return 90;
+    if(sys(446,-1,3,0x1e00,0,0,0,&failed)!=22||!failed)return 91;
+    if(sys(446,-1,3,0x1e64,0,0,0,&failed)!=22||!failed)return 92;
+    return 42;
+}''',native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_absent_pressure_monitor_and_readonly_exclusive_create(self):
+        result=self.native_guest(r'''
+int main(void){
+    int value=55;unsigned long size=4;
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("kern.memorystatus_vm_pressure_level",&value,&size,0,0)!=-1||*((int*(*)(void))N___error)()!=2||value!=55||size!=4)return 90;
+    if(((int(*)(const char*,int,int))N_open)("/private/var/MobileSoftwareUpdate/readonly-fixture",0xa02,0600)!=-1||*((int*(*)(void))N___error)()!=30)return 91;
+    return 42;
+}''',['_sysctlbyname','___error','_open'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_kext_request_reports_the_absent_extension_manager(self):
+        result=self.native_guest(r'''
+int main(void){
+    unsigned host=((unsigned(*)(void))N_mach_host_self)();
+    const char request[]="<dict><key>Predicate</key><string>Get Loaded Kext Info</string></dict>";
+    unsigned long response=0,log=0;unsigned responseSize=0,logSize=0;int operation=99;
+    int result=((int(*)(unsigned,unsigned,const void*,unsigned,unsigned long*,unsigned*,unsigned long*,unsigned*,int*))N_kext_request)(host,0,request,sizeof request,&response,&responseSize,&log,&logSize,&operation);
+    return result==46&&!response&&!log&&operation==99?42:90;
+}''',['_mach_host_self','_kext_request'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_parent_exit_reason_query_does_not_invent_a_reason(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as registry:
+            child=subprocess.Popen(['/bin/true'])
+            try:
+                os.waitid(os.P_PID,child.pid,os.WEXITED|os.WNOWAIT)
+                (Path(registry)/str(child.pid)).write_text('/bin/true')
+                with patch.dict(os.environ,{'LUMENWING_PROC_REGISTRY':registry}):
+                    result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;unsigned char buffer[24];for(int i=0;i<24;i++)buffer[i]=55;
+    if(sys(336,2,CHILD_PID,25,0,(long)buffer,sizeof buffer,&failed)!=2||!failed)return 90;
+    for(int i=0;i<24;i++)if(buffer[i]!=55)return 91;
+    return 42;
+}'''.replace('CHILD_PID',str(child.pid)),native_runtime=True)
+                self.assertEqual(result['exitCode'],42,result.get('error'))
+            finally:child.wait()
+
+    def test_native_process_platform_comes_from_the_loaded_macho(self):
+        result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;unsigned platform=99;long pid=((int(*)(void))N_getpid)();
+    if(sys(336,2,pid,30,0,(long)&platform,4,&failed)!=4||failed||platform!=1)return 90;
+    platform=99;
+    if(sys(336,2,pid,30,0,(long)&platform,3,&failed)!=22||!failed||platform!=99)return 91;
+    return 42;
+}''',['_getpid'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_nocache_mapping_reads_the_actual_file(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home:
+            path=Path(home)/'private/tmp/actual';path.parent.mkdir(parents=True)
+            path.write_bytes(b'actual nocache mapping bytes'+bytes(16384-28))
+            with patch.dict(os.environ,{'LUMENWING_WRITABLE_ROOT':home,'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                result=self.native_guest(r'''
+int main(void){
+    int fd=((int(*)(const char*,int))N_open)("/private/tmp/actual",0);if(fd<0)return 90;
+    const char* mapped=((void*(*)(void*,unsigned long,int,int,int,long))N_mmap)(0,16384,1,0x40402,fd,0);
+    if(mapped==(void*)-1)return 91;
+    const char* expected="actual nocache mapping bytes";
+    for(int i=0;expected[i];i++)if(mapped[i]!=expected[i])return 92;
+    if(mapped[16383])return 93;
+    if(((int(*)(void*,unsigned long))N_munmap)((void*)mapped,16384))return 94;
+    return ((int(*)(int))N_close)(fd)?95:42;
+}''',['_open','_mmap','_munmap','_close'],native_runtime=True)
+            self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_msync_flushes_real_shared_file_after_fd_close(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home:
+            path=Path(home)/'private/tmp/msync-file';path.parent.mkdir(parents=True);path.write_bytes(bytes(16384))
+            with patch.dict(os.environ,{'LUMENWING_WRITABLE_ROOT':home,'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;long fd=sys(5,(long)"/private/tmp/msync-file",2,0,0,0,0,&failed);if(failed)return 90;
+    long address=sys(197,0,16384,3,1,fd,0,&failed);if(failed)return 91;
+    unsigned char* p=(void*)address;for(int i=0;i<5;i++)p[i]=71+i;
+    if(sys(6,fd,0,0,0,0,0,&failed)||failed)return 92;
+    if(sys(65,address,5,0x10,0,0,0,&failed)||failed)return 93;
+    if(sys(405,address,5,1,0,0,0,&failed)||failed)return 94;
+    if(sys(65,address+1,5,0x10,0,0,0,&failed)!=22||!failed)return 95;
+    if(sys(65,address,0,0x10,0,0,0,&failed)!=22||!failed)return 96;
+    if(sys(65,address,5,0x11,0,0,0,&failed)!=22||!failed)return 97;
+    if(sys(65,0x500000000000UL,16384,0x10,0,0,0,&failed)!=12||!failed)return 98;
+    return 42;
+}''')
+            self.assertEqual(result['exitCode'],42,result.get('error'))
+            self.assertEqual(path.read_bytes()[:5],b'GHIJK')
+
+    def test_native_route_socket_and_jetsam_limit_are_absent(self):
+        from arm64_process import ProcessSupport
+        result=self.native_guest(r'''
+int main(void){
+    if(((int(*)(int,int,int))N_socket)(17,3,0)!=-1||*((int*(*)(void))N___error)()!=47)return 90;
+    int value=55;unsigned long length=4;
+    if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)("kern.max_task_pmem",&value,&length,0,0)!=-1||*((int*(*)(void))N___error)()!=2||value!=55)return 91;
+    return 42;
+}''',['_socket','_sysctlbyname','___error'],native_runtime=True,process_support=ProcessSupport(spawn_children=True))
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_local_boot_and_unavailable_debug_clock_facilities(self):
+        result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0,value=99,mib[2]={1,40};unsigned long length=4;
+    if(sys(202,(long)mib,2,(long)&value,(long)&length,0,0,&failed)||failed||value||length!=4)return 90;
+    const char* absent[]={"vm.task_no_footprint_for_debug","kern.monotonicclock_usecs"};
+    for(int n=0;n<2;n++){
+        unsigned long data[2]={55,66};length=sizeof data;
+        if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)(absent[n],data,&length,0,0)!=-1||*((int*(*)(void))N___error)()!=2||data[0]!=55||data[1]!=66)return 91;
+    }
+    unsigned long address=55;
+    if(((int(*)(unsigned,unsigned long*,unsigned long,int))N_mach_vm_allocate)(*(unsigned*)N_mach_task_self_,&address,16384,0x400001)!=4||address!=55)return 92;
+    return 42;
+}''',['_sysctlbyname','___error','_mach_vm_allocate','_mach_task_self_'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_rename_swap_exchanges_both_actual_files_atomically(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home:
+            directory=Path(home)/'private/tmp';directory.mkdir(parents=True)
+            first,second=directory/'first',directory/'second'
+            first.write_bytes(b'first payload');second.write_bytes(b'second payload')
+            identities=(first.stat().st_ino,second.stat().st_ino)
+            with patch.dict(os.environ,{'LUMENWING_WRITABLE_ROOT':home,'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                result=self.native_guest(r'''
+int main(void){
+    int(*swap)(int,const char*,int,const char*,unsigned)=(void*)N_renameatx_np;
+    if(swap(-2,"/private/tmp/first",-2,"/private/tmp/second",2))return 90;
+    if(swap(-2,"/private/tmp/first",-2,"/private/tmp/missing",2)!=-1||*((int*(*)(void))N___error)()!=2)return 91;
+    return 42;
+}''',['_renameatx_np','___error'],native_runtime=True)
+            self.assertEqual(result['exitCode'],42,result.get('error'))
+            self.assertEqual((first.read_bytes(),second.read_bytes()),(b'second payload',b'first payload'))
+            self.assertEqual((first.stat().st_ino,second.stat().st_ino),identities[::-1])
+            self.assertFalse((directory/'missing').exists())
+
+    def test_native_rename_exclusive_preserves_existing_targets(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home:
+            directory=Path(home)/'private/tmp';directory.mkdir(parents=True)
+            source,target=directory/'source',directory/'target'
+            source.write_bytes(b'source payload');target.write_bytes(b'target payload')
+            identities=(source.stat().st_ino,target.stat().st_ino)
+            (directory/'dangling').symlink_to('missing')
+            (directory/'source-dir').mkdir()
+            (directory/'source-dir'/'child').write_bytes(b'child payload')
+            with patch.dict(os.environ,{'LUMENWING_WRITABLE_ROOT':home,'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                result=self.native_guest(r'''
+int main(void){
+    int(*rename_excl)(int,const char*,int,const char*,unsigned)=(void*)N_renameatx_np;
+    int*(*error)(void)=(void*)N___error;
+    if(rename_excl(-2,"/private/tmp/source",-2,"/private/tmp/target",4)!=-1||*error()!=17)return 90;
+    if(rename_excl(-2,"/private/tmp/source",-2,"/private/tmp/dangling",4)!=-1||*error()!=17)return 91;
+    if(rename_excl(-2,"/private/tmp/source",-2,"/private/tmp/target",6)!=-1||*error()!=22)return 92;
+    if(rename_excl(-2,"/private/tmp/missing",-2,"/private/tmp/absent",4)!=-1||*error()!=2)return 93;
+    if(rename_excl(-2,"/private/tmp/source",-2,"/private/tmp/moved",4))return 94;
+    if(rename_excl(-2,"/private/tmp/source-dir",-2,"/private/tmp/moved-dir",4))return 95;
+    return 42;
+}''',['_renameatx_np','___error'],native_runtime=True)
+            self.assertEqual(result['exitCode'],42,result.get('error'))
+            self.assertEqual(target.read_bytes(),b'target payload')
+            self.assertEqual(target.stat().st_ino,identities[1])
+            self.assertEqual((directory/'moved').read_bytes(),b'source payload')
+            self.assertEqual((directory/'moved').stat().st_ino,identities[0])
+            self.assertEqual((directory/'moved-dir'/'child').read_bytes(),b'child payload')
+            self.assertTrue((directory/'dangling').is_symlink())
+            self.assertFalse(source.exists())
+            self.assertFalse((directory/'absent').exists())
+
+    def test_native_vm_read_returns_an_independent_owned_copy(self):
+        result=self.native_guest(r'''
+int main(void){
+    unsigned task=*(unsigned*)N_mach_task_self_;unsigned long address=0,copy=0;unsigned count=0;
+    if(((int(*)(unsigned,unsigned long*,unsigned long,int))N_mach_vm_allocate)(task,&address,16384,1))return 90;
+    unsigned char* data=(void*)address;for(int i=0;i<64;i++)data[i]=i+1;
+    if(((int(*)(unsigned,unsigned long,unsigned long,unsigned long*,unsigned*))N_mach_vm_read)(task,address+3,47,&copy,&count)||count!=47||copy==address+3)return 91;
+    unsigned char* other=(void*)copy;for(int i=0;i<47;i++)if(other[i]!=i+4)return 92;
+    other[0]=99;if(data[3]!=4)return 93;
+    if(((int(*)(unsigned,unsigned long,unsigned long))N_mach_vm_deallocate)(task,copy,count))return 94;
+    copy=55;count=66;
+    if(((int(*)(unsigned,unsigned long,unsigned long,unsigned long*,unsigned*))N_mach_vm_read)(task,1,16,&copy,&count)!=1||copy!=55||count!=66)return 95;
+    return ((int(*)(unsigned,unsigned long,unsigned long))N_mach_vm_deallocate)(task,address,16384)?96:42;
+}''',['_mach_task_self_','_mach_vm_allocate','_mach_vm_read','_mach_vm_deallocate'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_process_role_policy_reports_the_missing_scheduler(self):
+        result=self.native_guest(r'''
+int main(void){
+    int pid=((int(*)(void))N_getpid)();
+    if(((int(*)(int,int,int))N_setpriority)(6,pid,4)!=-1||*((int*(*)(void))N___error)()!=45)return 90;
+    if(((int(*)(int,int,int))N_setpriority)(4,pid,0)!=-1||*((int*(*)(void))N___error)()!=45)return 91;
+    const char* absent[]={"kern.exclaves_status","kern.roots_installed"};
+    for(int n=0;n<2;n++){
+        unsigned long value=55,length=sizeof value;
+        if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)(absent[n],&value,&length,0,0)!=-1||*((int*(*)(void))N___error)()!=2||value!=55)return 92;
+    }
+    return 42;
+}''',['_setpriority','_getpid','___error','_sysctlbyname'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_kern_proc_pid_can_inspect_a_registered_peer(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as registry:
+            child=subprocess.Popen(['/bin/sleep','300'])
+            try:
+                (Path(registry)/str(child.pid)).write_text('/bin/sleep')
+                with patch.dict(os.environ,{'LUMENWING_PROC_REGISTRY':registry}):
+                    result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0,mib[4]={1,14,1,PEER_PID};unsigned char value[648];unsigned long length=sizeof value;
+    if(sys(202,(long)mib,4,(long)value,(long)&length,0,0,&failed)||failed||length!=648)return 90;
+    if(*(int*)(value+40)!=PEER_PID||value[36]!=2||value[243]!='s'||value[244]!='l')return 91;
+    return 42;
+}'''.replace('PEER_PID',str(child.pid)))
+                self.assertEqual(result['exitCode'],42,result.get('error'))
+            finally:
+                child.terminate();child.wait()
+
+    def test_native_event_only_open_watches_the_symlink_itself(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home:
+            directory=Path(home)/'private/tmp';directory.mkdir(parents=True)
+            (directory/'target').write_bytes(b'not the link')
+            (directory/'link').symlink_to('target')
+            with patch.dict(os.environ,{'LUMENWING_WRITABLE_ROOT':home,'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                result=self.native_guest(r'''
+int main(void){
+    int fd=((int(*)(const char*,int))N_open)("/private/tmp/link",0x208000);
+    if(fd<0)return 90;
+    unsigned char stat[144]={0};
+    if(((int(*)(int,void*))N_fstat)(fd,stat)||(*(unsigned short*)(stat+4)&0170000)!=0120000)return 91;
+    char c;
+    if(((long(*)(int,void*,unsigned long))N_read)(fd,&c,1)!=-1)return 92;
+    return ((int(*)(int))N_close)(fd)?93:42;
+}''',['_open','_fstat','_read','_close'],native_runtime=True)
+            self.assertEqual(result['exitCode'],42,result.get('error'))
+            reads=[e for e in result['machTraps'] if e.get('number') in (3,396)]
+            self.assertEqual(reads[-1]['returnValue'],9)
+
     def test_getattrlist_gives_every_attribute_real_core_services_needs_for_a_valid_file(self):
         # r74: real parseAttributeBuffer marks attributes valid only with 0x79c0d returned. Real CoreServicesInternal asks only for what ATTR_VOL_ATTRIBUTES says this kernel supports.
         result=self.native_guest(self.RAW_SYSCALL+r'''
@@ -276,6 +713,26 @@ int main(void){
     if(!failed||g!=2)return 97;                                                /* Unlinked. */
     return 42;
 }''')
+        self.assertEqual(result['exitCode'],42)
+    def test_shared_write_only_mmap_keeps_a_single_posix_shm_backing(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home,patch.dict(os.environ,{'LUMENWING_WRITABLE_ROOT':home}):
+            result=self.native_guest(r'''
+#define MAP ((void*(*)(void*,unsigned long,int,int,int,long))N_mmap)
+int main(void){
+    const char*name="/FBW1:macrun";
+    int fd=((int(*)(const char*,int,int))N_shm_open)(name,0x202,0600);
+    if(fd<0||((int(*)(int,long))N_ftruncate)(fd,16384))return 90;
+    volatile unsigned char*writer=MAP(0,16384,2,1,fd,0);
+    volatile unsigned char*reader=MAP(0,16384,1,1,fd,0);
+    if(writer==(void*)-1||reader==(void*)-1||reader[31])return 91;
+    writer[31]=43;
+    if(reader[31]!=43)return 92;
+    if(((int(*)(const char*))N_shm_unlink)(name)||((int(*)(int))N_close)(fd))return 93;
+    writer[31]=42;
+    return reader[31];
+}''',('_shm_open','_ftruncate','_mmap','_shm_unlink','_close'),native_runtime=True)
         self.assertEqual(result['exitCode'],42)
     def test_open_with_a_data_protection_class_opens_as_plain_open_does(self):
         # Real IconServices in a real icon service. No data protection on this disk, so the class has no effect.
@@ -694,9 +1151,9 @@ int main(void){
     return 42;
 }''',['_host_info','_mach_host_self'])
         self.assertEqual(result['exitCode'],42)
-        with self.assertRaisesRegex(runtime.ExecutionBlocked,'host_info flavor 1 is not implemented'):
+        with self.assertRaisesRegex(runtime.ExecutionBlocked,'host_info flavor 32767 is not implemented'):
             self.native_guest(r'''int main(void){int data[32];unsigned count=32;
-    return ((int(*)(unsigned,int,int*,unsigned*))N_host_info)(((unsigned(*)(void))N_mach_host_self)(),1,data,&count);}''',['_host_info','_mach_host_self'])
+    return ((int(*)(unsigned,int,int*,unsigned*))N_host_info)(((unsigned(*)(void))N_mach_host_self)(),32767,data,&count);}''',['_host_info','_mach_host_self'])
     def test_commpage_fields_are_true_for_this_machine(self):
         result=self.native_guest(r'''
 int main(void){

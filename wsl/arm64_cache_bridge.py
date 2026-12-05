@@ -70,7 +70,7 @@ class CacheBridge(HostBridge):
                    '__objc_imageinfo','__objc_selrefs','__objc_msgrefs','__objc_classrefs','__objc_superrefs','__objc_protorefs',
                    '__objc_classlist','__objc_nlclslist','__objc_stublist','__objc_catlist','__objc_catlist2','__objc_nlcatlist',
                    '__objc_protolist','__objc_fork_ok','__objc_rawisa')
-    DYLD_API=frozenset(('_dyld_shared_cache_for_file','_dyld_for_each_installed_shared_cache','_dyld_shared_cache_iterate_text','_dyld_has_inserted_or_interposing_libraries','__dyld_get_shared_cache_uuid','__dyld_get_image_uuid','__dyld_shared_cache_real_path','__dyld_register_func_for_add_image','__dyld_register_for_image_loads','__dyld_register_for_bulk_image_loads','__dyld_register_func_for_remove_image',
+    DYLD_API=frozenset(('_dyld_shared_cache_file_path','_dyld_shared_cache_for_file','_dyld_for_each_installed_shared_cache','_dyld_shared_cache_iterate_text','_dyld_has_inserted_or_interposing_libraries','__dyld_get_shared_cache_uuid','__dyld_get_image_uuid','__dyld_shared_cache_real_path','__dyld_register_func_for_add_image','__dyld_register_for_image_loads','__dyld_register_for_bulk_image_loads','__dyld_register_func_for_remove_image',
         '__dyld_image_count','__dyld_get_image_header','__dyld_get_image_name','__dyld_get_image_vmaddr_slide','__NSGetExecutablePath','__dyld_objc_class_count','__dyld_for_each_objc_class','__dyld_for_each_objc_protocol','_dyld_shared_cache_some_image_overridden','_dyld_image_path_containing_address','__dyld_lookup_section_info','__dyld_get_prog_image_header','__dyld_get_shared_cache_range','__dyld_for_objc_header_opt_ro','__dyld_for_objc_header_opt_rw','__dyld_is_preoptimized_objc_image_loaded',
         '__dyld_objc_register_callbacks','__dyld_get_lib_msg_send_offsets','__dyld_get_objc_selector','__dyld_initializer','__dyld_is_memory_immutable','_NSVersionOfLinkTimeLibrary','_dyld_get_program_sdk_version_token','_dyld_get_program_minos_version_token','_dyld_version_token_get_platform','_dyld_version_token_at_least',
         '_dyld_get_active_platform','_dyld_get_base_platform','_dyld_is_simulator_platform','_dyld_process_is_restricted','_dyld_sdk_at_least','_dyld_minos_at_least',
@@ -226,7 +226,15 @@ class CacheBridge(HostBridge):
         from arm64_callbacks import Invocation
         if self.objc_mapped is None or not images: return None
         infos=self.alloc(b''.join(self.objc_info(image) for image in images))
-        return Invocation(self.objc_mapped,(len(images),infos,self.mutable_block),label=f'objc map_images ({len(images)} images)')
+        # A distinct block identifies this notification even when callbacks
+        # nest or another guest thread loads an image before this one returns.
+        block=self.alloc(bytes(self.read(self.mutable_block,32)))
+        scope=dict(images=tuple(images),writable=False)
+        def begin():self.__dict__.setdefault('objc_mutable_batches',{})[block]=scope
+        def complete():
+            self.objc_mutable_batches.pop(block)
+            if scope['writable']:self.pager.data_const_writer(-1)
+        return Invocation(self.objc_mapped,(len(images),infos,block),label=f'objc map_images ({len(images)} images)',begin=begin,complete=complete)
     def objc_init_call(self,image):
         from arm64_callbacks import Invocation
         if self.objc_init is None: return None
@@ -256,6 +264,63 @@ class CacheBridge(HostBridge):
                 if address is None or name in bridged or (self.native_runtime and name.startswith('_macho_')):continue
                 if any(vm<=address<vm+size and prot&4 for vm,size,_,_,prot in host_image.segments) and address+HOST_SLIDE not in self.calls:
                     self.calls[address+HOST_SLIDE]=name; self.aliases.append(dict(library='host '+host_image.name,symbol=name,address=hex(address+HOST_SLIDE)))
+    def tlv_pthread_call(self,symbol,args,complete=None):
+        from arm64_callbacks import Invocation
+        registers=self.callbacks.regs
+        address=self.cache.lookup('/usr/lib/libSystem.B.dylib',symbol)
+        if address is None:raise ValueError('Missing TLV pthread function '+symbol)
+        def checked():
+            error=self.machine.reg_read(registers.UC_ARM64_REG_X0)&0xffffffff
+            if error:raise ValueError(f'{symbol} failed for the TLV terminator key: {error}')
+            if complete is not None:complete()
+        return Invocation(address,args,label=symbol+' for TLV terminators',complete=checked)
+    def initialize_tlv_terminators(self,after=None):
+        from arm64_callbacks import Sequence
+        if self.__dict__.get('tlv_terminator_key') is not None:return after() if after is not None else 0
+        slot=self.alloc(bytes(8))
+        finalize=self.cache.lookup('/usr/lib/libSystem.B.dylib','__tlv_exit')
+        if finalize is None:raise ValueError('Missing libdyld TLV exit entry point')
+        def registered():
+            key=struct.unpack('<Q',self.read(slot,8))[0]
+            if self.__dict__.get('tlv_terminator_key') is None:
+                self.tlv_terminator_key=key
+                return after() if after is not None else 0
+            # A live reload can see its first registration after libSystem
+            # startup. A thread that raced the first call releases its extra key.
+            return Sequence([self.tlv_pthread_call('_pthread_key_delete',(key,))],result=after or 0)
+        return Sequence([self.tlv_pthread_call('_pthread_key_create',(slot,finalize))],result=registered)
+    def register_tlv_terminator(self,function,object_address):
+        from arm64_callbacks import Sequence
+        registers=self.callbacks.regs
+        thread=self.machine.reg_read(registers.UC_ARM64_REG_TPIDRRO_EL0)&~7
+        if not thread:raise ValueError('TLV terminator registration before pthread TLS setup')
+        pending=self.__dict__.setdefault('tlv_terminators',{}).setdefault(thread,[])
+        pending.append((function,object_address))
+        if len(pending)>1 or thread in self.__dict__.get('tlv_finalizing',()):return 0
+        def install():
+            return Sequence([self.tlv_pthread_call('_pthread_setspecific',(self.tlv_terminator_key,thread))],result=0)
+        return self.initialize_tlv_terminators(install)
+    def exit_tlv_terminators(self):
+        from arm64_callbacks import Invocation,Sequence
+        registers=self.callbacks.regs
+        thread=self.machine.reg_read(registers.UC_ARM64_REG_TPIDRRO_EL0)&~7
+        pending=self.__dict__.get('tlv_terminators',{}).get(thread)
+        if not pending:return 0
+        finalizing=self.__dict__.setdefault('tlv_finalizing',set())
+        def drain():
+            while pending:
+                function,object_address=pending.pop()
+                if function:
+                    return Sequence([Invocation(function,(object_address,),label='TLV terminator')],result=drain)
+            self.tlv_terminators.pop(thread,None)
+            finalizing.discard(thread)
+            return 0
+        if thread in finalizing:return drain()
+        finalizing.add(thread)
+        # pthread cleanup already clears its key. The explicit libc exit path
+        # must do the same before draining, including registrations from a destructor.
+        clear=self.tlv_pthread_call('_pthread_setspecific',(self.tlv_terminator_key,0))
+        return Sequence([clear],result=drain)
     def build_version(self,header):
         """(platform, minimum OS, SDK) from a loaded image's own load commands."""
         magic,_,_,_,count,size=struct.unpack('<6I',self.read(header,24))
@@ -267,6 +332,15 @@ class CacheBridge(HostBridge):
             if command==0x24: return (1,)+struct.unpack_from('<II',commands,offset+8)
             offset+=length
         raise ValueError(f'Image {header:#x} has no platform load command')
+    def program_build_version(self):
+        # dyld ProcessConfig records the executable's versions once at launch.
+        # UIKit asks these gates tens of thousands of times; retain the actual
+        # parsed values instead of walking the same load commands each time.
+        known=self.__dict__.get('_program_build_version_record')
+        if known is None:
+            known=self.build_version(self.main_header())
+            self._program_build_version_record=known
+        return known
     def all_build_versions(self,header):
         """[(platform, SDK, minimum OS)] from each LC_BUILD_VERSION or LC_VERSION_MIN_MACOSX; empty if not a 64-bit Mach-O."""
         magic,_,_,_,count,size=struct.unpack('<6I',self.read(header,24))
@@ -320,13 +394,26 @@ class CacheBridge(HostBridge):
     def version_at_least(self,header,packed,field,event):
         # dyld_build_version_t passed in a register: platform in the low word, version above.
         platform=packed&0xffffffff; version=packed>>32
-        details=self.build_version(header); event.update(platform=platform,version=hex(version),imageVersion=hex(details[field]))
+        details=self.program_build_version() if header==self.main_header() else self.build_version(header)
+        event.update(platform=platform,version=hex(version),imageVersion=hex(details[field]))
         if platform==0xffffffff:
             # A version set names a calendar release, 0xYYYYMMDD-style: fall 2020 is 0x07e40901.
-            if details[0]==1: return int(self.macos_fall_set(details[field])>=version)
-            if details[0] in (2,7): return int(self.ios_fall_set(details[field])>=version) # iOS and the iOS Simulator (measured 2026-11-30: a 27.2 simulator binary)
+            if self.base_platform(details[0])==1: return int(self.macos_fall_set(details[field])>=version)
+            if self.base_platform(details[0])==2: return int(self.ios_fall_set(details[field])>=version) # iOS, Catalyst and the iOS Simulator.
             raise ValueError(f'dyld version-set comparison for platform {details[0]} is not implemented')
-        return int(details[0]==platform and details[field]>=version)
+        return int(self.base_platform(details[0])==self.base_platform(platform) and details[field]>=version)
+    @staticmethod
+    def base_platform(platform):
+        # dyld mach_o/Platform.cpp: simulator and Catalyst variants compare
+        # versions in their base platform's version space.
+        platform&=0xffffffff
+        return {6:2,7:2,8:3,9:4,12:11}.get(platform,platform)
+    def cache_build_version(self):
+        platform=struct.unpack('<I',self.cache.read(self.cache.base+216,4))[0]
+        version,alternate,alt_version=struct.unpack('<III',self.cache.read(self.cache.base+364,12))
+        if self.program_build_version()[0]==alternate and alternate:
+            platform,version=alternate,alt_version
+        return platform,version,version
     @staticmethod
     def ios_fall_set(version):
         """Fall release set of an iOS version, as macos_fall_set: by major version only. iOS 14 shipped in 2020; after iOS 18 (2024), iOS 26 (2025)."""
@@ -344,7 +431,7 @@ class CacheBridge(HostBridge):
     def dyld_api(self,name,a,b,c,event):
         # Every answer here comes from the queried image's own load commands.
         if name in ('_dyld_get_active_platform','_dyld_get_base_platform'):
-            return self.build_version(self.main_header())[0] if name=='_dyld_get_active_platform' else a&0xffffffff
+            return self.program_build_version()[0] if name=='_dyld_get_active_platform' else self.base_platform(a)
         if name=='_dyld_is_simulator_platform': return int(a&0xffffffff in (7,8,9,12))
         if name=='__dyld_get_lib_msg_send_offsets':
             # Returns (pointer, count) in x0 and x1. Native objc skips a count below 2: no ranges offered.
@@ -386,6 +473,13 @@ class CacheBridge(HostBridge):
             if canonical not in self.cache.images: return 0
             if canonical not in self.path_strings: self.path_strings[canonical]=self.alloc(canonical.encode('utf8')+b'\0')
             return self.path_strings[canonical]
+        if name=='_dyld_shared_cache_file_path':
+            # DyldAPIs.cpp returns config.dyldCache.path: the exact file
+            # configured for this process, with stable process lifetime.
+            path=str(self.cache.path)
+            if path not in self.path_strings:self.path_strings[path]=self.alloc(path.encode('utf8')+b'\0')
+            event['sharedCacheFile']=path
+            return self.path_strings[path]
         if name=='__dyld_get_image_uuid':
             uuid=self.image_uuid(a)
             if uuid is None: return 0
@@ -472,10 +566,11 @@ class CacheBridge(HostBridge):
             from arm64_callbacks import Invocation,Sequence
             invoke=struct.unpack('<Q',self.read(b+16,8))[0]; label=name
             if a==self.main_header():
-                platform,minimum,sdk=self.build_version(a); versions=[(platform,sdk,minimum)]
-            elif any(mapping.address<=a<mapping.address+mapping.size for mapping in self.cache.mappings):
-                # In the shared cache, OS and SDK versions are both the cache's own. Its platform here is macOS, as for all of this cache.
-                version=struct.unpack('<I',self.cache.read(self.cache.base+364,4))[0]; versions=[(1,version,version)]
+                platform,minimum,sdk=self.program_build_version(); versions=[(platform,sdk,minimum)]
+            elif any(mapping.address<=a<mapping.address+mapping.size and getattr(mapping,'host_mapping',None) is None for mapping in self.cache.mappings):
+                # Use the cache's recorded platform and OS version, including
+                # simulator caches and the alternate Catalyst version.
+                platform,minimum,sdk=self.cache_build_version();versions=[(platform,sdk,minimum)]
             else: versions=self.all_build_versions(a) # A zippered image has two, and dyld calls back for each.
             return Sequence([Invocation(invoke,(b,platform,sdk,minimum),label=label) for platform,sdk,minimum in versions],result=0) if versions else 0
         if name=='_dyld_image_header_containing_address':
@@ -503,8 +598,17 @@ class CacheBridge(HostBridge):
             # data area during real Xcode's save panel (2026-11-29, ~25k commits). Walks nest only through their own callbacks, never 256 deep.
             ring=self.__dict__.get('objc_walk_stops')
             if ring is None: ring=self.objc_walk_stops=[self.alloc(bytes(256*8)),0]  # reserved once, on the first walk
-            stop=ring[0]+8*(ring[1]%256); ring[1]+=1; self.write(stop,bytes(8))
-            invoke=struct.unpack('<Q',self.read(b+16,8))[0]; sequence=Sequence([],result=0)
+            stop=ring[0]+8*(ring[1]%256); ring[1]+=1
+            client=getattr(self.machine,'client',None)
+            if os.environ.get('LUMENWING_NATIVE_MEMORY_BATCH')=='1' and getattr(client,'memory_batch',False):
+                self.pager.ensure(stop,8); self.pager.ensure(b+16,8)
+                # The native checked write enforces writable mappings. The
+                # invoke pointer is read afterward, preserving alias ordering.
+                values=client.checked_memory_batch(self.machine.context,[('write',stop,bytes(8)),('read',b+16,8)])
+                invoke=struct.unpack('<Q',values[1])[0]
+            else:
+                self.write(stop,bytes(8)); invoke=struct.unpack('<Q',self.read(b+16,8))[0]
+            sequence=Sequence([],result=0)
             def halt_if_stopped():
                 if self.read(stop,1)!=b'\0': sequence.calls.clear()
             title=f'{name} {label.decode("utf8","replace")}'
@@ -552,7 +656,8 @@ class CacheBridge(HostBridge):
             table=self.cache.objc_tables.get('headerInfoRW')
             if table is None or a&0xffff>=struct.unpack('<I',self.read(table,4))[0]: return 0
             return int(self.objc_image_loaded(a&0xffff))
-        if name=='__dyld_initializer': return 0 # Tells dyld libSystem is ready; the Loader has no pending work then.
+        if name=='__dyld_initializer':
+            return self.initialize_tlv_terminators() if self.native_runtime else 0
         # The cache's unique selector for a name, from its real table. Cached method lists refer
         # to these exact strings, so returning anything else would silently break dispatch.
         if name=='__dyld_get_objc_selector':
@@ -583,18 +688,24 @@ class CacheBridge(HostBridge):
         # Tokens are opaque to callers and read back only through these accessors. This
         # encoding keeps the real platform and version, in dyld_build_version_t's layout.
         if name in ('_dyld_get_program_sdk_version_token','_dyld_get_program_minos_version_token'):
-            details=self.build_version(self.main_header())
+            details=self.program_build_version()
             return details[0]|details[2 if 'sdk' in name else 1]<<32
         if name=='_dyld_version_token_get_platform': return a&0xffffffff
-        if name=='_dyld_version_token_at_least': return int(a&0xffffffff==b&0xffffffff and a>>32>=b>>32)
+        if name=='_dyld_version_token_at_least':
+            platform=self.base_platform(a&0xffffffff);wanted=b&0xffffffff
+            if wanted==0xffffffff:
+                if platform==1:return int(self.macos_fall_set(a>>32)>=b>>32)
+                if platform==2:return int(self.ios_fall_set(a>>32)>=b>>32)
+                raise ValueError(f'dyld token version-set comparison for platform {platform} is not implemented')
+            return int(bool(platform) and platform==wanted and a>>32>=b>>32)
         if name=='_dyld_sdk_at_least': return self.version_at_least(a,b,2,event)
         if name=='_dyld_minos_at_least': return self.version_at_least(a,b,1,event)
         if name=='_dyld_program_sdk_at_least': return self.version_at_least(self.main_header(),a,2,event)
         if name=='_dyld_program_minos_at_least': return self.version_at_least(self.main_header(),a,1,event)
         if name=='_dyld_get_sdk_version': return self.build_version(a)[2]
         if name=='_dyld_get_min_os_version': return self.build_version(a)[1]
-        if name=='_dyld_get_program_sdk_version': return self.build_version(self.main_header())[2]
-        if name=='_dyld_get_program_min_os_version': return self.build_version(self.main_header())[1]
+        if name=='_dyld_get_program_sdk_version': return self.program_build_version()[2]
+        if name=='_dyld_get_program_min_os_version': return self.program_build_version()[1]
         if name=='__dyld_get_image_slide':
             # The cache runs unslid in this emulator; bundled images use their real load slide.
             if self.loader is not None:
@@ -639,12 +750,15 @@ class CacheBridge(HostBridge):
             return base+found if found is not None else 0
         if name=='__dyld_find_protocol_conformance': # (protocol, metadata type, type descriptor)
             found=[]
-            if swift is not None:
-                if c and swift.types is not None: found=swift.types.find_conformances(c-base,a-base)
-                if not any(self.objc_image_loaded(index) for offset,index in found) and b and swift.metadata is not None: found=swift.metadata.find_conformances(b-base,a-base)
+            if swift is not None and inside(a):
+                # These tables contain cache offsets only. Dynamic types
+                # and protocols cannot match and should fall back to the
+                # native Swift runtime, without hashing negative offsets.
+                if inside(c) and swift.types is not None: found=swift.types.find_conformances(c-base,a-base)
+                if not any(self.objc_image_loaded(index) for offset,index in found) and inside(b) and swift.metadata is not None: found=swift.metadata.find_conformances(b-base,a-base)
             return self.conformance_result(found)
         if name=='__dyld_find_foreign_type_protocol_conformance': # (protocol, identity start, identity length)
-            found=swift.foreign.find_foreign(self.read(b,c),a-base) if swift is not None and swift.foreign is not None and c else []
+            found=swift.foreign.find_foreign(self.read(b,c),a-base) if swift is not None and swift.foreign is not None and c and inside(a) else []
             return self.conformance_result(found)
         raise ValueError(f'Darwin bridge function is not implemented: {name}')
     def dladdr(self,address,info,event):
@@ -738,7 +852,7 @@ class CacheBridge(HostBridge):
     def write(self,address,data):
         if not data: return
         self.pager.ensure(address,len(data)); position=address; end=address+len(data)
-        writable=_native_writable()
+        writable=_native_writable() if getattr(self.machine,'_uch',None) is not None else None
         if writable is not None:  # the Dynarmic-backed libunicorn answers from its region map (same rule, no region listing)
             if not writable(self.machine._uch,address,len(data)):
                 for start,last,protection in self.machine.mem_regions():
@@ -838,7 +952,13 @@ class CacheBridge(HostBridge):
         raise ValueError(f'Allocator entry point is not implemented: {name}')
     def invoke(self,name,a,b,c,event):
         if name=='@dyld_mark_image_mutable':
-            self.mutable_requests.append(b&0xffffffff); return 0 # Block ABI: x0 is the block, x1 the image index.
+            scope=self.__dict__.get('objc_mutable_batches',{}).get(a);index=b&0xffffffff
+            if scope is None or index>=len(scope['images']):raise ValueError('ObjC mutable-image request outside its notification')
+            if hasattr(scope['images'][index],'cache') and not scope['writable']:
+                self.pager.data_const_writer(1);scope['writable']=True
+            self.mutable_requests.append(index)
+            if len(self.mutable_requests)>4096:del self.mutable_requests[:2048]
+            return 0 # Block ABI: x0 is the block, x1 the image index.
         if name in ('_toupper','_tolower','___toupper','___tolower'):
             value=a&0xffffffff
             if value==0xffffffff: return value
@@ -857,6 +977,8 @@ class CacheBridge(HostBridge):
             data=bytes(count) if name=='_bzero' else bytes([b&255])*count if name=='_memset' else self.read(b,count)
             if count: self.write(a,data)
             return 0 if name=='_bzero' else a
+        if name=='__tlv_atexit' and self.native_runtime:return self.register_tlv_terminator(a,b)
+        if name=='__tlv_exit' and self.native_runtime:return self.exit_tlv_terminators()
         if name in self.DYLD_API: return self.dyld_api(name,a,b,c,event)
         if name=='_strlen': return len(self.cstring(a))
         if name=='_strcmp':

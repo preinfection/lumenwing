@@ -125,6 +125,14 @@ def services_on_disk(path):
 SIM_LAUNCHD_NAME='com.apple.xpc.sim.launchd.macrun' # this launchd, as the simulator launchd of runtime daemons (LUMENWING_RUNTIME_DAEMONS)
 class Launchd:
     def __init__(self,kernel):self.kernel=kernel;self.services={};self.requests=[];self.per_pid_services={}
+    def calling_xpc_instance(self):
+        caller=struct.unpack('<8I',self.caller())[5]
+        return next((entry for entry in self.__dict__.get('xpc_instances',{}).values()
+                     if entry['pid']==caller),None)
+    def instance_service_port(self,name):
+        instance=self.calling_xpc_instance()
+        if instance is None:return None
+        return instance['ports'].get(name) or instance['ports'].get(f"{instance['identifier']}.{name}")
     def caller(self):
         # The requester's audit token: it differs from this kernel's own when the request came from another task (arm64_task_link).
         return self.__dict__.get('requester_audit') or self.kernel._audit()
@@ -182,6 +190,14 @@ class Launchd:
         try:from arm64_service_launch import launch
         except ImportError:return None
         return launch(self,name,service)
+    def named_service_port(self, name):
+        port = self.services.get(name)
+        if port is None:
+            return None
+        endpoint = self.kernel.ports.get(port)
+        if endpoint is None or endpoint['kind'] == 'dead':
+            return None
+        return port
     def handle(self,message):
         self.requester_audit=message.get('sender_audit')
         if os.environ.get('LUMENWING_LAUNCHD_LOG'):
@@ -266,7 +282,7 @@ class Launchd:
             # on it made the iOS notifyd take it as an event and activate again, 240,000 times in ten minutes.
             self.event_publishers[request['stream']]['held']=True
             return None
-        if message['id'] not in (0x400000cc,0x400000cf,0x40000324,0x4000012d,0x40000322,0x40000320,0x40000323,0x400002c8,0x400000ce,0x4000032c,0x4000032b,0x400002cc) and not (message['id'] in (0x40000325,0x400002ce) and self.kernel.__dict__.get('task_world') is not None):
+        if message['id'] not in (0x400000cc,0x400000cf,0x40000324,0x4000012d,0x40000322,0x40000320,0x40000321,0x40000323,0x400002c8,0x400000ce,0x4000032c,0x4000032b,0x400002cc) and not (message['id'] in (0x40000325,0x400002ce) and self.kernel.__dict__.get('task_world') is not None):
             import arm64_scout
             # Routine 203 (keys handle, type 7, port, domain-port; no name) first seen 2026-11-19 in r99, the first Xcode run with
             # __CFPREFERENCES_AVOID_DAEMON=1 (Reduce Transparency read from real preferences). Purpose unknown. INFERENCE: answered with
@@ -284,6 +300,21 @@ class Launchd:
         body=out_of_line[0]['data'] if out_of_line and not message['body'] else message['body']
         request=decode_dictionary(bytes(body),[d for d in message['descriptors'] if d.get('kind')!='ool']);self.requests.append(request)
         self.kernel.record(dict(kind='bootstrap',request=request))
+        if message['id']==0x40000321:
+            # Observed from real ServiceManagement SMJobRemove, while
+            # CoreSimulator clears a SimDevice job. Its registered job owner
+            # validates the exact child before delivering termination.
+            if (set(request)-{'wait'}!={'handle','type','name','legacy-service-lookup','attempt-unload-protected'}
+                    or request['type']!=7 or request['handle']!=0
+                    or request['legacy-service-lookup'] is not True
+                    or request['attempt-unload-protected'] is not True
+                    or not isinstance(request['name'],str) or type(request.get('wait',False)) is not bool):
+                raise ValueError(f'SMJobRemove request differs from the measured shape: {request}')
+            name=request['name']
+            from arm64_service_launch import remove_submitted_job
+            error=remove_submitted_job(self,name,wait=request.get('wait',False))
+            if error:self.kernel.record(dict(kind='bootstrap',action='RemoveJob of an unknown job',label=name))
+            return self.success({'error':error})
         if message['id']==0x400000cc:
             # Routine 204, libxpc bootstrap_register2 0x184b77e88..: dictionary name, port, flags (plus handle, type, domain-port from the routine helper);
             # the caller reads only the routine's error. Flags 1 is BOOTSTRAP_PER_PID_SERVICE (bootstrap.h): found by bootstrap_look_up_per_pid, not by
@@ -343,7 +374,7 @@ class Launchd:
         if message['id']==0x400000ce:
             # Routine 206, real bootstrap_check_in3, measured from real CoreFoundation 0x18474af6c for com.apple.dt.Xcode.ServiceProvider, r72. No plist here claims that name. 1102, BOOTSTRAP_UNKNOWN_SERVICE, from memory. Read: on any error real CF makes its own local port and carries on. A name launched here checks in through its own routine, not this one.
             # A launched daemon checks in with it too: real diskarbitrationd. Real libxpc bootstrap_check_in3 reads the reply's "port", and "instance" only if present, so it gets the right its clients already hold, as routine 805 below.
-            launched=self.__dict__.get('launched_services',{}).get(request.get('name'))
+            launched=self.instance_service_port(request.get('name')) or self.__dict__.get('launched_services',{}).get(request.get('name'))
             if launched is not None:
                 if launched['checked_in']:raise ValueError(f"Second bootstrap_check_in of launched service {request['name']!r} is not implemented")
                 launched['checked_in']=True;port=launched['port']
@@ -387,6 +418,10 @@ class Launchd:
             # Routine 718, real libxpc _fetch_xpcservice_info 0x184b7e0b8: {type 6, self true}, asked by a service's real xpc_main about its own job. It reads "identifier" and "xpcservice-dict" from the reply;
             # the second is the XPCService dictionary of the service's real Info.plist, as a job holds it. Only a service launched here has a job: anyone else stops by name, since what real launchd answers them is not read.
             caller=struct.unpack('<8I',self.caller())[5]
+            instance=self.calling_xpc_instance()
+            if instance is not None and request=={'type':6,'self':True}:
+                return self.success({'error':0,'identifier':instance['identifier'],
+                                     'xpcservice-dict':instance['xpcservice']})
             job=next(((name,entry) for name,entry in self.__dict__.get('launched_services',{}).items() if entry.get('pid')==caller),None)
             if job is None or request!={'type':6,'self':True}:raise ValueError(f'xpc job-info routine 718 from pid {caller}, not a launched service, or a new shape: {request}')
             return self.success({'error':0,'identifier':job[0],'xpcservice-dict':job[1]['xpcservice']})
@@ -404,7 +439,7 @@ class Launchd:
                 return self.success({'error':0,'port':MachRecv(port)},[dict(name=port,disposition=16)])
             if set(request)!={'handle','flags','name','type'} or request['handle'] or request['flags'] or request['type']!=6:raise ValueError(f'xpc check-in differs from the measured shape: {request}')
             name=request['name']
-            launched=self.__dict__.get('launched_services',{}).get(name)
+            launched=self.instance_service_port(name) or self.__dict__.get('launched_services',{}).get(name)
             if launched is not None and not launched['checked_in']:
                 # A launched service takes the right its clients already hold, as real launchd hands over the one it made for the job.
                 launched['checked_in']=True;port=launched['port']
@@ -412,9 +447,20 @@ class Launchd:
             if name in self.services:raise ValueError(f'Second check-in of {name!r} is not implemented')
             port=self.kernel.new_port('guest',receive=True,send=True,checked_in=True);self.kernel._port(port);self.services[name]=port
             return self.success({'error':0,'port':MachRecv(port)},[dict(name=port,disposition=16)])
+        if (message['id']==0x40000324 and request.get('type')==5 and request.get('flags')==4
+                and isinstance(request.get('name'),str) and isinstance(request.get('instance'),str)
+                and re.fullmatch(r'[0-9a-f]{32}',request['instance'])):
+            # Measured from libxpc's xpc_connection_set_instance lookup. The
+            # UUID selects an instance of the bundle that declares this name.
+            from arm64_service_launch import launch_xpc_instance
+            port=launch_xpc_instance(self,request['name'],request['instance'])
+            if port is not None:
+                return self.success({'error':0,'port':MachSend(port)},
+                                    [dict(name=port,disposition=20 if self.kernel.ports[port].get('receive') else 19)])
+        published_port = self.named_service_port(request['name']) if request.get('name') else None
         if request.get('name'):
             # Every service asked for, by name and answer, whatever the rolling trace drops: an absent daemon does not stop a run, so this is where it shows.
-            asked=self.__dict__.setdefault('service_lookups',{});answer='provided' if request['name'] in self.services else 'not launchable here' if request['name'] in getattr(self,'pid_domain_services',{}) else 'absent'
+            asked=self.__dict__.setdefault('service_lookups',{});answer='provided' if published_port is not None else 'not launchable here' if request['name'] in getattr(self,'pid_domain_services',{}) else 'absent'
             entry=asked.setdefault(request['name'],dict(name=request['name'],answer=answer,count=0,routine=hex(message['id'])));entry['count']+=1
             entry['answer']=answer
         if request.get('name') and request.get('type')==5 and request.get('handle'):
@@ -431,8 +477,8 @@ class Launchd:
             name=self.per_pid_services.get((request['targetpid'],request['name']));port=self.kernel.ports.get(name)
             if port is None or port['kind']=='dead':return dict(id=0x20000000,body=encode_dictionary({'error':124}))
             return self.success({'error':0,'port':MachSend(name)},[dict(name=name,disposition=20 if port.get('receive') else 19)])
-        if request.get('name') in self.services:
-            name=self.services[request['name']]
+        if published_port is not None:
+            name=published_port
             # A service whose receive right now lives in another task can only be copied, not made here.
             return self.success({'error':0,'port':MachSend(name)},[dict(name=name,disposition=20 if self.kernel.ports[name].get('receive') else 19)])
         if request.get('name') in getattr(self,'pid_domain_services',{}):
@@ -474,6 +520,10 @@ class Launchd:
             # on a Mac). Read 2026-11-30: the iOS 27.2 libxpc holds that name, and the iOS notifyd's bootstrap_check_in failed (141) with none set,
             # without sending anything. A daemon taken from the runtime (arm64_service_launch) is given this name, which is this launchd itself.
             self.services[SIM_LAUNCHD_NAME]=name
+        if os.environ.get('LUMENWING_HOST_DYNAMIC_STORE')=='1':
+            from arm64_system_configuration import DynamicStore
+            self.system_configuration=DynamicStore(self.kernel)
+            self.services[DynamicStore.LABEL]=self.system_configuration.port
         from arm64_windowserver import WindowServer
         self.windowserver=WindowServer(self.kernel)
         self.services.update({key:self.windowserver.port for key in ('com.apple.windowserver.active','com.apple.windowserver')})

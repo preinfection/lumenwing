@@ -12,6 +12,10 @@ PAGE=4096; MAX_BYTES=256*1024*1024; UINT64_MASK=(1<<64)-1
 
 class UnavailableArchitecture(ValueError): pass
 
+def select_arm64_slice(slices, allow_arm64e):
+    choices = [image for image in slices or () if image['arch']=='arm64' and (allow_arm64e or not image['arm64e'])]
+    return min(choices, key=lambda image: image['cpuSubtype'] & 0xffffff, default=None)
+
 _VIEW_BASES={}
 def view_bases(root,depth=5):
     """walk_bases, kept for this process and the tasks forked from it (it was 11% of an iOS process's start). The run's own writable home, which
@@ -24,15 +28,26 @@ def view_bases(root,depth=5):
 def walk_bases(root,depth=5):
     """Real directories a library root's view covers: the root, plus targets of symlinks staged inside it near the top, as
     MobileDevice's root has for /Library/Apple/System. Such a link is part of the view, so it may leave the root's own tree."""
-    import os
     base=os.path.realpath(str(root)); bases=[base]
-    for folder,folders,files in os.walk(base):
-        if folder[len(base):].count(os.sep)>=depth: folders[:]=[]; continue
-        for name in folders+files:
-            path=os.path.join(folder,name)
-            if os.path.islink(path) and os.path.isdir(path):
-                target=os.path.realpath(path)
-                if target!=base and not target.startswith(base+os.sep) and target not in bases: bases.append(target)
+    pending=[(base,0)]
+    while pending:
+        folder,level=pending.pop()
+        if level>=depth:continue
+        directories=[]
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            if entry.is_dir():
+                                target=os.path.realpath(entry.path)
+                                if target!=base and not target.startswith(base+os.sep) and target not in bases:
+                                    bases.append(target)
+                        elif entry.is_dir(follow_symlinks=False):
+                            directories.append(entry.path)
+                    except OSError:continue
+        except OSError:continue
+        pending.extend((directory,level+1) for directory in reversed(directories))
     return bases
 
 class Image:
@@ -40,10 +55,8 @@ class Image:
         self.path=Path(path).resolve(); self.slide=slide; self.dependencies=[]
         self.ensure=None; self._mapped_file=None; self.unsigned_auth=allow_arm64e
         slices=audit.read_macho(self.path)
-        choices=[s for s in slices or [] if s['arch']=='arm64' and (not s['arm64e'] or allow_arm64e)]
-        if len(choices)>1: choices=[min(choices,key=lambda s:s['cpuSubtype']&0xffffff)] # The lowest subtype, so plain arm64 first: see arm64-experiment.py.
-        if len(choices)!=1: raise UnavailableArchitecture(f'ARM64 library slice unavailable: {self.path}')
-        self.info=choices[0]
+        self.info=select_arm64_slice(slices,allow_arm64e)
+        if self.info is None: raise UnavailableArchitecture(f'ARM64 library slice unavailable: {self.path}')
         if self.info['encrypted']: raise ValueError('Encrypted library is unsupported')
         with self.path.open('rb') as file:
             magic=file.read(4); base=0; length=self.path.stat().st_size
@@ -632,7 +645,7 @@ class Loader:
                     raise ValueError('Initializer is outside its image executable segments')
                 jobs.append(target)
         return jobs
-    def take_initializers(self):
+    def take_initializers(self,roots=None):
         from arm64_callbacks import Invocation
         native=self.native_runtime; calls=[]
         if native:
@@ -646,12 +659,12 @@ class Loader:
                 if calls: calls[-1].complete=lambda path=system.path:self.initialized.add(path)
                 return calls
             # dyld's notifyLoad: load observers, then objc4, then each image's +load and initializers.
-            fresh=[image for image in self.bottom_up() if image.path not in self.initializers_scheduled]
+            fresh=[image for image in self.bottom_up(roots) if image.path not in self.initializers_scheduled]
             calls.extend(self.bridge.image_notifier_calls(self.bridge.image_notifiers,[i for i in fresh if i.path not in self.load_notified]))
-            self.load_notified.update(i.path for i in self.bottom_up())
+            self.load_notified.update(i.path for i in self.bottom_up(roots))
             mapped=self.bridge.objc_mapped_call(self.take_unmapped_objc_images()) if self.bridge.objc_mapped is not None else None
             if mapped is not None: calls.append(mapped)
-        for image in self.bottom_up():
+        for image in self.bottom_up(roots):
             if image.path in self.initializers_scheduled: continue
             self.operation=dict(phase='scheduling-initializers',image=str(image.path))
             start=len(calls)
@@ -674,12 +687,29 @@ class Loader:
     def take_initializers_for(self,image):
         """What dlopen runs before it returns, per dyld's runInitializersBottomUpPlusUpwardLinks: newly loaded
         images, then whatever in the opened image's closure has not started, even if already scheduled by an outer load."""
-        calls=self.take_initializers()
+        # A nested dlopen initializes its own dependency closure. Scheduling the
+        # entire launch graph here can run unrelated constructors during libSystem
+        # initialization, before their C++ runtime has initialized.
+        calls=self.take_initializers([image])
         for member in self.bottom_up([image]):
             for call in self.pending_initializers.pop(member.path,()): calls.append(call.claim())
         return calls
     def image_containing(self,address):
-        return next((i for i in self.images if hasattr(i,'segments') and any(prot and vm+i.slide<=address<vm+i.slide+size for vm,size,off,length,prot in i.segments)),None)
+        hits = self.__dict__.setdefault('image_address_hits', {})
+        image = hits.get(address)
+        if image is not None:
+            return image
+        for image in self.images:
+            if not any(prot and vm + image.slide <= address < vm + image.slide + size
+                       for vm, size, _, _, prot in getattr(image, 'segments', ())):
+                continue
+            # Loaded images are appended in lookup order. A later image cannot
+            # supersede a positive match, while a miss can change after dlopen.
+            if len(hits) >= 8192:
+                hits.clear()
+            hits[address] = image
+            return image
+        return None
     # <dlfcn.h>. Darling's copy of Apple's header and dyld's DyldAPIs.cpp agree on these.
     RTLD_LOCAL=4; RTLD_NOLOAD=0x10; RTLD_FIRST=0x100
     RTLD_NEXT=(1<<64)-1; RTLD_DEFAULT=(1<<64)-2; RTLD_SELF=(1<<64)-3; RTLD_MAIN_ONLY=(1<<64)-5

@@ -25,6 +25,8 @@ def native_pacga():
     call.restype=ctypes.c_int
     registers=(ctypes.c_int*31)(*X)
     def execute(machine,address,instruction):
+        if getattr(machine,'macrun_shared_backend',False):
+            return machine.native_helpers.execute_pacga(library,address,instruction,PACGA_KEY)
         error=call(machine._uch,uclib.uc_reg_read,uclib.uc_reg_write,registers,regs.UC_ARM64_REG_SP,regs.UC_ARM64_REG_PC,address,instruction,PACGA_KEY)
         if error:raise ValueError(f'Native PACGA failed with error {error}')
     return execute
@@ -45,6 +47,8 @@ def install_native_interrupt(machine,callback):
         if status:raise ValueError(f'Cannot configure TCG PACGA: Unicorn error {status}')
         machine.macrun_tcg_pacga=True
     if os.environ.get('LUMENWING_NATIVE_PAC_INTERRUPT')!='1':return False
+    if getattr(machine,'macrun_shared_backend',False):
+        return machine.native_helpers.install_pac_interrupt(os.environ['LUMENWING_PAC_LIBRARY'],PACGA_KEY,callback)
     import ctypes
     from unicorn import UC_HOOK_INTR
     from unicorn.unicorn_py3.unicorn import uclib,uccallback

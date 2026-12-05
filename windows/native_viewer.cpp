@@ -1,6 +1,7 @@
 // Native Win32 presentation, input collection and distinct-frame FPS accounting.
 // Network authentication and source-epoch validation stay in the launcher.
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #define UNICODE
 #define _WIN32_WINNT 0x0602
 #include <windows.h>
@@ -22,13 +23,24 @@
 #include <vector>
 
 struct Receipt { uint64_t sequence,drawn,completed; unsigned char hash[32]; };
+struct Snapshot { Receipt receipt;uint64_t captured,bytes;int width,height; };
 struct Input { uint64_t sequence; uint32_t type,vk,scan,flags; double x,y; int32_t lines,clicks; wchar_t text[8]; };
+struct TimedInput { Input event; uint64_t qpc_ns; };
 struct Timing { uint64_t sequence,qpc_ns,unix_ns,period_ns; };
 struct Image { uint64_t sequence=0;int width=0,height=0;std::vector<unsigned char> bytes; };
 static std::mutex gate;
-static Image pending,front;
+static Image pending,front,spare;
+static Receipt snapshot_frame_receipt{};
+static Snapshot snapshot{};
+static std::vector<unsigned char> snapshot_pixels;
 static std::deque<Receipt> receipts;
-static std::deque<Input> inputs;
+static std::deque<TimedInput> inputs;
+static Input held_touch{};
+static UINT32 contact_pointer=0;
+static std::vector<Input> held_keys;
+static int wheel_remainder=0;
+static DWORD previous_click=0;
+static Input previous_down{};
 static std::thread ui;
 static std::thread timing_worker;
 static Timing timing{};
@@ -47,7 +59,7 @@ static BCRYPT_ALG_HANDLE sha=nullptr;
 static LARGE_INTEGER frequency;
 static std::deque<uint64_t> samples;
 static std::array<unsigned char,32> previous_hash{};
-static bool have_hash=false,enable_input=false,test_window=false,gpu_window=false;
+static bool have_hash=false,enable_input=false,simulator_input=false,test_window=false,gpu_window=false,snapshots=false;
 struct GpuCompletion { uint64_t sequence;int width,height;std::array<unsigned char,32> hash; };
 static std::deque<GpuCompletion> gpu_completions;
 static uint64_t shown_sequence=0,last_draw=0;
@@ -138,7 +150,13 @@ static void paint(HWND hwnd) {
     if(IsIconic(hwnd) || !IsWindowVisible(hwnd) || rect.right<=0 || rect.bottom<=0){EndPaint(hwnd,&ps);return;}
     if(gpu_window){EndPaint(hwnd,&ps);return;}
     bool next=false;
-    {std::lock_guard<std::mutex> lock(gate);if(pending.sequence){front=std::move(pending);pending=Image{};next=true;}}
+    {
+        std::lock_guard<std::mutex> lock(gate);
+        if(pending.sequence){
+            if(front.bytes.capacity()>spare.bytes.capacity())front.bytes.swap(spare.bytes);
+            front=std::move(pending);pending=Image{};next=true;
+        }
+    }
     int left,top,width,height;
     if(fit(hwnd,left,top,width,height)) {
         int cw=rect.right,ch=rect.bottom;
@@ -161,48 +179,169 @@ static void paint(HWND hwnd) {
     EndPaint(hwnd,&ps);
     if(next && !failed){
         Receipt receipt{};receipt.sequence=front.sequence;receipt.drawn=nanoseconds(ticks());
-        if(!hash_frame(front.bytes.data(),front.bytes.size(),receipt.hash) || FAILED(DwmFlush())){failed=true;return;}
-        receipt.completed=nanoseconds(ticks());shown_sequence=front.sequence;
+        if(FAILED(DwmFlush())){failed=true;return;}
+        const uint64_t composed=ticks();
+        receipt.completed=nanoseconds(composed);
+        if(!hash_frame(front.bytes.data(),front.bytes.size(),receipt.hash)){failed=true;return;}
+        shown_sequence=front.sequence;
+        if(snapshots)snapshot_frame_receipt=receipt;
         if(!have_hash || memcmp(previous_hash.data(),receipt.hash,32)){
-            uint64_t now=ticks();last_interval=last_draw?double(now-last_draw)*1000/frequency.QuadPart:0;
-            last_draw=now;memcpy(previous_hash.data(),receipt.hash,32);have_hash=true;samples.push_back(now);
+            last_interval=last_draw?double(composed-last_draw)*1000/frequency.QuadPart:0;
+            last_draw=composed;memcpy(previous_hash.data(),receipt.hash,32);have_hash=true;samples.push_back(composed);
             std::lock_guard<std::mutex> lock(gate);
             if(receipts.size()==1024)failed=true;else receipts.push_back(receipt);
         }
         title(hwnd);
     }
 }
-static void collect(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
-    if(!enable_input || !shown_sequence)return;
-    Input event{};event.sequence=shown_sequence;
-    if(message==WM_KEYDOWN || message==WM_KEYUP || message==WM_SYSKEYDOWN || message==WM_SYSKEYUP){
-        event.type=(message==WM_KEYDOWN || message==WM_SYSKEYDOWN)?6:7;event.vk=uint32_t(wp);event.scan=(lp>>16)&255;
-        BYTE keys[256];GetKeyboardState(keys);
-        event.flags=(keys[VK_CAPITAL]&1)?0x10000:0;
-        for(auto pair:{std::pair<int,uint32_t>{VK_SHIFT,0x20000},{VK_CONTROL,0x40000},{VK_MENU,0x80000},{VK_LWIN,0x100000},{VK_RWIN,0x100000}})
-            if(keys[pair.first]&128)event.flags|=pair.second;
-        if(ToUnicode(event.vk,event.scan,keys,event.text,7,4)<=0)event.text[0]=0;
-    }else{
-        POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};if(message==WM_MOUSEWHEEL)ScreenToClient(hwnd,&point);
-        int left,top,width,height;if(!fit(hwnd,left,top,width,height))return;
-        bool release=message==WM_LBUTTONUP;
-        if(!release && (point.x<left || point.x>=left+width || point.y<top || point.y>=top+height))return;
-        event.x=std::clamp(int(point.x)-left,0,width-1)*double(front.width)/width;
-        event.y=std::clamp(int(point.y)-top,0,height-1)*double(front.height)/height;
-        if(message==WM_LBUTTONDOWN){
-            static DWORD previous=0;static double x=0,y=0;static int clicks=0;
-            DWORD now=GetMessageTime();
-            clicks=previous && now-previous<=GetDoubleClickTime() && std::abs(x-event.x)<=4 && std::abs(y-event.y)<=4 && clicks<3?clicks+1:1;
-            previous=now;x=event.x;y=event.y;event.type=1;event.clicks=clicks;SetCapture(hwnd);
-        }
-        if(release){event.type=2;ReleaseCapture();}
-        if(message==WM_MOUSEMOVE)event.type=(wp&MK_LBUTTON)?4:3;
-        if(message==WM_MOUSEWHEEL){event.type=5;static int remainder=0;remainder+=GET_WHEEL_DELTA_WPARAM(wp);
-            event.lines=(remainder/WHEEL_DELTA)*3;remainder%=WHEEL_DELTA;if(!event.lines)return;}
-    }
+static void enqueue_input(const Input &event) {
+    TimedInput queued{event,nanoseconds(ticks())};
     std::lock_guard<std::mutex> lock(gate);
-    if(!inputs.empty() && (event.type==3 || event.type==4) && inputs.back().type==event.type && inputs.back().sequence==event.sequence)inputs.back()=event;
-    else if(inputs.size()==256)failed=true;else inputs.push_back(event);
+    if(event.type==3){
+        if(!inputs.empty() && inputs.back().event.type==3){inputs.back()=queued;return;}
+        if(inputs.size()>=256)return;
+    }
+    inputs.push_back(queued);
+    // Stop accepting ordinary input if the consumer cannot keep up. Leave the
+    // queue and its eventual releases available to drain, even after close.
+    if(inputs.size()>=512)failed=true;
+}
+static void release_touch(HWND hwnd,bool release_capture) {
+    if(!held_touch.sequence)return;
+    held_touch.type=2;
+    enqueue_input(held_touch);
+    held_touch={};
+    contact_pointer=0;
+    if(release_capture && GetCapture()==hwnd)ReleaseCapture();
+}
+static void cancel_input(HWND hwnd) {
+    release_touch(hwnd,true);
+    for(auto key=held_keys.rbegin();key!=held_keys.rend();++key){
+        auto release=*key;
+        release.type=7;
+        release.text[0]=0;
+        if(!simulator_input)release.scan&=255;
+        // AppKit receives releases in reverse press order, with no stale
+        // modifier state left over from the inactive Windows window.
+        release.flags=0;
+        if(shown_sequence)release.sequence=shown_sequence;
+        enqueue_input(release);
+    }
+    held_keys.clear();
+    wheel_remainder=0;
+    previous_click=0;
+}
+static void collect_key(UINT message,WPARAM wp,LPARAM lp) {
+    Input event{};
+    event.sequence=shown_sequence;
+    const bool down=message==WM_KEYDOWN || message==WM_SYSKEYDOWN;
+    event.type=down?6:7;
+    event.vk=uint32_t(wp);
+    const uint32_t physical_scan=(lp>>16)&511;
+    event.scan=simulator_input?physical_scan:physical_scan&255;
+    auto held=std::find_if(held_keys.begin(),held_keys.end(),[&](const Input &key){
+        return key.vk==event.vk && key.scan==physical_scan;
+    });
+    if(down && (held!=held_keys.end() || (lp&(1L<<30)))){
+        if(simulator_input || held==held_keys.end())return;
+    }else if(!down && held==held_keys.end())return;
+    BYTE keys[256]{};
+    GetKeyboardState(keys);
+    event.flags=(keys[VK_CAPITAL]&1)?0x10000:0;
+    for(auto pair:{std::pair<int,uint32_t>{VK_SHIFT,0x20000},{VK_CONTROL,0x40000},{VK_MENU,0x80000},{VK_LWIN,0x100000},{VK_RWIN,0x100000}})
+        if(keys[pair.first]&128)event.flags|=pair.second;
+    if(!simulator_input && ToUnicode(event.vk,event.scan,keys,event.text,7,4)<=0)event.text[0]=0;
+    if(down && held==held_keys.end()){
+        Input key=event;
+        key.scan=physical_scan;
+        held_keys.push_back(key);
+    }else if(!down)held_keys.erase(held);
+    enqueue_input(event);
+}
+static bool position_pointer(HWND hwnd,POINT point,bool clamp,Input &event) {
+    int left,top,width,height;
+    if(!fit(hwnd,left,top,width,height))return false;
+    if(!clamp && (point.x<left || point.x>=left+width || point.y<top || point.y>=top+height))return false;
+    const double center=simulator_input?0.5:0.0;
+    event.sequence=shown_sequence;
+    event.x=(std::clamp(int(point.x)-left,0,width-1)+center)*front.width/width;
+    event.y=(std::clamp(int(point.y)-top,0,height-1)+center)*front.height/height;
+    return true;
+}
+static void collect_pointer(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
+    if(contact_pointer)return; // Native touch or pen already owns this contact.
+    const bool held=held_touch.sequence!=0;
+    const bool release=message==WM_LBUTTONUP;
+    if(release && !held)return;
+    if(message==WM_LBUTTONDOWN && held)return;
+    if(message==WM_MOUSEMOVE && !held && (simulator_input || (wp&MK_LBUTTON)))return;
+    if(simulator_input && held && message==WM_MOUSEWHEEL)return;
+    POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+    if(message==WM_MOUSEWHEEL && !ScreenToClient(hwnd,&point))return;
+    const bool dragging=held && message==WM_MOUSEMOVE;
+    Input event{};
+    if(!position_pointer(hwnd,point,release || dragging,event)){
+        if(release)release_touch(hwnd,true);
+        return;
+    }
+    if(message==WM_LBUTTONDOWN){
+        SetCapture(hwnd);
+        if(GetCapture()!=hwnd)return;
+        DWORD now=GetMessageTime();
+        event.type=1;
+        event.clicks=previous_click && now-previous_click<=GetDoubleClickTime() &&
+            std::abs(previous_down.x-event.x)<=4 && std::abs(previous_down.y-event.y)<=4 && previous_down.clicks<3?
+            previous_down.clicks+1:1;
+        previous_click=now;
+        previous_down=held_touch=event;
+    }else if(release){
+        held_touch=event;
+        release_touch(hwnd,true);
+        return;
+    }else if(message==WM_MOUSEMOVE){
+        event.type=dragging?4:3;
+        if(dragging)held_touch=event;
+    }else{
+        event.type=5;
+        wheel_remainder+=GET_WHEEL_DELTA_WPARAM(wp);
+        event.lines=(wheel_remainder/WHEEL_DELTA)*3;
+        wheel_remainder%=WHEEL_DELTA;
+        if(!event.lines)return;
+    }
+    enqueue_input(event);
+}
+static void collect_contact(HWND hwnd,UINT message,WPARAM wp) {
+    UINT32 id=GET_POINTERID_WPARAM(wp);
+    bool begin=message==WM_POINTERDOWN;
+    bool end=message==WM_POINTERUP;
+    if(begin?held_touch.sequence!=0:id!=contact_pointer || !contact_pointer)return;
+    POINTER_INFO info{};
+    if(!GetPointerInfo(id,&info) || (info.pointerType!=PT_TOUCH && info.pointerType!=PT_PEN) ||
+        (info.pointerFlags&POINTER_FLAG_CANCELED)){
+        if(!begin)release_touch(hwnd,false);
+        return;
+    }
+    if(begin && !(info.pointerFlags&POINTER_FLAG_FIRSTBUTTON))return;
+    Input event{};
+    POINT point=info.ptPixelLocation;
+    if(!ScreenToClient(hwnd,&point) || !position_pointer(hwnd,point,!begin,event)){
+        if(end)release_touch(hwnd,false);
+        return;
+    }
+    event.type=begin?1:end?2:4;
+    event.clicks=begin?1:0;
+    held_touch=event;
+    contact_pointer=id;
+    if(end)release_touch(hwnd,false);
+    else enqueue_input(event);
+}
+static void capture_snapshot(HWND hwnd) {
+    if(!snapshot_frame_receipt.sequence || front.sequence!=snapshot_frame_receipt.sequence ||
+        front.bytes.empty() || failed || IsIconic(hwnd) || !IsWindowVisible(hwnd))return;
+    std::lock_guard<std::mutex> lock(gate);
+    if(!snapshot_pixels.empty())return;
+    snapshot_pixels=front.bytes;
+    snapshot={snapshot_frame_receipt,nanoseconds(ticks()),snapshot_pixels.size(),front.width,front.height};
 }
 static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
     if(message==WM_PAINT){paint(hwnd);return 0;}
@@ -225,18 +364,48 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
         }
         title(hwnd);return 0;
     }
+    if(message==WM_DPICHANGED && simulator_input){
+        const auto &bounds=*reinterpret_cast<const RECT *>(lp);
+        SetWindowPos(hwnd,nullptr,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
+            SWP_NOZORDER|SWP_NOACTIVATE);
+        return 0;
+    }
     if(message==WM_SIZE){InvalidateRect(hwnd,nullptr,FALSE);return 0;}
     if(message==WM_TIMER){title(hwnd);if(failed)DestroyWindow(hwnd);return 0;}
-    if(message==WM_DESTROY){PostQuitMessage(0);return 0;}
+    if(message==WM_DESTROY){cancel_input(hwnd);PostQuitMessage(0);return 0;}
     if(message==WM_CLOSE){DestroyWindow(hwnd);return 0;}
+    if(message==WM_KILLFOCUS || message==WM_CANCELMODE)cancel_input(hwnd);
+    if(message==WM_CAPTURECHANGED && !contact_pointer)release_touch(hwnd,false);
+    if(snapshots && wp==VK_F11 && (message==WM_KEYDOWN || message==WM_KEYUP)){
+        if(message==WM_KEYDOWN && !(lp&(1L<<30)))capture_snapshot(hwnd);
+        return 0;
+    }
+    if(simulator_input){
+        if(message==WM_POINTERCAPTURECHANGED){
+            if(contact_pointer && contact_pointer==GET_POINTERID_WPARAM(wp))release_touch(hwnd,false);
+            return 0;
+        }
+        if(message==WM_POINTERDOWN || message==WM_POINTERUPDATE || message==WM_POINTERUP){
+            if(shown_sequence && !failed)collect_contact(hwnd,message,wp);
+            return 0;
+        }
+    }
     if(message==WM_MOUSEMOVE || message==WM_MOUSEWHEEL || message==WM_LBUTTONDOWN || message==WM_LBUTTONUP ||
-       message==WM_KEYDOWN || message==WM_KEYUP || message==WM_SYSKEYDOWN || message==WM_SYSKEYUP){collect(hwnd,message,wp,lp);return 0;}
+       message==WM_KEYDOWN || message==WM_KEYUP || message==WM_SYSKEYDOWN || message==WM_SYSKEYUP){
+        if(!enable_input || !shown_sequence || failed)return DefWindowProcW(hwnd,message,wp,lp);
+        if(message==WM_KEYDOWN || message==WM_KEYUP || message==WM_SYSKEYDOWN || message==WM_SYSKEYUP){
+            // Let Windows handle Alt+F4 without stranding a guest modifier.
+            if(message==WM_SYSKEYDOWN && wp==VK_F4)return DefWindowProcW(hwnd,message,wp,lp);
+            collect_key(message,wp,lp);
+        }else collect_pointer(hwnd,message,wp,lp);
+        return 0;
+    }
     return DefWindowProcW(hwnd,message,wp,lp);
 }
 extern "C" {
 struct PixelProof { unsigned char hash[32];uint64_t nonzero,alpha_nonzero; };
 static_assert(sizeof(PixelProof)==48,"pixel proof ABI");
-__declspec(dllexport) int macrun_viewer_abi() { return 5; }
+__declspec(dllexport) int macrun_viewer_abi() { return 7; }
 __declspec(dllexport) void *macrun_viewer_gpu_window() { return gpu_window?window.load():nullptr; }
 __declspec(dllexport) int macrun_viewer_gpu_complete(uint64_t sequence,int width,int height,const void *hash) {
     if(!gpu_window||!running||failed||!hash||!sequence||width<1||height<1||width>4096||height>4096)return 0;
@@ -266,11 +435,20 @@ __declspec(dllexport) int macrun_viewer_prepare_pixels(const void *raw,uint64_t 
 }
 __declspec(dllexport) int macrun_viewer_start(int input,int test) {
     if(ui.joinable())return 0;
-    pending=Image{};front=Image{};receipts.clear();inputs.clear();samples.clear();gpu_completions.clear();
+    pending=Image{};front=Image{};spare=Image{};receipts.clear();inputs.clear();samples.clear();gpu_completions.clear();
+    snapshot_frame_receipt={};snapshot={};snapshot_pixels.clear();
+    held_touch={};held_keys.clear();contact_pointer=0;wheel_remainder=0;previous_click=0;previous_down={};
     timing=Timing{};timing_udp=false;
     have_hash=false;shown_sequence=last_draw=0;last_interval=0;
-    enable_input=input!=0;test_window=(test&1)!=0;gpu_window=(test&2)!=0;failed=false;ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!ready)return 0;
+    enable_input=input!=0;simulator_input=input==2;test_window=(test&1)!=0;gpu_window=(test&2)!=0;
+    snapshots=(test&4)!=0 && !gpu_window;failed=false;
+    ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!ready)return 0;
     ui=std::thread([]{
+        if(simulator_input){
+            using SetDpi=HANDLE (WINAPI *)(HANDLE);
+            auto set_dpi=reinterpret_cast<SetDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"SetThreadDpiAwarenessContext"));
+            if(set_dpi)set_dpi(reinterpret_cast<HANDLE>(-4)); // Per-monitor aware v2.
+        }
         QueryPerformanceFrequency(&frequency);
         if(BCryptOpenAlgorithmProvider(&sha,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0){failed=true;SetEvent(ready);return;}
         HINSTANCE instance=GetModuleHandleW(nullptr);WNDCLASSW type{};type.lpfnWndProc=procedure;
@@ -287,14 +465,38 @@ __declspec(dllexport) int macrun_viewer_start(int input,int test) {
 __declspec(dllexport) int macrun_viewer_present(const void *bytes,int width,int height,int stride,uint64_t sequence) {
     if(gpu_window || !running || failed || !bytes || width<1 || height<1 || width>4096 || height>4096 || stride!=width*4 || !sequence)return 0;
     Image image;image.sequence=sequence;image.width=width;image.height=height;
+    {std::lock_guard<std::mutex> lock(gate);image.bytes.swap(spare.bytes);}
     const auto *source=static_cast<const unsigned char *>(bytes);image.bytes.assign(source,source+size_t(stride)*height);
-    {std::lock_guard<std::mutex> lock(gate);pending=std::move(image);}PostMessageW(window,WM_APP,0,0);return 1;
+    {
+        std::lock_guard<std::mutex> lock(gate);
+        if(pending.bytes.capacity()>spare.bytes.capacity())pending.bytes.swap(spare.bytes);
+        pending=std::move(image);
+    }
+    PostMessageW(window,WM_APP,0,0);return 1;
 }
 __declspec(dllexport) int macrun_viewer_receipt(Receipt *out) {
     std::lock_guard<std::mutex> lock(gate);if(receipts.empty())return 0;*out=receipts.front();receipts.pop_front();return 1;
 }
-__declspec(dllexport) int macrun_viewer_input(Input *out) {
-    std::lock_guard<std::mutex> lock(gate);if(inputs.empty())return 0;*out=inputs.front();inputs.pop_front();return 1;
+__declspec(dllexport) int macrun_viewer_input_timed(Input *out,uint64_t *time) {
+    std::lock_guard<std::mutex> lock(gate);
+    if(inputs.empty())return 0;
+    *out=inputs.front().event;
+    if(time)*time=inputs.front().qpc_ns;
+    inputs.pop_front();
+    return 1;
+}
+__declspec(dllexport) int macrun_viewer_input(Input *out) { return macrun_viewer_input_timed(out,nullptr); }
+__declspec(dllexport) int macrun_viewer_snapshot(Snapshot *info,void *pixels,uint64_t capacity,uint64_t sequence) {
+    if(!info)return 0;
+    std::lock_guard<std::mutex> lock(gate);
+    if(snapshot_pixels.empty())return 0;
+    if(pixels){
+        if(sequence!=snapshot.receipt.sequence || capacity<snapshot.bytes)return 0;
+        memcpy(pixels,snapshot_pixels.data(),snapshot_pixels.size());
+        snapshot_pixels.clear();
+    }
+    *info=snapshot;
+    return 1;
 }
 __declspec(dllexport) int macrun_viewer_running() { return failed?-1:running?1:0; }
 __declspec(dllexport) int macrun_viewer_enable_timing() {
@@ -317,6 +519,7 @@ __declspec(dllexport) uint32_t macrun_viewer_read_pixel(int x,int y) {
 __declspec(dllexport) void macrun_viewer_close() {
     HWND hwnd=window;if(hwnd)PostMessageW(hwnd,WM_CLOSE,0,0);if(ui.joinable())ui.join();
     if(timing_worker.joinable())timing_worker.join();
+    {std::lock_guard<std::mutex> lock(gate);spare=Image{};}
     if(ready){CloseHandle(ready);ready=nullptr;}
 }
 }

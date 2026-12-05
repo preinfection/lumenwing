@@ -1,5 +1,5 @@
 """One authenticated local graphics session using the actual Windows Vulkan driver."""
-import argparse,ctypes as c,hmac,json,os,secrets,socket,sys
+import argparse,ctypes as c,hmac,json,os,secrets,select,socket,sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'wsl'))
 from arm64_metal_rpc import RemoteExecutor,receive_exact,receive_packet,send_packet
@@ -13,6 +13,7 @@ p.add_argument('--timing-descriptor-base',type=Path);p.add_argument('--input-str
 p.add_argument('--input-log',type=Path);p.add_argument('--snapshot-directory',type=Path)
 p.add_argument('--timings',type=Path,help='Record native Windows operation timings, separately from rendered FPS')
 p.add_argument('--native-dispatch-library',type=Path)
+p.add_argument('--zstd-library',type=Path,help='Lossless compression for large graphics replies')
 p.add_argument('--gpu-presentation',action='store_true',help='Experimental Vulkan swapchain presentation; retains diagnostic readback')
 args=p.parse_args();local_stream_host(args.host)
 if args.gpu_presentation:
@@ -22,6 +23,10 @@ if args.native_viewer_library and not args.presentation_log:p.error('Native wind
 if os.name!='nt':raise SystemExit('Native Windows Metal server must run on Windows')
 directories=[os.add_dll_directory(path) for path in args.dll_directory]
 native=c.CDLL(str(args.library.resolve()));presenter=None
+codec=None
+if args.zstd_library:
+    from arm64_zstd import Zstandard
+    codec=Zstandard(args.zstd_library.resolve())
 if args.native_viewer_library:
     from native_frame_presenter import NativePresenter
     presenter=NativePresenter(args.native_viewer_library,args.presentation_log,timing_base=args.timing_descriptor_base,
@@ -36,6 +41,7 @@ try:
     with socket.socket() as listener:
         listener.bind((args.host,0));listener.listen(4)
         config=dict(version=1,host=args.host,port=listener.getsockname()[1],token=token.hex())
+        if codec is not None:config['compression']='zstd'
         args.descriptor.parent.mkdir(parents=True,exist_ok=True)
         temporary=args.descriptor.with_suffix('.tmp');temporary.write_text(json.dumps(config));os.replace(temporary,args.descriptor)
         print('Native graphics session ready',flush=True)
@@ -48,13 +54,15 @@ try:
             peer.close()
         with peer:
             peer.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1);peer.settimeout(120)
-            while True:
+            # An idle compositor can sleep for hours. Apply the transport timeout
+            # only after bytes start arriving for the next bounded request.
+            while select.select([peer],[],[])[0]:
                 try:request,payloads=receive_packet(peer)
                 except EOFError:break
                 try:reply,outputs=executor.execute(request,payloads)
                 except Exception as error:
                     send_packet(peer,dict(fatal=str(error)));raise
-                send_packet(peer,reply,outputs)
+                send_packet(peer,reply,outputs,codec if request.get('accept_compression')=='zstd' else None)
 finally:
     executor.close()
     if presenter:presenter.close()

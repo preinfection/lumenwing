@@ -28,7 +28,7 @@ def receive_exact(peer, size, *, mutable=False):
     return buffer if mutable else bytes(buffer)
 
 
-def receive_frame(peer, allow_synthetic=False, *, mutable_pixels=False):
+def receive_frame(peer, allow_synthetic=False, *, mutable_pixels=False, zstd=None):
     size, = struct.unpack('!I', receive_exact(peer, 4))
     if not 0 < size <= HEADER_LIMIT:
         raise ValueError('Frame stream metadata length is invalid')
@@ -36,7 +36,31 @@ def receive_frame(peer, allow_synthetic=False, *, mutable_pixels=False):
     validate(header)
     if header['source'] == 'synthetic' and not allow_synthetic:
         raise ValueError('Synthetic frame rejected; use --allow-synthetic only for labelled viewer tests')
-    return Frame(header, receive_exact(peer, header['stride'] * header['height'],mutable=mutable_pixels))
+    raster_size = header['stride'] * header['height']
+    if 'frame_transport' not in header:
+        return Frame(header, receive_exact(peer, raster_size, mutable=mutable_pixels))
+    transport = header.pop('frame_transport')
+    if not isinstance(transport, dict) or transport.get('encoding') != 'zstd' or zstd is None:
+        raise ValueError('Frame stream encoding is unsupported')
+    encoded_size = transport.get('size')
+    if type(encoded_size) is not int or not 0 < encoded_size < raster_size:
+        raise ValueError('Invalid compressed frame stream size')
+    pixels = zstd.decompress(receive_exact(peer, encoded_size, mutable=True), raster_size)
+    return Frame(header, pixels.obj if mutable_pixels else bytes(pixels))
+
+
+def frame_buffers(frame, zstd=None):
+    header = frame.metadata
+    pixels = frame.pixels
+    if zstd is not None and len(pixels) >= 16384:
+        encoded = zstd.compress(pixels)
+        if len(encoded) < len(pixels) - 4096:
+            header = dict(header, frame_transport={'encoding': 'zstd', 'size': len(encoded)})
+            pixels = encoded
+    serialized = json.dumps(header, separators=(',', ':')).encode()
+    if len(serialized) > HEADER_LIMIT:
+        raise ValueError('Frame stream metadata exceeds 16 KiB')
+    return struct.pack('!I', len(serialized)) + serialized, pixels
 
 
 def send_buffers(peer, buffers):
@@ -78,7 +102,7 @@ def stream_endpoint(descriptor):
 
 
 class FrameStreamPublisher:
-    def __init__(self, descriptor, bind_host=None):
+    def __init__(self, descriptor, bind_host=None, *, zstd=None):
         self.descriptor = pathlib.Path(descriptor)
         bind_host=local_stream_host(bind_host or os.environ.get('LUMENWING_FRAME_BIND','127.0.0.1'))
         self.listener = socket.socket()
@@ -88,6 +112,7 @@ class FrameStreamPublisher:
         self.condition = threading.Condition()
         self.closed = False
         self.token = secrets.token_bytes(TOKEN_BYTES)
+        self.zstd = zstd
         self.descriptor_data = dict(version=1)
         descriptor_created = False
         try:
@@ -113,12 +138,14 @@ class FrameStreamPublisher:
             raise
 
     def publish(self, metadata, pixels):
+        if 'frame_transport' in metadata:
+            raise ValueError('Frame stream metadata includes a reserved field')
         frame = frame_record(metadata, pixels)
-        header = json.dumps(frame.metadata, separators=(',', ':')).encode()
-        if len(header) > HEADER_LIMIT:
+        raw = frame_buffers(frame)
+        if self.zstd is not None and len(raw[0]) > HEADER_LIMIT - 128:
             raise ValueError('Frame stream metadata exceeds 16 KiB')
         with self.condition:
-            self.latest = (struct.pack('!I', len(header)) + header, frame.pixels)
+            self.latest = (frame, raw)
             self.condition.notify()
         return frame.metadata['frame']
 
@@ -159,7 +186,8 @@ class FrameStreamPublisher:
                     if selector.select(0):
                         return
                     continue
-                send_buffers(peer,frame)
+                source, raw = frame
+                send_buffers(peer, frame_buffers(source, self.zstd) if self.zstd is not None else raw)
                 previous = frame
                 with self.condition:
                     self.sent = frame

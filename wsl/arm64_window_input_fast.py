@@ -15,6 +15,7 @@ inotify_add_watch succeeds without emitting host VFS notifications, an off-main-
 relays directory deltas into a real local /tmp inotify descriptor so the emulator main thread
 still executes zero stat/exists syscalls during steady-state execution.
 """
+from arm64_host_wait import select_fds as _macrun_host_select
 import atexit
 import ctypes
 import ctypes.util
@@ -81,7 +82,7 @@ def wait_for_input(kernel,seconds):
     binding=getattr(kernel,'_input_watcher_binding',None)
     watcher=binding[2] if binding is not None else None
     if watcher is not None and watcher.owner_pid==os.getpid() and not watcher._closed and watcher._fd>=0:
-        select.select([watcher._fd],[],[],seconds)
+        _macrun_host_select([watcher._fd],[],[],seconds)
     else:time.sleep(seconds)
 
 _LIBC = None

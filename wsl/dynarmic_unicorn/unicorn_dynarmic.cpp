@@ -203,6 +203,7 @@ struct Region {
     uint32_t perms;
     uint8_t* host;        // host address of `begin`
     std::shared_ptr<Backing> backing;
+    bool lazy_table = false;
 };
 struct Hook {
     int type; void* callback; void* user; uint64_t begin, end; bool deleted = false; uint64_t seq = 0;
@@ -235,6 +236,7 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
     // memory
     void** page_table = nullptr;
     size_t page_table_bytes = 0;
+    bool lazy_external_tables = false;
     std::map<uint64_t, Region> regions;
     std::set<uint64_t> code_pages;
     std::set<uint64_t> smc_guarded;  // guest pages whose host page is write-protected
@@ -313,6 +315,8 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         void* t = mmap(nullptr, page_table_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (t == MAP_FAILED) return false;
         page_table = static_cast<void**>(t);
+        const char* lazy_tables = getenv("LUMENWING_DYNARMIC_LAZY_TABLE");
+        lazy_external_tables = lazy_tables && !strcmp(lazy_tables, "1");
         stats = getenv("LUMENWING_DYNARMIC_STATS") && !strcmp(getenv("LUMENWING_DYNARMIC_STATS"), "1");
         monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
         Dynarmic::A64::UserConfig c{};
@@ -367,13 +371,13 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         return p ? reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(1)) + (a & (PAGE - 1)) : nullptr;
     }
     void set_pages(const Region& r) {
-        for (uint64_t a = r.begin; a < r.end; a += PAGE) {
-            int w = watched(a);  // 1: read hook, 2: write hook
-            // bit 0: read-only (the macrun Dynarmic fork sends stores to such a page through the write callback)
-            uint64_t gp = a >> 12;
-            bool ro = !(r.perms & UC_PROT_WRITE) || (w & 2) || (!watch_pages.empty() && watch_pages.count(gp) && !dirty_pages.count(gp));
-            page_table[a >> 12] = ((r.perms & UC_PROT_READ) && !(w & 1)) ? static_cast<void*>(r.host + (a - r.begin) + (ro ? 1 : 0)) : nullptr;
+        for (uint64_t gp = r.begin >> 12; gp < r.end >> 12; ++gp) {
+            if (!r.lazy_table || page_table[gp]) set_pages_one(r, gp);
         }
+    }
+    void warm_page(const Region& r, uint64_t address) {
+        const uint64_t gp = address >> 12;
+        if (r.lazy_table && !page_table[gp]) set_pages_one(r, gp);
     }
     // Memory hooks (Unicorn UC_HOOK_MEM_READ/READ_AFTER/WRITE): their pages leave the inline path.
     static constexpr int READ_HOOKS = UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_AFTER, WRITE_HOOKS = UC_HOOK_MEM_WRITE;
@@ -404,7 +408,9 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         }
     }
     void clear_pages(uint64_t b, uint64_t e) {
-        for (uint64_t a = b; a < e; a += PAGE) page_table[a >> 12] = nullptr;
+        for (uint64_t gp = b >> 12; gp < e >> 12; ++gp) {
+            if (page_table[gp]) page_table[gp] = nullptr;
+        }
     }
     void invalidate(uint64_t b, uint64_t e) {
         auto it = code_pages.lower_bound(b >> 12);
@@ -436,9 +442,12 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         } else if (reinterpret_cast<uintptr_t>(p) & (PAGE - 1)) {
             return UC_ERR_ARG;
         }
-        Region r{b, b + s, perms, p, std::make_shared<Backing>(p, s, owned)};
+        // File-backed shared cache views can cover gigabytes of untouched addresses.
+        // Leave their table entries zero until a guest data access reaches the fallback.
+        const bool lazy_table = lazy_external_tables && !owned && s >= 64 * 1024 * 1024;
+        Region r{b, b + s, perms, p, std::make_shared<Backing>(p, s, owned), lazy_table};
         regions.emplace(b, r);
-        set_pages(r);
+        if (!lazy_table) set_pages(r);
         invalidate(b, b + s);
         fb_drop(b, b + s);
         return UC_ERR_OK;
@@ -447,7 +456,7 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
     void split(uint64_t a) {
         Region* r = find(a);
         if (!r || r->begin == a) return;
-        Region right{a, r->end, r->perms, r->host + (a - r->begin), r->backing};
+        Region right{a, r->end, r->perms, r->host + (a - r->begin), r->backing, r->lazy_table};
         r->end = a;
         regions.emplace(a, right);
     }
@@ -533,8 +542,10 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
     }
     void set_pages_one(const Region& r, uint64_t gp) {
         int w = watched(gp << 12);
+        // Bit 0 routes stores through the write callback for protected or watched pages.
         bool ro = !(r.perms & UC_PROT_WRITE) || (w & 2) || (watch_pages.count(gp) && !dirty_pages.count(gp));
-        page_table[gp] = ((r.perms & UC_PROT_READ) && !(w & 1)) ? static_cast<void*>(r.host + ((gp << 12) - r.begin) + (ro ? 1 : 0)) : nullptr;
+        void* entry = ((r.perms & UC_PROT_READ) && !(w & 1)) ? r.host + ((gp << 12) - r.begin) + (ro ? 1 : 0) : nullptr;
+        if (page_table[gp] != entry) page_table[gp] = entry;
     }
     // Copies the changed pages of a watched mirror into `contents` and re-arms them; an unwatched mirror is copied whole.
     void mirror_sync(const uint8_t* mirror, uint8_t* contents, size_t length) {
@@ -777,6 +788,7 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
                 if (!fault(x, UC_MEM_READ, sizeof(T), 0)) return T{};
                 continue;  // a hook mapped it: retry this byte
             }
+            warm_page(*r, x);
             size_t chunk = std::min<uint64_t>(sizeof(T) - i, r->end - x);
             memcpy(p + i, r->host + (x - r->begin), chunk);
             i += chunk;
@@ -799,6 +811,7 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
                 if (!fault(x, UC_MEM_WRITE, sizeof(T), 0)) return;
                 continue;
             }
+            warm_page(*r, x);
             size_t chunk = std::min<uint64_t>(sizeof(T) - i, r->end - x);
             memcpy(r->host + (x - r->begin), p + i, chunk);
             i += chunk;
@@ -1522,9 +1535,16 @@ UNICORN_EXPORT uc_err uc_context_reg_read_batch(uc_context* ctx, int const* regs
 }
 
 UNICORN_EXPORT int uc_macrun_set_dyld(uc_engine* uc, const DyldRecord* records, uint32_t count) {
-    if (count > 32) return UC_ERR_ARG;
+    if (!uc || count > 32 || (count && !records)) return UC_ERR_ARG;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!records[i].address || (records[i].address & 3) || records[i].kind > 4) return UC_ERR_ARG;
+        for (uint32_t j = 0; j < i; j++) {
+            if (records[i].address == records[j].address) return UC_ERR_ARG;
+        }
+    }
     for (auto& [a, i] : uc->dyld_index) uc->jit->InvalidateCacheRange(a, 4);
-    uc->dyld.assign(records, records + count);
+    uc->dyld.clear();
+    if (count) uc->dyld.assign(records, records + count);
     uc->dyld_calls.assign(count, 0);
     uc->dyld_index.clear();
     for (uint32_t i = 0; i < count; i++) { uc->dyld_index[records[i].address] = i; uc->jit->InvalidateCacheRange(records[i].address, 4); }

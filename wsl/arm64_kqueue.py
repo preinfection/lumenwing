@@ -48,6 +48,17 @@ def now_ns():
     return time.monotonic_ns()
 
 
+def guest_memory_fault(error):
+    """Only an emulator memory-read failure is EFAULT, never a control exception.
+
+    CacheBridge.read wraps UcError in ValueError with an explicit cause.
+    Direct Bridge.read leaves that same UcError intact. Budget/guard errors,
+    external cancellation and unrelated host failures must propagate.
+    """
+    from unicorn import UcError
+    return isinstance(error,UcError) or (isinstance(error,ValueError) and isinstance(error.__cause__,UcError))
+
+
 class Knote:
     def __init__(self, kev):
         self.ident, self.filter, self.flags, self.qos, self.udata, self.sfflags, self.xflags, self.sdata = kev[:8]
@@ -166,7 +177,9 @@ class KQueue:
 
     def readable(self, address):
         try: self.kernel.read(address, KEVENT_QOS.size); return True
-        except Exception: return False
+        except Exception as error:
+            if not guest_memory_fault(error):raise
+            return False
 
     @staticmethod
     def memorystatus_flags(new, previous):
@@ -350,7 +363,9 @@ class KQueue:
         address, mask, expected = kev[8 + EV_EXTIDX_WL_ADDR], kev[8 + EV_EXTIDX_WL_MASK], kev[8 + EV_EXTIDX_WL_VALUE]
         if not address: return 0
         try: value = int.from_bytes(bytes(self.kernel.read(address, 8)), 'little')
-        except Exception: return 14  # EFAULT
+        except Exception as error:
+            if not guest_memory_fault(error):raise
+            return 14  # EFAULT
         kev[8 + EV_EXTIDX_WL_VALUE] = value
         return ESTALE if value & mask != expected & mask else 0
 
@@ -379,7 +394,9 @@ class KQueue:
         new_owner = self.owner
         if address:
             try: value = int.from_bytes(bytes(self.kernel.read(address, 8)), 'little')
-            except Exception: return 14  # EFAULT
+            except Exception as error:
+                if not guest_memory_fault(error):raise
+                return 14  # EFAULT
             kev[8 + EV_EXTIDX_WL_VALUE] = value
             if value & mask != expected & mask: return ESTALE
             if kev[5] & NOTE_WL_DISCOVER_OWNER:

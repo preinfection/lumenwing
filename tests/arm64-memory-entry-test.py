@@ -77,16 +77,37 @@ int main(void){
         maps=[e for e in result['machTraps'] if e.get('kind')=='memory_object' and e.get('action')=='map']
         self.assertTrue(maps[-1]['returnDataAddress'])
 
-    def test_return_data_addr_with_unimplemented_data_offset_stops_honestly(self):
-        with self.assertRaisesRegex(native.runtime.ExecutionBlocked,'nonzero data-offset'):
-            native.NativeRuntimeTests().guest(r'''
+    def test_return_data_addr_maps_the_unaligned_range_and_keeps_shared_pages(self):
+        result=native.NativeRuntimeTests().guest(r'''
 typedef unsigned long u64;typedef unsigned u32;
-int main(void){
- u32 task=*(u32*)N_mach_task_self_,entry=0;u64 source=0,size=100,target=0;
- if(((int(*)(u32,u64*,u64,int))N_mach_vm_allocate)(task,&source,16384,1))return 90;
- if(((int(*)(u32,u64*,u64,int,u32*,u32))N_mach_make_memory_entry)(task,&size,source+16,0x300043,&entry,0))return 91;
- return ((int(*)(u32,u64*,u64,u64,int,u32,u64,int,int,int,int))N_mach_vm_map)(task,&target,100,0,0x100001,entry,0,0,1,1,1);
-}''',['_mach_task_self_','_mach_vm_allocate','_mach_make_memory_entry','_mach_vm_map'])
+#define TASK (*(u32*)N_mach_task_self_)
+#define ALLOC ((int(*)(u32,u64*,u64,int))N_mach_vm_allocate)
+#define FREE ((int(*)(u32,u64,u64))N_mach_vm_deallocate)
+#define ENTRY ((int(*)(u32,u64*,u64,int,u32*,u32))N_mach_make_memory_entry)
+#define MAP ((int(*)(u32,u64*,u64,u64,int,u32,u64,int,int,int,int))N_mach_vm_map)
+int main(void) {
+ const u64 page=16384, delta=page-16;
+ u32 shared=0,copied=0;u64 source=0,size=100,target=0,snapshot=0,overrun=0;
+ if (ALLOC(TASK,&source,2*page,1)) return 90;
+ volatile unsigned char *data=(void *)(source+delta);
+ data[0]=42;data[99]=71;
+ if (ENTRY(TASK,&size,source+delta,0x500003,&shared,0)||size!=2*page-delta||!shared) return 91;
+ size=100;
+ if (ENTRY(TASK,&size,source+delta,0x300003,&copied,0)||!copied) return 92;
+ if (MAP(TASK,&target,100,0,0x100001,shared,0,0,3,3,1)||(target&(page-1))!=delta) return 93;
+ if (MAP(TASK,&snapshot,100,0,0x100001,copied,0,0,3,3,1)||(snapshot&(page-1))!=delta) return 94;
+ volatile unsigned char *alias=(void *)target,*copy=(void *)snapshot;
+ if (alias[0]!=42||alias[99]!=71||copy[0]!=42||copy[99]!=71) return 95;
+ alias[99]=92;
+ if (data[99]!=92||copy[99]!=71) return 96;
+ if (MAP(TASK,&overrun,2*page,0,0x100001,shared,0,0,3,3,1)!=4||overrun) return 97;
+ if (FREE(TASK,source,2*page)||alias[99]!=92) return 98;
+ if (FREE(TASK,target,100)||FREE(TASK,snapshot,100)) return 99;
+ return 42;
+}''',['_mach_task_self_','_mach_vm_allocate','_mach_vm_deallocate','_mach_make_memory_entry','_mach_vm_map'])
+        self.assertEqual(result.get('exitCode'),42,str(result.get('error')))
+        mappings=[e for e in result['machTraps'] if e.get('kind')=='memory_object' and e.get('action')=='map']
+        self.assertEqual([row['dataOffset'] for row in mappings],[16368,16368])
 
     def test_share_entry_names_live_pages_and_answers_xnus_size(self):
         result=native.NativeRuntimeTests().guest(r'''

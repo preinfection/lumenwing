@@ -10,18 +10,25 @@ The whole XPCService dictionary goes to the service, so real libxpc in the servi
 _xpc_support_evaluate_connection. Nothing here answers that check for it. _RoleAccount is launchd's alone and is not applied: this guest runs everything as root, so a service runs as root whichever role it names.
 """
 import os,plistlib
-from arm64_process import ExecRequest,_CURRENT_PROCESS
+from arm64_process import ExecRequest,ProcessSupport,_CURRENT_PROCESS
 
 
 def service_environment(name,inherited):
     """What launchd gives a service. XPC_SERVICE_NAME and XPC_FLAGS are real launchd's names; the rest is inherited from this guest's own environment, which is an inference about what such a service reads."""
     env=dict(inherited)
     env.update(XPC_SERVICE_NAME=name,XPC_FLAGS='0x0')
+    if (name == 'com.apple.CoreSimulator.CoreSimulatorService'
+            and os.environ.get('LUMENWING_CORE_SIM_DIRECT_PREFERENCES') == '1'):
+        # Let Apple's own NSUserDefaults open its suite plist when this host
+        # has no cfprefsd. The numeric preference still arms the native watchdog.
+        env['__CFPREFERENCES_AVOID_DAEMON'] = '1'
     return env
 
 
 def start(launchd,name,guest,host,argv,environment,xpcservice):
     """Hold the receive right as launchd does, and start the real executable. In the forked child, spawn_child raises ExecRequest, and it leaves through the normal exec path."""
+    from arm64_prestart_native_trust import maybe_prestart
+    maybe_prestart(launchd,name)
     k=launchd.kernel
     known=launchd.__dict__.setdefault('launched_services',{})
     port=k.new_port('guest',receive=True,send=True,checked_in=True);k._port(port)
@@ -30,7 +37,82 @@ def start(launchd,name,guest,host,argv,environment,xpcservice):
     event=dict(kind='bootstrap',action='launch service',name=name,path=guest);k.record(event)
     _CURRENT_PROCESS.get().spawn_child(0,ExecRequest(host,guest,argv,environment),event)
     known[name]['pid']=event.get('childPid')
+    with open(f"/proc/{known[name]['pid']}/stat") as stream:
+        known[name]['start_ticks']=int(stream.read().rsplit(')',1)[1].split()[19])
+    from arm64_prestart_native_sim_io import maybe_prestart as maybe_prestart_io
+    maybe_prestart_io(launchd,name,guest)
     return port
+
+def remove_submitted_job(launchd,label,wait=False):
+    """Remove a registered legacy job and request termination of its exact child."""
+    import signal
+    jobs=launchd.__dict__.get('submitted_jobs',{})
+    job=jobs.get(label)
+    if job is None:return 3 # ESRCH: Mach service registration alone is not a job.
+    process=_CURRENT_PROCESS.get()
+    pid=job.get('pid')
+    if process is None or process.kernel is not launchd.kernel or pid not in process.children:
+        raise ValueError(f'RemoveJob {label!r} does not identify an owned child')
+    child=process.children[pid]
+    program=job['job'].get('Program') or (job['job'].get('ProgramArguments') or [None])[0]
+    if child['path']!=program:
+        raise ValueError(f'RemoveJob {label!r} child executable differs from its submission')
+    known=launchd.__dict__.get('launched_services',{})
+    entries=[]
+    for name in job['names']:
+        entry=known.get(name)
+        if entry is None or entry.get('pid')!=pid or launchd.services.get(name)!=entry['port']:
+            raise ValueError(f'RemoveJob {label!r} service ownership changed')
+        port=launchd.kernel.ports.get(entry['port'])
+        if port is not None and port['kind']=='guest' and port.get('receive') and (port.get('server_held') or port.get('in_transit') or port.get('pdrequest')):
+            raise ValueError(f'RemoveJob {label!r} service receive ownership is not held by launchd')
+        entries.append((name,entry))
+    # A still-waitable direct child plus a pidfd prevents a reused numeric PID
+    # from receiving the signal. Older live job records predate start_ticks;
+    # they must also pass the parent, group, waitability and executable checks.
+    def stat():
+        with open(f'/proc/{pid}/stat') as stream:
+            return stream.read().rsplit(')',1)[1].split()
+    before=stat()
+    if int(before[1])!=os.getpid() or int(before[2])!=os.getpgrp():
+        raise ValueError(f'RemoveJob {label!r} child is outside its owning process group')
+    for name,entry in entries:
+        if entry.get('start_ticks',int(before[19]))!=int(before[19]):
+            raise ValueError(f'RemoveJob {label!r} child start identity changed')
+    descriptor=os.pidfd_open(pid,0)
+    try:
+        after=stat()
+        if before[19]!=after[19]:raise ValueError(f'RemoveJob {label!r} PID was reused')
+        ended=os.waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+        if ended is None:signal.pidfd_send_signal(descriptor,signal.SIGTERM,None,0)
+    finally:
+        os.close(descriptor)
+    if wait:
+        import time
+        deadline=time.monotonic()+30
+        while os.waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT) is None:
+            if time.monotonic()>=deadline:raise ValueError(f'RemoveJob {label!r} is still waiting for its child to terminate')
+            world=getattr(launchd.kernel,'task_world',None)
+            if world is not None:world.poll()
+            time.sleep(.005)
+    for name,entry in entries:
+        port_name=entry['port'];port=launchd.kernel.ports.get(port_name)
+        if port is not None and port['kind']=='guest' and port.get('receive'):
+            # A removed job can never check in to a launchd-held receive right.
+            # Use the kernel's ordinary destruction path so queued send-once
+            # replies receive their Mach notification and descriptors release
+            # their real rights. A different live service is left untouched.
+            if port.get('server_held') or port.get('in_transit') or port.get('pdrequest'):
+                raise ValueError(f'RemoveJob {label!r} service receive ownership is not held by launchd')
+            launchd.kernel.remove_port(port_name,port)
+            if launchd.kernel.ports.get(port_name) is port and port['kind']=='dead' and port.get('urefs',0):
+                error=launchd.kernel.port_deallocate(launchd.kernel.SELF,port_name)
+                if error:raise ValueError(f'RemoveJob {label!r} could not release its dead service reference: {error}')
+        del known[name]
+        del launchd.services[name]
+    del jobs[label]
+    launchd.kernel.record(dict(kind='bootstrap',action='RemoveJob',label=label,pid=pid,start_ticks=int(before[19])))
+    return 0
 
 
 def allowed(launchd,name):
@@ -39,18 +121,25 @@ def allowed(launchd,name):
     return process is not None and process.spawn_children
 
 
+def daemon_plists(kernel,guest):
+    """Enumerate one overlaid daemon directory; earlier files shadow names."""
+    folder=kernel.host_path(guest)
+    if folder is None or not os.path.isdir(folder):return
+    seen=set()
+    for directory in kernel.view_directories(guest,folder):
+        for entry in sorted(os.listdir(directory)):
+            if entry in seen:continue
+            seen.add(entry)
+            if entry.endswith('.plist'):yield os.path.join(directory,entry)
+
 def daemon_plist(kernel,name):
     """The real launchd plist claiming this Mach name, or None. Usually the file has the name's own name. The real icon agent's does not: com.apple.iconservices is claimed by com.apple.iconservices.iconservicesagent.plist, so the folder is read as launchd reads it, by what each plist claims."""
     # Both folders real launchd loads system daemons from: Apple's own, and /Library/LaunchDaemons, where installed software puts its daemons
     # (real CoreSimulator names that folder for simdiskimaged, 2026-11-29).
     for guest in ('/System/Library/LaunchDaemons','/Library/LaunchDaemons'):
-        folder=kernel.host_path(guest)
-        if folder is None or not os.path.isdir(folder):continue
-        named=os.path.join(folder,f'{name}.plist')
-        if os.path.isfile(named):return named
-        for entry in sorted(os.listdir(folder)):
-            if not entry.endswith('.plist'):continue
-            path=os.path.join(folder,entry)
+        named=kernel.host_path(guest+'/'+name+'.plist')
+        if named is not None and os.path.isfile(named):return named
+        for path in daemon_plists(kernel,guest):
             with open(path,'rb') as stream:job=plistlib.load(stream)
             if name in job.get('MachServices',{}):return path
     return None
@@ -70,7 +159,7 @@ def launch_daemon(launchd,name):
     """A real system daemon, from its real launchd plist, on the first lookup of a name that plist claims. The port, or None if it is not on the list or has no plist here. _RoleAccount-like settings, UserName here, are not applied: this guest runs everything as root."""
     k=launchd.kernel
     known=launchd.__dict__.get('launched_services',{})
-    if name in known:return known[name]['port']
+    if name in known:return launchd.named_service_port(name)
     if not allowed(launchd,name):return None
     plist=daemon_plist(k,name);runtime=None
     if plist is None:
@@ -79,12 +168,10 @@ def launch_daemon(launchd,name):
         # CoreSimulatorService's device boot ends at "Unable to register for darwin notifications" without it (measured 2026-11-30). The Darwin
         # notification protocol is libnotify's on both systems. INFERENCE: the runtime's notifyd serves Mac clients as the Mac's would.
         runtime=os.environ.get('LUMENWING_RUNTIME_DAEMONS')
-        found=k.host_path(runtime.rstrip('/')+'/System/Library/LaunchDaemons') if runtime else None
-        if found:
-            for entry in sorted(os.listdir(found)):
-                if not entry.endswith('.plist'):continue
-                with open(os.path.join(found,entry),'rb') as stream:candidate=plistlib.load(stream)
-                if name in candidate.get('MachServices',{}):plist=os.path.join(found,entry);break
+        if runtime:
+            for path in daemon_plists(k,runtime.rstrip('/')+'/System/Library/LaunchDaemons'):
+                with open(path,'rb') as stream:candidate=plistlib.load(stream)
+                if name in candidate.get('MachServices',{}):plist=path;break
         if plist is None:return None
     with open(plist,'rb') as stream:job=plistlib.load(stream)
     if name not in job.get('MachServices',{}):raise ValueError(f'launchd plist for {name} does not claim that name: {sorted(job.get("MachServices",{}))}')
@@ -136,7 +223,17 @@ def launch(launchd,name,service):
     """The port a client gets for this service, or None if it cannot be launched here."""
     k=launchd.kernel
     known=launchd.__dict__.setdefault('launched_services',{})
-    if name in known:return known[name]['port']
+    if name in known:
+        port = launchd.named_service_port(name)
+        if port is not None:
+            return port
+        previous = known[name]
+        pid = previous.get('pid')
+        if pid is None or not ProcessSupport.task_ended(pid):
+            return None
+        del known[name]
+        if launchd.services.get(name) == previous['port']:
+            del launchd.services[name]
     if not allowed(launchd,name):return None
     bundle=service['bundle']
     host_bundle=k.host_path(bundle)
@@ -145,4 +242,62 @@ def launch(launchd,name,service):
     guest=f"{bundle}/Contents/MacOS/{info['CFBundleExecutable']}"
     host=k.host_path(guest)
     if host is None or not os.path.isfile(host):raise ValueError(f'XPC service {name}: no executable at {guest}')
-    return start(launchd,name,guest,host,(guest,),service_environment(name,getattr(k,'guest_environment',None) or {}),info.get('XPCService',{}))
+    argv=(guest,)
+    if name=='com.apple.CoreSimulator.SimRenderingServices.SimRenderServer':
+        policy=os.environ.get('LUMENWING_SIM_FRAMEBUFFER_POLICY')
+        if policy:
+            if policy not in ('memcpy','metal'):
+                raise ValueError(f'Invalid simulator framebuffer renderer policy: {policy!r}')
+            argv+=('-FramebufferServerRendererPolicy',policy)
+    return start(launchd,name,guest,host,argv,service_environment(name,getattr(k,'guest_environment',None) or {}),info.get('XPCService',{}))
+
+
+def launch_xpc_instance(launchd, endpoint, instance):
+    """Resolve each name declared by a multiple-instance job to the same child."""
+    services = getattr(launchd, 'pid_domain_services', {})
+    name = endpoint if endpoint in services else endpoint.rpartition('.')[0]
+    service = services.get(name)
+    if not service or not allowed(launchd, name):
+        return None
+    bundle = service['bundle']
+    kernel = launchd.kernel
+    path = kernel.host_path(bundle)
+    if path is None:
+        return None
+    with open(os.path.join(path, 'Contents', 'Info.plist'), 'rb') as stream:
+        info = plistlib.load(stream)
+    details = info.get('XPCService', {})
+    declared = details.get('_AdditionalSubServices', {})
+    if details.get('_MultipleInstances') is not True:
+        return None
+    if endpoint != name and declared.get(endpoint.rsplit('.', 1)[1]) is not True:
+        return None
+
+    instances = launchd.__dict__.setdefault('xpc_instances', {})
+    key = (name, instance)
+    if key in instances:
+        return instances[key]['ports'][endpoint]['port']
+
+    guest = f"{bundle}/Contents/MacOS/{info['CFBundleExecutable']}"
+    host = kernel.host_path(guest)
+    if host is None or not os.path.isfile(host):
+        raise ValueError(f'XPC service {name}: no executable at {guest}')
+    names = [name, *(f'{name}.{key}' for key, enabled in declared.items() if enabled is True)]
+    ports = {}
+    for declared_endpoint in names:
+        port = kernel.new_port('guest', receive=True, send=True, checked_in=True)
+        kernel._port(port)
+        ports[declared_endpoint] = dict(port=port, checked_in=False)
+
+    environment = service_environment(name, getattr(kernel, 'guest_environment', None) or {})
+    event = dict(kind='bootstrap', action='launch XPC instance', name=name, path=guest, instance=instance)
+    kernel.record(event)
+    try:
+        _CURRENT_PROCESS.get().spawn_child(0, ExecRequest(host, guest, (guest,), environment), event)
+    except OSError:
+        for entry in ports.values():
+            kernel.remove_port(entry['port'])
+        raise
+    instances[key] = dict(pid=event['childPid'], identifier=name, xpcservice=details,
+                          ports=ports, instance=instance)
+    return ports[endpoint]['port']

@@ -5,38 +5,78 @@ disk; only requested pages are copied to the CPU emulator. This does not provide
 Darwin services, execute image initializers, or authenticate PAC signatures.
 Unsigned authentication-pointer decoding is an explicit experiment option.
 """
-import mmap
-import argparse,bisect,io,json,os,struct
-from pathlib import Path
+import bisect,os,struct,sys
 from types import SimpleNamespace
-from arm64_dyld import Cursor,audit
 
 MAX_READ=16*1024*1024
+CATALOG_LIMIT=8*1024*1024
+DISK_CATALOG_MIN_IMAGES=1024
 
-def read_at(file,position,length):
-    if position<0 or length<0 or length>MAX_READ or position+length>os.fstat(file.fileno()).st_size:
+def read_at(file,position,length,file_size=None):
+    if file_size is None:file_size=os.fstat(file.fileno()).st_size
+    if position<0 or length<0 or length>MAX_READ or position+length>file_size:
         raise ValueError('Shared-cache read exceeds file/buffer bounds')
     data=os.pread(file.fileno(),length,position) # no shared file offset: forked tasks hold the same open files
     if len(data)!=length: raise ValueError('Truncated shared-cache read')
     return data
 
 VIEWS={}
+def map_view(file):
+    import mmap
+
+    view=mmap.mmap(file.fileno(),0,access=mmap.ACCESS_READ)
+    VIEWS[file]=view
+    return view
+
 def view_at(file,position,length):
     """read_at through a read-only memory map of the whole file: millions of small reads avoid a stat, a seek and a read each."""
     view=VIEWS.get(file)
-    if view is None: view=VIEWS[file]=mmap.mmap(file.fileno(),0,access=mmap.ACCESS_READ)
+    if view is None: view=map_view(file)
     if position<0 or length<0 or length>MAX_READ or position+length>len(view):
         raise ValueError('Shared-cache read exceeds file/buffer bounds')
     return view[position:position+length]
 
-def cstring(file,position,limit=4096):
-    size=min(limit,os.fstat(file.fileno()).st_size-position)
-    data=read_at(file,position,size); end=data.find(b'\0')
+def cstring(view,position):
+    if position<0 or position>len(view):
+        raise ValueError('Shared-cache read exceeds file/buffer bounds')
+    end=view.find(b'\0',position,position+4096)
     if end<0: raise ValueError('Unterminated shared-cache string')
-    return data[:end].decode('utf8')
+    return view[position:end].decode('utf8')
+
+
+def alias_integer(data,position,end):
+    if position<end:
+        first=data[position]
+        if first<128:return first,position+1
+        if position+1<end:
+            second=data[position+1]
+            if second<128:return (first&127)|(second<<7),position+2
+            if position+2<end:
+                third=data[position+2]
+                if third<128:return (first&127)|((second&127)<<7)|(third<<14),position+3
+    value=0
+    for shift in range(0,70,7):
+        if position>=end:raise ValueError('Truncated dylibs trie integer')
+        byte=data[position]; position+=1
+        value|=(byte&127)<<shift
+        if byte<128:
+            if value>=1<<64:break
+            return value,position
+    raise ValueError('Oversized dylibs trie integer')
+
+
+# The open files and mapping ranges remain task-local. Reuse catalog data only
+# for the same file identities, with separate dictionaries for each caller.
+_CATALOG_INDEX={}
+
+
+def file_identity(info):
+    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
 
 def export_trie(data,base):
     """Return own exports plus named reexports; reject cycles and bad ranges."""
+    from arm64_dyld import Cursor
+
     exports={}; reexports={}; pending=[(0,'',frozenset())]; visits=0
     while pending:
         offset,prefix,ancestors=pending.pop(); visits+=1
@@ -102,6 +142,8 @@ class ExportTrie:
         record=self.answers[name]=self.walk(name)
         return record
     def walk(self,name):
+        from arm64_dyld import Cursor
+
         offset=0; consumed=0; seen=set()
         if len(name)>65536: raise ValueError('Symbol name exceeds lookup budget')
         while True:
@@ -181,14 +223,16 @@ class SwiftHashTable:
         return found
 
 class Cache:
-    def __init__(self,path):
-        self.path=Path(path).resolve(); self.files=[]; self.mappings=[]; self.images={}; self.loaded_images={}
+    def __init__(self,path,*,persistent_index=True):
+        self._path=os.path.realpath(os.fsdecode(path)); self.files=[]; self.mappings=[]; self.images={}; self.loaded_images={}
+        self._file_identities=[]
         try:
-            main,header=self.open_file(self.path)
+            main,header=self.open_file(self._path)
             if len(header)<456: raise ValueError('Only modern shared-cache headers are supported')
             self.base,self.region_size=struct.unpack_from('<QQ',header,224)
             self.new_format_tlvs=bool(struct.unpack_from('<I',header,220)[0]&(1<<12))
-            self.os_version=audit.version(struct.unpack_from('<I',header,364)[0])
+            version=struct.unpack_from('<I',header,364)[0]
+            self.os_version=f'{version>>16}.{(version>>8)&255}.{version&255}'
             sub_offset,sub_count=struct.unpack_from('<II',header,392)
             if sub_count>256: raise ValueError('Too many shared-cache subfiles')
             entries=read_at(main,sub_offset,sub_count*56)
@@ -197,7 +241,7 @@ class Cache:
                 suffix=entries[index*56+24:index*56+56].split(b'\0',1)[0].decode('ascii')
                 if not suffix.startswith('.') or not suffix or any(c not in '.-_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' for c in suffix):
                     raise ValueError('Unsafe shared-cache subfile suffix')
-                file,h=self.open_file(self.path.with_name(self.path.name+suffix))
+                file,h=self.open_file(self._path+suffix)
                 if h[88:104]!=uuid: raise ValueError('Shared-cache subfile UUID mismatch')
             self.mappings.sort(key=lambda item:item.address); self.starts=[item.address for item in self.mappings]
             for first,second in zip(self.mappings,self.mappings[1:]):
@@ -206,7 +250,7 @@ class Cache:
             if len(header)>=480:
                 objc_offset,objc_size=struct.unpack_from('<QQ',header,464)
                 if objc_offset and objc_size>=56:
-                    opts=self.read(self.base+objc_offset,56); version=struct.unpack_from('<I',opts)[0]
+                    opts=Cache.read(self,self.base+objc_offset,56,reader=read_at); version=struct.unpack_from('<I',opts)[0]
                     self.objc_opt_version=version
                     self.objc_tables={label:self.base+value for label,value in zip(('headerInfoRO','headerInfoRW','selectors','classes','protocols'),struct.unpack_from('<5Q',opts,8)) if value}
                     if version not in (1,2,3,4): raise ValueError('Unknown cache Objective-C optimization header version')
@@ -214,51 +258,134 @@ class Cache:
                     if relative: self.selector_base=self.base+relative
                     ro_offset=struct.unpack_from('<Q',opts,8)[0]
                     if ro_offset:
-                        ro=self.base+ro_offset; count,stride=struct.unpack('<II',self.read(ro,8))
+                        ro=self.base+ro_offset; count,stride=struct.unpack('<II',Cache.read(self,ro,8,reader=read_at))
                         if count>32768 or stride not in (16,24): raise ValueError('Unknown Objective-C image-index table layout')
-                        table=self.read(ro+8,count*stride)
+                        table=Cache.read(self,ro+8,count*stride,reader=read_at)
                         self.objc_images=[ro+8+i*stride+struct.unpack_from('<q',table,i*stride)[0] for i in range(count)]
-            image_offset,image_count=struct.unpack_from('<II',header,448)
-            if image_count>32768: raise ValueError('Shared-cache image count exceeds budget')
-            entries=read_at(main,image_offset,image_count*32)
-            for index in range(image_count):
-                address,mtime,inode,path_offset,pad=struct.unpack_from('<QQQII',entries,index*32)
-                name=cstring(main,path_offset)
-                if not name.startswith('/'): raise ValueError('Cached image path is not absolute')
-                self.mapping(address)
-                self.images[name]=address
-            self.aliases=self.read_aliases(header,list(self.images))
+            self.load_catalog(main,header,persistent_index)
         except Exception:
             self.close(); raise
+
+    @property
+    def path(self):
+        if '_path' not in self.__dict__:return self.__dict__['path'] # An instance inherited before a live source reload.
+        from pathlib import Path
+        return Path(self._path)
+
+    def load_catalog(self,file,header,persistent_index):
+        key=tuple(self._file_identities)
+        cached=_CATALOG_INDEX.get(key)
+        if cached is None:
+            image_count=struct.unpack_from('<I',header,452)[0]
+            path=self.catalog_path(key[0]) if persistent_index and image_count>=DISK_CATALOG_MIN_IMAGES else None
+            cached=self.read_catalog(path,key) if path else None
+            if cached is None:
+                self.images=self.read_images(file,header)
+                cached=(self.images,self.read_aliases(header,tuple(self.images)))
+                if path and key==tuple(file_identity(os.fstat(f.fileno())) for f in self.files):
+                    self.write_catalog(path,key,cached)
+            if len(_CATALOG_INDEX)>=4:_CATALOG_INDEX.clear()
+            _CATALOG_INDEX[key]=cached
+        self.images,self.aliases=(entries.copy() for entries in cached)
+
+    @staticmethod
+    def catalog_path(identity):
+        if not sys.platform.startswith('linux'):return None
+        import stat
+        directory=os.path.join(os.environ.get('TMPDIR') or '/tmp',f'macrun-cache-catalog-{os.getuid()}')
+        try:
+            os.makedirs(directory,mode=0o700,exist_ok=True)
+            info=os.lstat(directory)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077:return None
+        return os.path.join(directory,f'catalog-v1-{identity[0]}-{identity[1]}')
+
+    @staticmethod
+    def read_catalog(path,key):
+        import marshal
+        try:
+            with open(path,'rb') as stream:
+                data=stream.read(CATALOG_LIMIT+1)
+            if len(data)<=CATALOG_LIMIT:
+                identity,images,aliases=marshal.loads(data)
+                if identity==key and isinstance(images,dict) and isinstance(aliases,dict):
+                    return images,aliases
+        except (OSError,EOFError,ValueError,TypeError,RecursionError):
+            pass
+        return None
+
+    @staticmethod
+    def write_catalog(path,key,catalog):
+        import marshal
+        data=marshal.dumps((key,*catalog))
+        if len(data)>CATALOG_LIMIT:return
+        partial=f'{path}.{os.getpid()}.tmp'
+        try:
+            descriptor=os.open(partial,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        except OSError:
+            return
+        try:
+            with os.fdopen(descriptor,'wb') as stream:stream.write(data)
+            os.replace(partial,path)
+        except OSError:
+            try:os.unlink(partial)
+            except OSError:pass
+
+    def read_images(self,file,header):
+        image_offset,image_count=struct.unpack_from('<II',header,448)
+        if image_count>32768:raise ValueError('Shared-cache image count exceeds budget')
+        entries=read_at(file,image_offset,image_count*32)
+        names=VIEWS.get(file) or map_view(file)
+        images={}; low=high=0
+        for address,_,_,path_offset,_ in struct.iter_unpack('<QQQII',entries):
+            name=cstring(names,path_offset)
+            if not name.startswith('/'):raise ValueError('Cached image path is not absolute')
+            if not low<=address<high:
+                mapping=self.mapping(address)
+                low,high=mapping.address,mapping.address+mapping.size
+            images[name]=address
+        return images
+
     def open_file(self,path):
-        file=path.open('rb'); self.files.append(file)
-        prefix=read_at(file,0,24)
+        file=open(path,'rb'); self.files.append(file)
+        info=os.fstat(file.fileno()); file_size=info.st_size
+        self._file_identities.append(file_identity(info))
+        initial=read_at(file,0,min(file_size,4096),file_size)
+        if len(initial)<24:raise ValueError('Shared-cache read exceeds file/buffer bounds')
+        prefix=initial[:24]
         # arm64e: the Mac's cache. Plain arm64: a simulator runtime's prebuilt dyld_sim_shared_cache_arm64 (iOS 27.2, read 2026-11-30), which has
         # no slide info at all, so its pages are the file's bytes and need no pointer decoding.
         if not (prefix[:16].startswith(b'dyld_v1  arm64e') or prefix[:16]==b'dyld_v1   arm64'+bytes(1)): raise ValueError('Expected an ARM64e or ARM64 dyld shared cache')
         header_size=struct.unpack_from('<I',prefix,16)[0]
         if header_size<456 or header_size>65536: raise ValueError('Unsupported shared-cache header size')
-        header=read_at(file,0,header_size)
+        header=initial[:header_size] if header_size<=len(initial) else read_at(file,0,header_size,file_size)
         offset,count=struct.unpack_from('<II',header,312)
         if count>128: raise ValueError('Too many mappings in shared-cache subfile')
-        entries=read_at(file,offset,count*56)
-        for index in range(count):
-            address,size,file_offset,slide_offset,slide_size,flags,maxprot,prot=struct.unpack_from('<QQQQQQII',entries,index*56)
-            if address%4096 or size%4096 or file_offset%4096 or file_offset+size>os.fstat(file.fileno()).st_size:
+        end=offset+count*56
+        entries=initial[offset:end] if end<=len(initial) else read_at(file,offset,count*56,file_size)
+        for address,size,file_offset,slide_offset,slide_size,flags,maxprot,prot in struct.iter_unpack('<QQQQQQII',entries):
+            if address%4096 or size%4096 or file_offset%4096 or file_offset+size>file_size:
                 raise ValueError('Invalid shared-cache mapping range')
             mapping=SimpleNamespace(address=address,size=size,file_offset=file_offset,file=file,flags=flags,protection=prot,slide=None)
             if slide_size:
                 if slide_size>8*1024*1024: raise ValueError('Slide metadata exceeds budget')
-                data=read_at(file,slide_offset,slide_size)
+                data=read_at(file,slide_offset,slide_size,file_size)
                 if len(data)<24: raise ValueError('Truncated cache slide-info header')
                 version,page_size,pages,value_add=struct.unpack_from('<III4xQ',data)
                 if version!=5 or page_size not in (4096,16384): raise ValueError('Only cache slide-info version 5 is implemented')
                 if pages*page_size!=size or 24+pages*2>len(data): raise ValueError('Invalid cache slide-info page count')
-                mapping.slide=SimpleNamespace(page_size=page_size,value_add=value_add,starts=struct.unpack_from('<'+'H'*pages,data,24))
+                starts=memoryview(data)[24:24+pages*2].cast('H') if sys.byteorder=='little' else struct.unpack_from(f'<{pages}H',data,24)
+                mapping.slide=SimpleNamespace(page_size=page_size,value_add=value_add,starts=starts)
             self.mappings.append(mapping)
         return file,header
     def close(self):
-        for file in self.files: file.close()
+        for file in self.files:
+            # mmap keeps a duplicate descriptor even after the file closes.
+            # Release the reader's view when this image retires across exec.
+            view=VIEWS.pop(file,None)
+            if view is not None:view.close()
+            file.close()
         self.files=[]
     def __enter__(self): return self
     def __exit__(self,*_): self.close()
@@ -268,33 +395,46 @@ class Cache:
         mapping=self.mappings[index]
         if address>=mapping.address+mapping.size: raise ValueError(f'Address is outside shared-cache mappings: {address:#x}')
         return mapping
-    def read(self,address,size):
+    def read(self,address,size,*,reader=view_at):
         if size<0 or size>MAX_READ: raise ValueError('Shared-cache VM read exceeds buffer budget')
-        result=bytearray()
+        if not size:return b''
+        mapping=self.mapping(address); length=min(size,mapping.address+mapping.size-address)
+        first=reader(mapping.file,mapping.file_offset+address-mapping.address,length)
+        if length==size:return first
+        result=bytearray(first); address+=length; size-=length
         while size:
             mapping=self.mapping(address); length=min(size,mapping.address+mapping.size-address)
-            result+=view_at(mapping.file,mapping.file_offset+address-mapping.address,length)
+            result+=reader(mapping.file,mapping.file_offset+address-mapping.address,length)
             address+=length; size-=length
         return bytes(result)
     def page(self,mapping,index,unsigned_auth=False,aliases=None):
-        unit=mapping.slide.page_size if mapping.slide else 4096
+        slide=mapping.slide
+        unit=slide.page_size if slide else 4096
         if index<0 or (index+1)*unit>mapping.size: raise ValueError('Cache page exceeds mapping')
-        data=bytearray(self.read(mapping.address+index*unit,unit))
-        if mapping.slide:
-            offset=mapping.slide.starts[index]; steps=0
-            if offset!=65535:
-                while True:
-                    steps+=1
-                    if offset%8 or offset+8>unit or steps>unit//8: raise ValueError('Invalid slide-info chain')
-                    raw=struct.unpack_from('<Q',data,offset)[0]; next_delta=(raw>>52)&2047
-                    if raw>>63 and not unsigned_auth: raise ValueError('Authenticated cache pointers require explicit unsigned-emulation mode')
-                    target=mapping.slide.value_add+(raw&((1<<34)-1))
-                    if not raw>>63: target|=((raw>>34)&255)<<56
-                    if aliases: target=aliases(target) if callable(aliases) else aliases.get(target,target) # callable: a simulator process's host-library translation (sim_cache)
-                    struct.pack_into('<Q',data,offset,target)
-                    if not next_delta: break
-                    offset+=next_delta*8
-        return bytes(data)
+        data=self.read(mapping.address+index*unit,unit)
+        if slide is None:return data
+        offset=slide.starts[index]
+        if offset==65535:return data
+        if offset&7:raise ValueError('Invalid slide-info chain')
+        data=bytearray(data)
+        words=memoryview(data).cast('Q') if sys.byteorder=='little' else None
+        slot=offset//8; limit=unit//8; value_add=slide.value_add
+        translate=aliases if callable(aliases) else None
+        while slot<limit:
+            raw=words[slot] if words is not None else struct.unpack_from('<Q',data,slot*8)[0]
+            delta=(raw>>52)&2047
+            if raw>>63 and not unsigned_auth:raise ValueError('Authenticated cache pointers require explicit unsigned-emulation mode')
+            target=value_add+(raw&((1<<34)-1))
+            if not raw>>63:target|=((raw>>34)&255)<<56
+            if translate:target=translate(target) # A simulator's host-library translation (sim_cache).
+            elif aliases:target=aliases.get(target,target)
+            if words is not None:
+                try:words[slot]=target
+                except (TypeError,ValueError) as error:raise struct.error(str(error)) from error
+            else:struct.pack_into('<Q',data,slot*8,target)
+            if not delta:return bytes(data)
+            slot+=delta
+        raise ValueError('Invalid slide-info chain')
     def read_aliases(self,header,names):
         # dyld resolves install names through header.dylibsTrie (offset 264), which also
         # holds alias paths (e.g. /usr/lib/libimg4.dylib -> /usr/lib/libimage4.dylib)
@@ -305,28 +445,48 @@ class Cache:
         if not trie_address or not trie_size: raise ValueError('Incomplete shared-cache dylibs trie range')
         if trie_size>16*1024*1024: raise ValueError('Shared-cache dylibs trie exceeds budget')
         data=self.read(trie_address,trie_size)
+        records=None
+        if 4096<=trie_size<=2*1024*1024:
+            from arm64_cache_trie import records as native_records
+            records=native_records(data,len(names))
+        if records is None:
+            records=self.alias_records(data,len(names))
+        for prefix,index in records:
+            canonical=names[index]
+            if prefix==canonical:continue
+            if prefix in self.images:raise ValueError('Dylibs trie conflicts with canonical image')
+            if aliases.setdefault(prefix,canonical)!=canonical:raise ValueError('Conflicting dylibs trie aliases')
+        return aliases
+
+    @staticmethod
+    def alias_records(data,names_count):
+        data_end=len(data)
         stack=[(0,'',frozenset())]; visits=0
         while stack:
             offset,prefix,ancestors=stack.pop(); visits+=1
             if visits>131072 or len(prefix)>4096: raise ValueError('Dylibs trie exceeds traversal budget')
-            if offset in ancestors or offset>=len(data):
+            if offset in ancestors or offset>=data_end:
                 raise ValueError('Cyclic/out-of-range dylibs trie node')
-            cursor=Cursor(data); cursor.pos=offset; size=cursor.leb(); end=cursor.pos+size
-            if end>=len(data): raise ValueError('Dylibs trie terminal exceeds bounds')
+            size=data[offset]; position=offset+1
+            if size>=128:size,position=alias_integer(data,offset,data_end)
+            end=position+size
+            if end>=data_end: raise ValueError('Dylibs trie terminal exceeds bounds')
             if size:
-                terminal=Cursor(data[cursor.pos:end]); index=terminal.leb()
-                if terminal.pos!=len(terminal.data): raise ValueError('Unexpected dylibs trie terminal payload')
-                if index>=len(names): raise ValueError('Dylibs trie index out of range')
-                if prefix in self.images and prefix!=names[index]: raise ValueError('Dylibs trie conflicts with canonical image')
-                if prefix!=names[index] and prefix.startswith('/'):
-                    if prefix in aliases and aliases[prefix]!=names[index]: raise ValueError('Conflicting dylibs trie aliases')
-                    aliases[prefix]=names[index]
-            cursor.pos=end; count=cursor.byte()
-            for _ in range(count):
-                edge=cursor.string(); child=cursor.leb()
-                if not edge: raise ValueError('Empty dylibs trie edge')
-                stack.append((child,prefix+edge,ancestors|{offset}))
-        return aliases
+                index=data[position]; position+=1
+                if index>=128:index,position=alias_integer(data,position-1,end)
+                if position!=end: raise ValueError('Unexpected dylibs trie terminal payload')
+                if index>=names_count:raise ValueError('Dylibs trie index out of range')
+                if prefix.startswith('/'):yield prefix,index
+            count=data[end]; position=end+1
+            if count:
+                ancestors=ancestors|{offset}
+                for _ in range(count):
+                    edge_end=data.find(b'\0',position)
+                    if edge_end<0:raise ValueError('Unterminated dylibs trie edge')
+                    if edge_end==position:raise ValueError('Empty dylibs trie edge')
+                    edge=data[position:edge_end].decode('utf8')
+                    child,position=alias_integer(data,edge_end+1,data_end)
+                    stack.append((child,prefix+edge,ancestors))
     def objc_class_count(self):
         """Immutable shared-cache class count, including duplicate entries."""
         table=self.objc_tables.get('classes')
@@ -453,6 +613,10 @@ class ExportView:
 
 class CachedImage:
     def __init__(self,cache,name,address):
+        import io
+        from pathlib import Path
+        from arm64_dyld import audit
+
         self.cache=cache; self.name=name; self.path=Path(name); self.slide=0; self.address=address; self.dependencies=[]
         header=cache.read(address,32); count,length=struct.unpack_from('<II',header,16)
         if length>1024*1024: raise ValueError('Cached Mach-O commands exceed budget')
@@ -499,25 +663,42 @@ class Pager:
         self.map_chunk=int(os.environ.get('LUMENWING_CACHE_MAP_CHUNK','65536'),0)
         if self.map_chunk<65536 or self.map_chunk>1048576 or self.map_chunk&(self.map_chunk-1):
             raise ValueError('LUMENWING_CACHE_MAP_CHUNK must be a power of two from 65536 through 1048576')
+        private_mode=os.environ.get('LUMENWING_CACHE_PRIVATE_CHUNKS','')
+        if private_mode not in ('','0','1'):raise ValueError('Invalid private raw-cache chunk mode')
+        self.private_raw_chunks=private_mode=='1'
+        if self.private_raw_chunks and not hasattr(machine,'mem_map_private_file'):
+            raise ValueError('Private raw-cache chunks require the reviewed private-file CPU interface')
+        self.private_raw_views=[]
         self.cache=cache; self.machine=machine; self.max_bytes=max_bytes; self.unsigned_auth=unsigned_auth
         from arm64_memory import Budget
         self.budget=Budget(max_bytes); self.fallback=None
         self.pages={}; self.mapped_bytes=0; self.last_fault=None; self.error=None; self.pointer_aliases={}
         self.hook=machine.hook_add(UC_HOOK_MEM_UNMAPPED,self.fault)
         self.whole_views=[]
+        self.decoded_views=[];self.decoded_backing=None
+        decoded_root=os.environ.get('LUMENWING_DECODED_CACHE_ROOT')
+        if decoded_root:
+            from arm64_decoded_cache import Backing
+            self.decoded_backing=Backing(cache,decoded_root,unsigned_auth)
         if os.environ.get('LUMENWING_CACHE_MAP_WHOLE'):self.map_whole()
     def map_whole(self):
         """Opt-in. A mapping with no slide info holds exactly the file's bytes, so map it once, whole, from the file: one region and no faults, with the host paging it in lazily. Measured on r70: 85.9% of its time was mem_map under these faults. Copy-on-write, so nothing reaches the file; a slid mapping still decodes page by page."""
-        import ctypes,mmap
+        from arm64_memory import PrivateFileMapping
         for mapping in self.cache.mappings:
             if mapping.slide:continue
-            view=mmap.mmap(mapping.file.fileno(),mapping.size,flags=mmap.MAP_PRIVATE,prot=mmap.PROT_READ|mmap.PROT_WRITE,offset=mapping.file_offset)
+            if hasattr(self.machine,'mem_map_private_file'):
+                view=self.machine.mem_map_private_file(mapping.address,mapping.size,mapping.protection&7,mapping.file.fileno(),mapping.file_offset)
+            else:
+                view=PrivateFileMapping(mapping.file.fileno(),mapping.size,mapping.file_offset)
+                self.machine.mem_map_ptr(mapping.address,mapping.size,mapping.protection&7,view.address)
             self.whole_views.append(view) # Must outlive the guest mapping.
-            self.machine.mem_map_ptr(mapping.address,mapping.size,mapping.protection&7,ctypes.addressof(ctypes.c_char.from_buffer(view)))
     def ensure(self,address,size):
         if size<0 or size>MAX_READ: raise ValueError('Pager request exceeds buffer budget')
         current=address
         while current<address+size:
+            removed=next((last for first,last in self.__dict__.get('detached',()) if first<=current<last),None)
+            if removed is not None:
+                current=min(removed,address+size);continue
             try: mapping=self.cache.mapping(current)
             except ValueError:
                 if self.fallback is not None: self.fallback.ensure(current,address+size-current)
@@ -529,6 +710,43 @@ class Pager:
             if base not in self.pages:
                 if not self.fault(self.machine,0,current,1,0,None) and self.error is not None: raise self.error
             current=base+unit
+    def data_const_protection(self,mapping):
+        if (self.__dict__.get('data_const_writers',0) and mapping.flags&4
+                and not mapping.flags&64 and not mapping.protection&4):return mapping.protection|2
+        return mapping.protection&7
+    def data_const_writer(self,delta):
+        """dyld's scoped, private DATA_CONST writer for native ObjC fixups.
+        Unfaulted pages use the same policy when paged in. The final writer
+        restores protection, including pages faulted during the callback.
+        Executable, TPRO and explicitly replaced VM mappings stay untouched.
+        """
+        before=self.__dict__.get('data_const_writers',0);after=before+delta
+        if delta not in (-1,1) or after<0:raise ValueError('Unbalanced DATA_CONST writer')
+        self.data_const_writers=after
+        if bool(before)==bool(after):return
+        detached=self.__dict__.get('detached',())
+        for mapping in self.cache.mappings:
+            if not mapping.flags&4 or mapping.flags&64 or mapping.protection&4:continue
+            for low,last,protection in list(self.machine.mem_regions()):
+                first,end=max(low,mapping.address),min(last+1,mapping.address+mapping.size)
+                pieces=[(first,end)] if first<end else []
+                for a,b in detached:
+                    pieces=[part for l,h in pieces for part in ((l,min(h,a)),(max(l,b),h)) if part[0]<part[1]]
+                for first,end in pieces:self.machine.mem_protect(first,end-first,self.data_const_protection(mapping))
+    def detach_charge(self,start,end):
+        """Bytes charged to this pager that replacing [start,end) releases."""
+        return sum(size for page,size in self.pages.items() if start<=page and page+size<=end)
+    def detach(self,start,end):
+        """A real fixed VM replacement retires these cache pages for this task.
+        The file mapping stays private and alive for its remaining neighbors.
+        Later lazy faults must never restore the retired backing."""
+        charged=self.detach_charge(start,end)
+        for first,last,protection in list(self.machine.mem_regions()):
+            low,high=max(first,start),min(last+1,end)
+            if low<high:self.machine.mem_unmap(low,high-low)
+        for page in [page for page in self.pages if start<=page<end]:del self.pages[page]
+        if charged:self.budget.release(charged);self.mapped_bytes-=charged
+        self.__dict__.setdefault('detached',[]).append((start,end))
     def fault(self,machine,access,address,size,value,user):
         try: return self.map_fault(machine,access,address,size,value,user)
         except (ValueError,OSError,struct.error) as exc:
@@ -537,6 +755,7 @@ class Pager:
             self.error=exc; return False
     def map_fault(self,machine,access,address,size,value,user):
         self.last_fault=dict(address=hex(address),size=size,access=access,mapped=False)
+        if any(first<=address<last for first,last in self.__dict__.get('detached',())):return False
         try: mapping=self.cache.mapping(address)
         except ValueError: return False
         unit=mapping.slide.page_size if mapping.slide else 4096
@@ -550,16 +769,51 @@ class Pager:
         chunk=getattr(self,'map_chunk',65536) if mapping.size>=65536 else unit
         first=(index*unit//chunk)*chunk; base=mapping.address+first
         span=min(chunk,mapping.size-first)
-        data=b''.join(self.cache.page(mapping,(first+offset)//unit,self.unsigned_auth,self.pointer_aliases)
-                      for offset in range(0,span,unit))
-        self.budget.claim(span)
-        machine.mem_map(base,span); machine.mem_write(base,data); machine.mem_protect(base,span,mapping.protection&7)
+        end=base+span
+        for low,high in self.__dict__.get('detached',()):
+            if high<=address:base=max(base,high)
+            elif low>address:end=min(end,low)
+        first=base-mapping.address;span=end-base
+        backing=getattr(self,'decoded_backing',None)
+        # Base Cache.page returns exactly these file bytes when slide is None.
+        # Subclasses/instance overrides and aliases keep their existing decoder.
+        # Preserve lazy chunk sizes and budgets; never map the cache wholesale.
+        raw_private=(getattr(self,'private_raw_chunks',False) and mapping.slide is None
+                     and type(self.cache) is Cache and not self.pointer_aliases
+                     and getattr(self.cache.page,'__func__',None) is Cache.page
+                     and getattr(self.cache.read,'__func__',None) is Cache.read
+                     and (mapping.file_offset+first)%4096==0)
+        if raw_private:
+            self.budget.claim(span)
+            try:view=machine.mem_map_private_file(base,span,self.data_const_protection(mapping),mapping.file.fileno(),mapping.file_offset+first)
+            except BaseException:
+                self.budget.release(span);raise
+            self.private_raw_views.append(view)
+        elif backing is not None and mapping.slide and not self.pointer_aliases:
+            self.budget.claim(span)
+            try:
+                if hasattr(machine,'mem_map_private_file'):
+                    view=machine.mem_map_private_file(base,span,self.data_const_protection(mapping),backing.descriptor(mapping),first)
+                else:
+                    view=backing.map(mapping,first,span)
+                    machine.mem_map_ptr(base,span,self.data_const_protection(mapping),view.address)
+            except Exception:
+                self.budget.release(span);raise
+            self.decoded_views.append(view)
+        else:
+            data=b''.join(self.cache.page(mapping,(first+offset)//unit,self.unsigned_auth,self.pointer_aliases)
+                          for offset in range(0,span,unit))
+            self.budget.claim(span)
+            machine.mem_map(base,span); machine.mem_write(base,data); machine.mem_protect(base,span,self.data_const_protection(mapping))
         for offset in range(0,span,unit): self.pages[base+offset]=unit
         self.mapped_bytes+=span
         self.last_fault['mapped']=True
         return True
 
 def main():
+    import argparse,json
+    from pathlib import Path
+
     parser=argparse.ArgumentParser(description=__doc__); parser.add_argument('cache'); parser.add_argument('--image'); parser.add_argument('--output',type=Path)
     args=parser.parse_args()
     with Cache(args.cache) as cache:

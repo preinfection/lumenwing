@@ -3,7 +3,7 @@ import importlib.util,os,sys,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'wsl'))
-from arm64_file_extensions import FileExtensions,READ,READ_WRITE
+from arm64_file_extensions import FileExtensions,READ,READ_WRITE,CONTAINER
 
 class View:
     guest_pid=100;other_task_paths={101:'/child'}
@@ -12,6 +12,15 @@ class View:
     def writable_host(self,path):return self.host_path(path) if self.writable else None
 
 class Checks(unittest.TestCase):
+    def test_container_capability_requires_a_real_writable_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root)/'file';path.mkdir();authority=FileExtensions();view=View(root,True)
+            token,error=authority.issue(view,CONTAINER,'/file',101,1);self.assertEqual(error,0)
+            child=View(root,True);child.guest_pid=101
+            handle,error=authority.fork().consume(child,token);self.assertEqual(error,0)
+            self.assertEqual(authority.issue(View(root),CONTAINER,'/file'),(None,30))
+            path.rmdir();path.write_bytes(b'not a container')
+            self.assertEqual(authority.issue(view,CONTAINER,'/file'),(None,20))
     def test_authenticated_scope_recipient_release_and_foreign_run(self):
         with tempfile.TemporaryDirectory() as root:
             (Path(root)/'file').write_bytes(b'owned fixture');view=View(root)

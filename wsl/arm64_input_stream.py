@@ -1,4 +1,5 @@
 """Authenticated local input relay bound to one live guest source identity."""
+from arm64_host_wait import select_fds as _macrun_host_select
 import argparse,hmac,json,os,secrets,select,socket,struct,time
 from pathlib import Path
 from arm64_surface_stream import local_stream_host,receive_exact
@@ -45,7 +46,7 @@ def main():
                         if not hmac.compare_digest(receive_exact(peer,32),secret):continue
                         serial=0;peer.settimeout(5)
                         while source_alive(epoch):
-                            if not select.select([peer],[],[],1)[0]:continue
+                            if not _macrun_host_select([peer],[],[],1)[0]:continue
                             length,=struct.unpack('!I',receive_exact(peer,4))
                             if not 0<length<=8192:raise ValueError('Invalid input packet length')
                             record=json.loads(receive_exact(peer,length))

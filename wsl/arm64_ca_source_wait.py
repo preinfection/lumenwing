@@ -1,4 +1,5 @@
 """Bounded Linux notification wait for complete source transactions."""
+from arm64_host_wait import select_fds as _macrun_host_select
 import ctypes as c
 import os,select,time
 
@@ -31,7 +32,7 @@ class SourceWait:
         started=time.monotonic_ns()
         try:
             if self.fd is None:time.sleep(min(timeout,.002))
-            elif select.select([self.fd],[],[],max(0,min(timeout,.2)))[0]:self.drain()
+            elif _macrun_host_select([self.fd],[],[],max(0,min(timeout,.2)))[0]:self.drain()
         finally:self.wait_ns+=time.monotonic_ns()-started
 
     def report(self):

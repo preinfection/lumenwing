@@ -9,8 +9,31 @@ Not carried yet, and what happens: a voucher is dropped (the receiver sees none,
 bounded non-executable shared entries use live memfd pages and SCM_RIGHTS. Other kernel objects stop by name. A moved receive right with waiters or a port set stops by name. A full remote queue
 does not hold the sender back. Notifications addressed to a port in another task are dropped.
 """
-import array,os,pickle,select,socket,struct,time
+from arm64_host_wait import select_fds as _macrun_host_select
+import array,json,os,pickle,select,socket,struct,time
 from arm64_ipc import Message,Right
+try:
+    from arm64_task_link_native_v2 import sweep_iter as _sweep_candidates
+except ImportError:
+    _sweep_candidates=None
+
+def _session_wire(link, action, key, message, size=0, pending=0):
+    target = os.environ.get('LUMENWING_SESSION_WIRE_JOURNAL')
+    if not target:
+        return
+    row = dict(at=time.time(), monotonic_ns=time.monotonic_ns(), pid=os.getpid(),
+               image=os.path.basename(str(getattr(link.kernel, 'main_path', '') or '')),
+               peer=link.label, socket_fd=link.sock.fileno(), action=action,
+               message=message, target=key, bytes=size, pending=pending)
+    try:
+        record = (json.dumps(row, separators=(',', ':')) + '\n').encode()
+        descriptor = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(descriptor, record)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        pass
 
 class Link:
     """The connection to one other task. proxies: their port name -> our proxy name. exported: our port name -> [send, send-once] held there."""
@@ -23,17 +46,36 @@ class Link:
         self.world=world;self.kernel=world.kernel;self.sock=sock;self.label=label;self.proxies={};self.exported={}
         self.inbox=b'';self.closed=False;sock.setblocking(False);self.outbox=[]
         self.outgoing_fds=[];self.incoming_fds=[];self.current_fds=();self.used_fds=set()
+        self._session_wire_enabled = bool(os.environ.get('LUMENWING_SESSION_WIRE_JOURNAL'))
+        self._native_rpc_enabled = bool(os.environ.get('LUMENWING_NATIVE_RPC_JOURNAL'))
     # ----- bytes ---------------------------------------------------------------------------------------
     def send(self,*item):
         descriptors=self.outgoing_fds;self.outgoing_fds=[]
+        tracked = None
+        if self._native_rpc_enabled and item[0]=='msg':
+            from arm64_native_rpc_observer import record
+            record(self,'send_attempt',item[1],item[2])
+        if self._session_wire_enabled and item[0] == 'msg':
+            _, target, fields = item
+            msg = fields['id']
+            if 700 <= msg <= 712 or 800 <= msg <= 812:
+                tracked = (target, msg)
         try:
-            if self.closed:return
+            if self.closed:
+                if tracked:
+                    _session_wire(self, 'link-closed', *tracked)
+                return
             data=pickle.dumps(item,protocol=5)
             if len(data)>128*1024*1024 or len(descriptors)>256:raise ValueError('Task-link message exceeds its bound')
             # Queued, then written. A peer that does not read (paused, or busy) must not stop this task, which may be the one every other talks through: measured
             # 2026-11-30, one paused daemon stopped launchd_sim and with it the whole simulator. A peer that reads takes it all here; one that does not is waited
             # for once, for a second, and what is left goes out from poll().
-            waiting=bool(self.outbox);self.outbox.append([struct.pack('<II',len(data),len(descriptors))+data,descriptors]);descriptors=[]
+            waiting=bool(self.outbox)
+            frame = [struct.pack('<II',len(data),len(descriptors))+data, descriptors]
+            self.outbox.append(frame);descriptors=[]
+            if tracked:
+                self.__dict__.setdefault('_session_wire_frames', {})[id(frame)] = tracked
+                _session_wire(self, 'queued', *tracked, len(frame[0]), len(self.outbox) - 1)
             if sum(len(d) for d,_ in self.outbox)>512*1024*1024:raise ValueError('Task-link outgoing queue exceeds its bound')
             self.flush(0 if waiting else self.SEND_WAIT)
         finally:
@@ -44,23 +86,33 @@ class Link:
         end=time.monotonic()+wait
         while self.outbox and not self.closed:
             # Keep draining a peer that is also sending.
-            readable,writable,_=select.select([self.sock],[self.sock],[],max(0,min(end-time.monotonic(),wait)))
+            readable,writable,_=_macrun_host_select([self.sock],[self.sock],[],max(0,min(end-time.monotonic(),wait)))
             if readable and not self.fill():break
             if writable:
-                data,fds=self.outbox[0]
+                frame=self.outbox[0]
+                data,fds=frame
                 try:count=self.sock.sendmsg([data],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',fds))]) if fds else self.sock.send(data)
                 except BlockingIOError:count=0
                 except OSError:self.closed=True;break
                 if count:
                     for fd in fds:os.close(fd)
-                    self.outbox[0]=[data[count:],[]]
-                    if count==len(data):del self.outbox[0]
+                    # Keep the frame object across partial writes. The
+                    # descriptor list is cleared after its first successful send.
+                    frame[:]=[data[count:],[]]
+                    if count==len(data):
+                        tracked = self.__dict__.get('_session_wire_frames', {}).pop(id(frame), None)
+                        if tracked:
+                            _session_wire(self, 'written', *tracked, count, len(self.outbox) - 1)
+                        del self.outbox[0]
                     continue
             if time.monotonic()>=end:break
         if self.closed:
             for _,fds in self.outbox:
                 for fd in fds:os.close(fd)
             self.outbox.clear()
+            abandoned = self.__dict__.pop('_session_wire_frames', {})
+            for tracked in abandoned.values():
+                _session_wire(self, 'write-failed', *tracked)
         return not self.outbox
     def fill(self):
         try:
@@ -76,9 +128,32 @@ class Link:
         if not chunk:self.closed=True;return False
         self.inbox+=chunk;return True
     def poll(self):
+        # A bind handler can pause during export. Its current message stays
+        # held until forwarding succeeds; retry that same queue before later
+        # packets can overtake it.
+        for old in list(self.__dict__.get('retry_binds',())):
+            self.retry_binds.remove(old)
+            port=self.kernel.ports.get(old)
+            if port is not None and port.get('link') is self and port.get('remote') is not None:
+                self.on_bind(old,port['remote'])
         if self.outbox:self.flush()
-        while not self.closed and select.select([self.sock],[],[],0)[0]:
-            if not self.fill():break
+        # Deliver complete frames as they arrive, even if a busy peer keeps
+        # the socket readable. Leave further reads for the next world poll so
+        # the other task links also get serviced.
+        self.dispatch_inbox()
+        for _ in range(16):
+            if self.closed or not _macrun_host_select([self.sock],[],[],0)[0]:
+                break
+            if not self.fill():
+                break
+            self.dispatch_inbox()
+        if self.closed and self.inbox:
+            self.close_descriptors()
+            raise ValueError('Task-link ended with an incomplete frame')
+        if self.closed and not self.inbox:
+            self.world.lost(self)
+
+    def dispatch_inbox(self):
         while len(self.inbox)>=8:
             size,count=struct.unpack_from('<II',self.inbox)
             if size>128*1024*1024 or count>256:
@@ -91,9 +166,6 @@ class Link:
             finally:
                 for fd in self.current_fds:os.close(fd)
                 self.current_fds=();self.used_fds=set()
-        if self.closed and self.inbox:
-            self.close_descriptors();raise ValueError('Task-link ended with an incomplete frame')
-        if self.closed and not self.inbox:self.world.lost(self)
     def close_descriptors(self):
         for fd in self.outgoing_fds+self.incoming_fds+[fd for _,fds in self.outbox for fd in fds]:os.close(fd)
         self.outbox=[]
@@ -124,6 +196,15 @@ class Link:
             return ('yours',port['remote'],right.kind)
         if port['kind']=='memory_object' and right.kind==17 and ('snapshot' in port or port.get('role') in self.UNCHANGING_SERVER_PAGES or self.is_session_page(port)):return self.export_memory_copy(name,port)
         if port['kind']=='memory_object' and right.kind==17 and 'region' in port:return self.export_memory_shared(name,port)
+        if port['kind']=='iosurface' and right.kind==17:
+            surface=k.iosurfaces.from_port(name)
+            if surface is None:raise ValueError('IOSurface right names a missing surface')
+            fields={key:getattr(surface,key) for key in ('id','width','height','stride','pixel_format','bytes_per_element','alloc_size','seed')}
+            pixels=surface.region.ensure_shared_fd();control=surface.control.ensure_shared_fd()
+            index=len(self.outgoing_fds);self.outgoing_fds.extend((os.dup(pixels),os.dup(control)))
+            port['transit_refs']-=1;port['send_transit']-=1
+            if port['urefs']<=0 and port['transit_refs']<=0:k.remove_port(name,port)
+            return ('iosurface-fds',index,index+1,fields)
         if port['kind']=='task_id_token' and right.kind==17:
             # A token only names the task that made it. Real SkyLight sends one when connecting to the WindowServer, from real iconservicesd or its agent. Using one, in any task, stops by name until something implements it, so the far side's copy names only where it came from.
             port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
@@ -131,10 +212,13 @@ class Link:
             return ('token',)
         if port['kind']=='fileport' and right.kind==17: # fileport_makeport's right: the open file itself crosses, as its descriptor
             entry=port['entry'];fields={key:value for key,value in entry.items() if key not in ('handle','guard','knotes') and isinstance(value,(str,int,bool,bytes,type(None)))};index=None
-            if entry.get('handle') is not None:index=len(self.outgoing_fds);self.outgoing_fds.append(os.dup(entry['handle'].fileno()))
+            directory_kind=False;directories=k.__dict__.get('directories')
+            if directories is not None and entry.get('directory'):
+                fd,fields=directories.export_fileport(entry,fields);index=len(self.outgoing_fds);self.outgoing_fds.append(fd);directory_kind=True
+            elif entry.get('handle') is not None:index=len(self.outgoing_fds);self.outgoing_fds.append(os.dup(entry['handle'].fileno()))
             port['transit_refs']-=1;port['send_transit']-=1
             if port['urefs']<=0 and port['transit_refs']<=0:k.remove_port(name,port)
-            return ('fileport',index,fields,type(entry.get('handle')).__name__,getattr(entry.get('handle'),'writer',False))
+            return ('fileport',index,fields,'NativeDirectoryReference' if directory_kind else type(entry.get('handle')).__name__,getattr(entry.get('handle'),'writer',False))
         if port['kind']=='task_name' and right.kind==17:
             # A task name right only names a task, so it crosses as that task's pid. First sent 2026-11-30 by the iOS UserEventAgent, its own.
             pid=port['pid'];port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
@@ -195,6 +279,8 @@ class Link:
         return ('moved',name,state['qlimit'],port.get('make_send_count',0),'moving' if outer is not None and port.get('service_parent')==outer else service.get('remote') if service.get('link') is self else None,requests,queued)
     def forward(self,name,port,message):
         """Called in place of delivery when the destination is a proxy."""
+        if 700<=message.id<=712 or 800<=message.id<=812:
+            self.log('session message sent',id=message.id,name=name,remote=port.get('remote'),audit_pid=int.from_bytes(message.sender_audit[20:24],'little'))
         if port.get('remote') is None:port['held'].append(message);return
         if message.destination_type==18:port['link_onces']-=1
         try:self.send('msg',port['remote'],self.pack(message))
@@ -209,19 +295,34 @@ class Link:
         descriptors=[]
         for d in message.descriptors:
             if d.get('kind')=='ool':descriptors.append(dict(kind='ool',data=d['data']))
-            else:descriptors.append(dict(kind='port',token=self.export(d['right']),dead=d.get('dead',False)))
+            elif d.get('kind')=='ool_ports':
+                tokens=[('dead',) if port.get('dead') else self.export(port['right']) for port in d['ports']]
+                descriptors.append(dict(kind='ool_ports',tokens=tokens,disposition=d['disposition']))
+            else:descriptors.append(dict(kind='port',token=self.export(d['right']),dead=d.get('dead',False),disposition=d.get('disposition',17)))
+        reply_kind=message.dead_reply_kind or (message.reply.kind if message.reply else 0)
+        reply=('dead',) if message.dead_reply_kind else self.export(message.reply)
         return dict(bits=message.bits,id=message.id,body=bytes(message.body),aux=bytes(message.auxiliary),audit=bytes(message.sender_audit),
-                    destination_type=message.destination_type,reply=self.export(message.reply),descriptors=descriptors)
+                    destination_type=message.destination_type,reply=reply,reply_kind=reply_kind,descriptors=descriptors)
     def unpack(self,target,fields):
         reply=self.bring(fields['reply']);descriptors=[]
         for d in fields['descriptors']:
             if d['kind']=='ool':descriptors.append(dict(kind='ool',data=d['data'],right=None));continue
+            if d['kind']=='ool_ports':
+                ports=[dict(right=self.bring(token),dead=token==('dead',)) for token in d['tokens']]
+                descriptors.append(dict(kind='ool_ports',ports=ports,disposition=d['disposition']))
+                continue
             right=self.bring(d['token']);descriptors.append(dict(kind='port',name=right.name if right else 0,disposition=right.kind if right else d.get('disposition',17),right=right,dead=d.get('dead',False) or d['token']==('dead',)))
-        return Message(fields['bits'],target,reply.name if reply else 0,None,fields['id'],fields['body'],descriptors,reply,fields['destination_type'],fields['audit'],auxiliary=fields['aux'])
+        dead_reply_kind=0
+        if fields['reply']==('dead',):
+            disposition=(fields['bits']>>8)&0xff
+            dead_reply_kind=fields.get('reply_kind') or (18 if disposition in (18,21) else 17)
+        return Message(fields['bits'],target,reply.name if reply else 0,None,fields['id'],fields['body'],descriptors,reply,fields['destination_type'],fields['audit'],auxiliary=fields['aux'],dead_reply_kind=dead_reply_kind)
     def sweep(self):
         """A proxy with no rights left: the owner stops counting them. A sender's message is always forwarded before this runs, so no-senders cannot overtake it."""
         k=self.kernel
-        for remote,name in list(self.proxies.items()):
+        items=_sweep_candidates(self.proxies,k,self) if _sweep_candidates is not None else list(self.proxies.items())
+        if items is None:return
+        for remote,name in items:
             port=k.ports.get(name)
             if port is None or port.get('link') is not self:counts=(port or {}).get('link_sends',0),(port or {}).get('link_onces',0)
             elif port['urefs']>0 or port.get('send_once',0)>0 or port.get('transit_refs',0)>0:continue
@@ -232,6 +333,17 @@ class Link:
     def bring(self,token):
         if token is None:return None
         k=self.kernel;form=token[0]
+        if form=='iosurface-fds':
+            from arm64_iosurface import Manager
+            _,pixels,control,fields=token
+            if pixels==control or any(type(i) is not int or not 0<=i<len(self.current_fds) or i in self.used_fds for i in (pixels,control)):
+                raise ValueError('Invalid IOSurface descriptor indices')
+            if getattr(k,'iosurfaces',None) is None:k.iosurfaces=Manager(k)
+            surface=k.iosurfaces.import_shared(fields,self.current_fds[pixels],self.current_fds[control])
+            self.used_fds.update((pixels,control))
+            name=k.new_port('iosurface',surface_id=surface.id);port=k.ports[name]
+            port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
+            return Right(name,17,17)
         if form=='yours':
             _,name,kind=token;port=k._port(name)
             if port is None or kind==18:
@@ -252,6 +364,15 @@ class Link:
             if index is not None:
                 if type(index) is not int or not 0<=index<len(self.current_fds):raise ValueError('Invalid fileport descriptor index')
                 fd=os.dup(self.current_fds[index]);self.used_fds.add(index)
+                if kind=='NativeDirectoryReference':
+                    directories=k.__dict__.get('directories')
+                    try:
+                        if directories is None:raise ValueError('Native directory fileport support is disabled')
+                        entry=directories.import_fileport(fd,fields)
+                    finally:os.close(fd)
+                    name=k.new_port('fileport',entry=entry);port=k.ports[name]
+                    port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
+                    return Right(name,17,17)
                 if kind=='SocketHandle':
                     from arm64_sockets import SocketHandle
                     handle=SocketHandle(socket.socket(fileno=fd))
@@ -293,9 +414,12 @@ class Link:
         if name is None:
             name=k.new_port('guest',receive=False,send=False,link=self,remote=remote,link_sends=0,link_onces=0,transit_refs=0,send_transit=0);k.ports[name]['urefs']=0
             k._port(name);self.proxies[remote]=name
-        port=k.ports[name];port['transit_refs']+=1
-        if kind==17:port['send_transit']+=1;port['link_sends']+=1
-        else:port['link_onces']+=1
+        port=k.ports[name]
+        port['transit_refs']=port.get('transit_refs',0)+1
+        if kind==17:
+            port['send_transit']=port.get('send_transit',0)+1
+            port['link_sends']=port.get('link_sends',0)+1
+        else:port['link_onces']=port.get('link_onces',0)+1
         return Right(name,kind,kind)
     def bring_receive(self,remote,qlimit,make_send_count,service=None,requests=(),queued=()):
         k=self.kernel;name=self.proxies.pop(remote,None);self.log('receive right arrives',remote=remote,known=name)
@@ -321,13 +445,20 @@ class Link:
         return Right(name,16,16)
     # ----- wire events ---------------------------------------------------------------------------------
     def on_msg(self,target,fields):
+        if self._native_rpc_enabled:
+            from arm64_native_rpc_observer import record
+            record(self,'received',target,fields)
+        if 700<=fields['id']<=712 or 800<=fields['id']<=812:
+            self.log('session message received',id=fields['id'],name=target,audit_pid=int.from_bytes(fields['audit'][20:24],'little'))
+            if self._session_wire_enabled:
+                _session_wire(self, 'received', target, fields['id'], len(fields['body']), len(self.inbox))
         k=self.kernel;port=k._port(target);message=self.unpack(target,fields)
         if fields['destination_type']==18:
             held=self.exported.get(target)
             if held:held[1]-=1
             if port is not None:port['transit_refs']=port.get('transit_refs',0)-1
         if port is None or port['kind']=='dead':
-            self.log('MESSAGE DROPPED',id=fields['id'],target=target);k.record(dict(kind='task-link',action='message to a dead port dropped',id=fields['id'],target=hex(target)));return
+            self.log('MESSAGE DROPPED',id=fields['id'],target=target);k.record(dict(kind='task-link',action='message to a dead port dropped',id=fields['id'],target=hex(target)));k._discard_message(message);return
         if port.get('link') is not None:port['link'].forward(target,port,message)
         elif port['kind']=='service':k._service(port,target,message)
         else:k._enqueue(target,message)
@@ -338,13 +469,26 @@ class Link:
             if held==[0,0]:del self.exported[name]
         if port is None:return
         port['send_transit']=port.get('send_transit',0)-sends
-        port['transit_refs']=port.get('transit_refs',0)-sends-onces
+        port['transit_refs']=port.get('transit_refs',0)-sends
+        # An unused send-once right is destroyed, not silently forgotten.
+        # Route its kernel notification through the ordinary IPC path, also
+        # when this task is only an intermediate proxy for the reply port.
+        for _ in range(onces):
+            k._discard_message(Message(0,0,0,0,0,b'',reply=Right(name,18,18)))
         k._check_no_senders(name)
     def on_bind(self,old,new):
         port=self.kernel.ports.get(old);self.log('bind',old=old,new=new,kind=(port or {}).get('kind'))
         if port is None:return
         port['remote']=new;self.proxies[new]=old
-        for message in port.pop('held',[]):self.forward(old,port,message)
+        held=port.get('held',[])
+        try:
+            while held:
+                self.forward(old,port,held[0]);del held[0]
+        except Exception:
+            pending=self.__dict__.setdefault('retry_binds',[])
+            if old not in pending:pending.append(old)
+            raise
+        port.pop('held',None)
     def on_execed(self,pid):self.note_child(pid,0x20000000)
     def on_forked(self,pid):self.note_child(pid,0x40000000)
     def note_child(self,pid,note):
@@ -360,12 +504,20 @@ class Link:
         for field in ('link','remote','held'):port.pop(field,None)
         # xnu would hand the right to the port-destroyed request when its owner dies. The right, its queue and the request were all in the process that ended, so here it dies. Not measured as needed; recorded where it happens.
         if port.pop('request_moved',None):k.record(dict(kind='task-link',action='moved right with a port-destroyed request died with its task, not handed back',name=hex(name)))
-        request=port.pop('request',None);port.update(kind='dead',receive=False,send=False)
-        if request:k._fire_request(request['right'],72,name)
+        request=port.pop('request',None);k._mark_dead_name(port)
+        if request:k._fire_dead_name(request['right'],name)
 
 class TaskWorld:
     """The links of one kernel. Adds polling at trap entry and while every thread is idle; a run with no world pays nothing."""
     IDLE_SLICE=0.02
+    BACKGROUND_IDLE_SLICE=0.25
+    def idle_slice(self):
+        if os.environ.get('LUMENWING_SIM_PROCESSES')!='1' or os.environ.get('LUMENWING_INPUT_DIR'):return self.IDLE_SLICE
+        name=os.path.basename(getattr(self.kernel,'main_path','') or '')
+        if not name or name in {'SpringBoard','backboardd','SimRenderServer','SimMetalHost','simctl','NativeAsyncBootClient','Simulator','Xcode',
+                                'macrun-frame-observer','macrun-hid-client','launchd_sim','lsd','com.apple.CoreSimulator.CoreSimulatorService'}:
+            return self.IDLE_SLICE
+        return self.BACKGROUND_IDLE_SLICE
     def __init__(self,kernel):
         self.kernel=kernel;self.links=[];k=kernel
         kernel.task_world=self
@@ -384,12 +536,21 @@ class TaskWorld:
             timer=k.timers.next_deadline()
             if timer is not None:waits.append(timer)
             soonest=min(waits) if waits else None
-            if soonest is not None and soonest<=now:return idle()
+            if soonest is not None and soonest<=now:
+                # The deadline can belong to a Mach or kqueue timer while
+                # every thread is in an untimed wait. Service actual expiry
+                # before falling back to the thread-only idle path.
+                k.expire_due(now)
+                return
             budget=k.idle_budget_end
             if budget is not None and now>budget:raise ValueError('Run time budget ended while every thread was idle, waiting for another task')
-            pause=self.IDLE_SLICE if soonest is None else min(self.IDLE_SLICE,(soonest-now)/1e9)
+            # Link/socket readiness wakes select immediately. Background
+            # services need no 50 Hz polling when idle; real deadlines still
+            # bound the wait and UI/input retain the original poll cadence.
+            interval=self.idle_slice()
+            pause=interval if soonest is None else min(interval,(soonest-now)/1e9)
             import arm64_sockets
-            select.select([link.sock for link in live]+arm64_sockets.descriptors(k),[link.sock for link in live if link.outbox],[],pause)
+            _macrun_host_select([link.sock for link in live]+arm64_sockets.descriptors(k),[link.sock for link in live if link.outbox],[],pause)
             self.poll()
         def remove_and_tell(name,port):
             had_receive=port.get('receive');result=remove(name,port)
@@ -409,6 +570,11 @@ class TaskWorld:
         process=self.kernel.__dict__.get('process_support')
         if process is not None:process.poll_children()
         import arm64_sockets;arm64_sockets.poll(self.kernel)
+        if os.environ.get('LUMENWING_SIM_PROCESSES')=='1':
+            import arm64_heap_trim
+            try:arm64_heap_trim.poll_idle(self.kernel)
+            except (OSError,AttributeError) as error:
+                self.kernel.record(dict(kind='host-memory',action='idle trim unavailable',error=str(error)))
     def lost(self,link):
         """The other task's process ended: every right into it is dead, and every right it held is released."""
         if link not in self.links:return
@@ -416,13 +582,21 @@ class TaskWorld:
         for name in list(link.proxies.values()):link.proxy_died(name)
         link.proxies.clear()
         for name,(sends,onces) in list(link.exported.items()):
-            port=k.ports.get(name)
-            if port is None:continue
-            port['send_transit']=port.get('send_transit',0)-sends
-            port['transit_refs']=port.get('transit_refs',0)-sends-onces
-            k._check_no_senders(name)
+            link.on_release(name,sends,onces)
         link.exported.clear()
         k.record(dict(kind='task-link',action='other task ended',label=link.label))
+    def terminate_receive_rights(self):
+        """Task exit destroys its receive rights before its transport closes.
+
+        ipc_space_terminate first destroys receive rights. In particular, a
+        bootstrap service with a port-destroyed request returns its actual
+        receive right and queued messages to launchd before this owner exits.
+        Socket EOF alone cannot recover those objects from a dead process.
+        """
+        k=self.kernel
+        for name,port in list(k.ports.items()):
+            if k.ports.get(name) is port and port['kind']=='guest' and port.get('receive'):
+                k.remove_port(name,port)
     def carry(self):
         """This task execs in place. As xnu's ipc_task_reset, its port space ends: rights it held are released and ports it received on die, except its
         bootstrap port and the rights only passing through it (a child's inherited bootstrap port is a proxy here). What the next image's kernel needs."""
@@ -467,3 +641,8 @@ class TaskWorld:
         """In a forked child: these belong to the parent's kernel."""
         for link in self.links:link.close_descriptors();link.sock.close()
         self.links=[]
+
+
+
+import arm64_port_lifetime_audit as _port_audit
+_port_audit.install_link(Link)

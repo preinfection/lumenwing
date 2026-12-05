@@ -29,6 +29,17 @@ def knotes(queue):
 def dump(kernel,folder):
     out=dict(at=time.time(),pid=os.getpid(),path=kernel.main_path)
     try:
+        out['surfaces']=[]
+        manager=getattr(kernel,'iosurfaces',None)
+        for surface in manager.surfaces.values() if manager else ():
+            if surface.__dict__.get('released'):continue
+            fd=getattr(surface.region,'shared_fd',None)
+            if fd is None:continue
+            identity=os.fstat(fd)
+            control=getattr(getattr(surface,'control',None),'shared_fd',None)
+            out['surfaces'].append(dict(id=surface.id,width=surface.width,height=surface.height,
+                                        stride=surface.stride,format=surface.pixel_format,fd=fd,
+                                        control_fd=control,device=identity.st_dev,inode=identity.st_ino))
         out['threads']=[t.describe() for t in kernel.threads.values() if t.state!='exited']
         out['runnable']=[getattr(t,'ident',None) for t in kernel.__dict__.get('run_queue',())]
         names=[n for n,p in kernel.ports.items() if p.get('kind')!='dead']
@@ -42,7 +53,8 @@ def dump(kernel,folder):
         out['workq']={k:brief(v) for k,v in (kernel.__dict__.get('workq') or {}).items()}
         out['recent']=[{k:brief(v) for k,v in e.items()} for e in list(kernel.events)[-int(os.environ.get('LUMENWING_DUMP_EVENTS') or 4000):]]
         query=os.path.join(folder,'state-query.py') # a question of the person running it, left in the task's own live folder: reads kernel, writes out
-        if os.path.exists(query):exec(compile(open(query).read(),query,'exec'),dict(kernel=kernel,out=out))
+        if os.environ.get('LUMENWING_ALLOW_STATE_QUERY')!='0' and os.path.exists(query):
+            exec(compile(open(query).read(),query,'exec'),dict(kernel=kernel,out=out))
         support=kernel.__dict__.get('process_support')
         out['children']={p:{k:brief(v) for k,v in c.items()} for p,c in (support.children.items() if support else ())}
     except Exception as problem:out['problem']=repr(problem)

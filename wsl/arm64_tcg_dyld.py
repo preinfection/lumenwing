@@ -12,11 +12,13 @@ class Record(c.Structure):
 
 def install(bridge):
     if os.environ.get('LUMENWING_TCG_DYLD')!='1': return set()
-    configure=uclib.uc_macrun_set_dyld
-    configure.argtypes=[c.c_void_p,c.POINTER(Record),c.c_uint32]
-    configure.restype=c.c_int
-    counter=uclib.uc_macrun_dyld_count
-    counter.argtypes=[c.c_void_p,c.c_uint32];counter.restype=c.c_uint64
+    shared=getattr(bridge.machine,'macrun_shared_backend',False)
+    if not shared:
+        configure=uclib.uc_macrun_set_dyld
+        configure.argtypes=[c.c_void_p,c.POINTER(Record),c.c_uint32]
+        configure.restype=c.c_int
+        counter=uclib.uc_macrun_dyld_count
+        counter.argtypes=[c.c_void_p,c.c_uint32];counter.restype=c.c_uint64
     header=bridge.main_header()
     # Capture only immutable, loaded metadata. Writable or incomplete headers
     # keep the Python implementation, which reads their bytes on each query.
@@ -37,14 +39,32 @@ def install(bridge):
     cache=getattr(bridge,'cache',None)
     if cache is not None:
         constants['__dyld_objc_class_count']=cache.objc_class_count()
-    kinds={'_dyld_get_base_platform':1,'_dyld_version_token_get_platform':1,
-        '_dyld_is_simulator_platform':2,'_dyld_version_token_at_least':4}
+    # The backend's kind 1 is a raw low-word accessor, and kind 4 compares
+    # raw platform numbers. Base-platform conversion and version-set tokens
+    # require the full dyld implementation; keep their normal bridge hooks.
+    kinds={'_dyld_version_token_get_platform':1,'_dyld_is_simulator_platform':2}
     comparisons={'_dyld_program_sdk_at_least':sdk,'_dyld_program_minos_at_least':minimum}
+    selector_table=0
+    if shared and cache is not None and os.environ.get('LUMENWING_NATIVE_SELECTOR')=='1' and getattr(bridge.machine.client,'native_selector',False) and getattr(bridge.machine.client,'native_dyld_metadata',False):
+        selector_table=cache.objc_tables.get('selectors') or 0
+        if selector_table:
+            from arm64_objc_dyld import StringHashTable
+            header=StringHashTable(cache.read,selector_table)
+            if header.shift>64:raise ValueError('Native selector table shift exceeds 64 bits')
+            span=32+1024+header.mask+1+5*header.capacity
+            if span>128*1024**2:raise ValueError('Native selector index exceeds bounded mapping')
+            # Cache metadata belongs to the shared-cache pager, while
+            # memory_pager owns only ordinary Mach-O segments.
+            pager=getattr(bridge,'pager',None)
+            if pager is None:raise ValueError('Native selector needs the checked shared-cache pager')
+            pager.ensure(selector_table,span)
     records=[];names=[]
     for address,name in bridge.calls.items():
         # Bridge-owned thunks share a range hook; leave those on their old path.
-        if bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE: continue
-        if name in constants: value,auxiliary,kind=constants[name],0,0
+        selector=bool(selector_table and name=='__dyld_get_objc_selector')
+        if bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE and not selector: continue
+        if selector: value,auxiliary,kind=selector_table,0,5
+        elif name in constants: value,auxiliary,kind=constants[name],0,0
         elif name in kinds: value,auxiliary,kind=0,0,kinds[name]
         elif name in comparisons and platform==1:
             version=comparisons[name]
@@ -54,8 +74,29 @@ def install(bridge):
         records.append(Record(address,value,auxiliary,word,kind));names.append(name)
     if len(records)>32: raise ValueError('Pure dyld metadata intrinsic table exceeds 32 entries')
     table=(Record*len(records))(*records)
-    status=configure(bridge.machine._uch,table,len(records))
-    if status: raise ValueError(f'Cannot configure pure dyld metadata: Unicorn error {status}')
+    if shared:
+        fallback=None
+        if selector_table:
+            def fallback(pointer):
+                name=bridge.cstring(pointer)
+                result=cache.objc_selector(name) or 0
+                # The intrinsic reads the canonical cache bytes to verify a
+                # hash hit. Map that checked string after a genuine fallback
+                # lookup so later calls can use the compiled path.
+                if result:bridge.pager.ensure(result,len(name)+1)
+                return result
+        bridge.machine.install_dyld_metadata([(r.address,r.value,r.auxiliary,r.instruction,r.kind) for r in records],**(dict(selector_fallback=fallback) if selector_table else {}))
+        bridge.tcg_dyld_counts=lambda:dict(zip(names,bridge.machine.dyld_metadata_counts()))
+        if selector_table:
+            indices=[i for i,record in enumerate(records) if record.kind==5]
+            def selector_counts():
+                native=bridge.machine.client.op('dyld_metadata_counts',bridge.machine.context)
+                if len(native)!=len(records):raise RuntimeError('Native selector counter shape mismatch')
+                return dict(native=sum(native[i] for i in indices),bridge=sum(bridge.machine._dyld_counts[i] for i in indices))
+            bridge.native_selector_counts=selector_counts
+    else:
+        status=configure(bridge.machine._uch,table,len(records))
+        if status: raise ValueError(f'Cannot configure pure dyld metadata: Unicorn error {status}')
+        bridge.tcg_dyld_counts=lambda:{name:int(counter(bridge.machine._uch,i)) for i,name in enumerate(names)}
     bridge.tcg_dyld_names=names
-    bridge.tcg_dyld_counts=lambda:{name:int(counter(bridge.machine._uch,i)) for i,name in enumerate(names)}
     return {record.address for record in records}

@@ -113,7 +113,7 @@ class GuestThread:
 
 class ThreadedMachVM(MachVM):
     """MachVM plus guest threads. Thread-related calls are handled here; all others go to MachVM."""
-    THREAD_BSD = frozenset((301, 302, 303, 304, 305, 306, 307, 308, 312, 331, 360, 361, 362, 363, 366, 367, 368, 369, 372, 374, 375, 478, 515, 516, 530, 544))
+    THREAD_BSD = frozenset((186, 301, 302, 303, 304, 305, 306, 307, 308, 312, 331, 360, 361, 362, 363, 366, 367, 368, 369, 372, 374, 375, 478, 515, 516, 530, 544))
     BSD_SYSCALLS = MachVM.BSD_SYSCALLS | THREAD_BSD
     # 27.2 libpthread crashes ("BUG IN LIBPTHREAD: Missing required kernel support") if any feature is claimed
     # without all of FINEPRIO|BSDTHREADCTL|SETSELF|QOS_MAINTENANCE|QOS_DEFAULT, so they are claimed together.
@@ -320,6 +320,10 @@ class ThreadedMachVM(MachVM):
         args = [self.machine.reg_read(getattr(regs, 'UC_ARM64_REG_X' + str(i))) for i in range(8)]
         event = dict(kind='bsd', number=number, pc=hex(pc), arguments=[hex(v) for v in args],
                      thread=self.current.ident); self.record(event); self.active_event = event
+        if number == 186:
+            # XNU's thread_selfcounts returns ENOTSUP without CONFIG_PERVASIVE_CPI.
+            # This CPU runtime does not expose physical guest cycle counters.
+            return self.bsd_return(pc, event, 0, ENOTSUP)
         handler = {301: self.psynch_call, 302: self.psynch_call, 303: self.psynch_call, 304: self.psynch_call,
                    305: self.psynch_call, 306: self.psynch_call, 307: self.psynch_call, 308: self.psynch_call, 312: self.psynch_call, 360: self.bsdthread_create,
                    367: self.workq_open, 368: self.workq_kernreturn, 478: self.bsdthread_ctl,
@@ -445,6 +449,8 @@ class ThreadedMachVM(MachVM):
         if size and address and thread.kind != 'main':
             result = self.deallocate(self.SELF, address, size)
             event.update(stackDeallocation=result)
+        directories=self.__dict__.get('directories')
+        if directories is not None:directories.clear_thread(thread)
         thread.state = 'exited'; thread.context = None
         self.release_ulock_ownership(thread)
         if semaphore:
@@ -1049,8 +1055,28 @@ class ThreadedMachVM(MachVM):
             if len(body) < 16: raise ValueError('Malformed thread_policy_set request')
             flavor, count = struct.unpack_from('<iI', body, 8)
             if flavor not in (1, 2, 3, 4, 9): raise ValueError(f'thread_policy_set flavor {flavor} is not implemented')
+            if count > 16 or len(body) != 16 + count * 4:
+                raise ValueError('Malformed thread_policy_set policy data')
+            if flavor == 3 and not count:
+                return False, body[:8] + struct.pack('<i', KERN_INVALID_ARGUMENT)
             port.setdefault('policies', {})[flavor] = body[16:16 + count * 4]
             return False, bytes((0, 0, 0, 0, 1, 0, 0, 0)) + struct.pack('<i', 0)
+        if port['kind'] == 'thread' and message == 3618:
+            if len(body) != 20 or bits & 0x80000000:
+                raise ValueError('Malformed thread_policy_get request')
+            flavor, count, get_default = struct.unpack_from('<iIi', body, 8)
+            if flavor != 3:
+                raise ValueError(f'thread_policy_get flavor {flavor} is not implemented')
+            thread = self.threads.get(name)
+            if thread is None or count == 0:
+                return False, body[:8] + struct.pack('<i', KERN_INVALID_ARGUMENT)
+            if thread.state == 'exited':
+                return False, body[:8] + struct.pack('<i', KERN_TERMINATED)
+            # XNU reports the configured precedence and leaves CountInOut unchanged.
+            count = min(count, 16)
+            precedence = bytes(4) if get_default else port.get('policies', {}).get(flavor, bytes(4))[:4]
+            return (False, body[:8] + struct.pack('<iI', KERN_SUCCESS, count)
+                    + precedence + bytes(4 * (count - 1)) + struct.pack('<i', get_default))
         if port['kind'] == 'thread' and message == 3616:  # thread_policy(thread, policy, base[], set_limit), through real pthread_setschedparam. xnu thread_policy.c: POLICY_TIMESHARE 1, RR 2, FIFO 4.
             if len(body) < 16: raise ValueError('Malformed thread_policy request')
             policy, count = struct.unpack_from('<iI', body, 8)

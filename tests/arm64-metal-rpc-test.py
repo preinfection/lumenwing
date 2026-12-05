@@ -44,6 +44,23 @@ class Native:
 
 
 class Checks(unittest.TestCase):
+    def test_large_texture_payload_roundtrips_losslessly_with_zstd(self):
+        from arm64_zstd import Zstandard
+        try:
+            codec = Zstandard('libzstd.so.1')
+        except OSError:
+            self.skipTest('Zstandard test library unavailable')
+        pixels = bytearray(b'\x10\x20\x30\xff' * 300_000)
+        left, right = socket.socketpair()
+        with left, right:
+            send_packet(left, {'frame': 1}, [pixels, b'raw'], codec)
+            reply, blobs = receive_packet(right, codec)
+            self.assertEqual(reply, {'frame': 1})
+            self.assertEqual(blobs, [pixels, b'raw'])
+            send_packet(left, {'frame': 2}, [pixels], codec)
+            with self.assertRaisesRegex(ValueError, 'compressed packet layout'):
+                receive_packet(right)
+
     def test_gpu_presentation_uses_the_targets_completed_rendering_queue(self):
         import hashlib
         from arm64_native_present import IDENTITY

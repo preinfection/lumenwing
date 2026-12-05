@@ -7,6 +7,28 @@ from arm64_dyld import Loader
 def image(path,rpaths=(),libraries=()):
     return types.SimpleNamespace(path=pathlib.Path(path),info=dict(rpaths=list(rpaths),libraries=[dict(path=name,weak=False) for name in libraries]),dependencies=[])
 
+class Initializers(unittest.TestCase):
+    def test_nested_dlopen_does_not_initialize_unrelated_launch_images(self):
+        def item(name,deps=()):
+            return types.SimpleNamespace(path=pathlib.Path('/'+name),sections=[],
+                dependencies=list(deps),info={'libraries':[{} for _ in deps]})
+        system=item('libSystem');cpp=item('libc++',[system]);notify=item('notify',[system])
+        unrelated=item('MLAssetIO',[cpp]);main=item('main',[notify,unrelated])
+        loader=Loader.__new__(Loader)
+        loader.bridge=types.SimpleNamespace(native_runtime=True,image_notifiers=[],objc_mapped=None,
+            image_notifier_calls=lambda *a:[],objc=types.SimpleNamespace(take_load_calls=lambda i:[]))
+        loader.images=[main,notify,system,unrelated,cpp];loader.cached_images={loader.SYSTEM:system}
+        loader.delayed=set();loader.initializers_scheduled={system.path};loader.initialized=set()
+        loader.load_notified=set();loader.pending_initializers={};loader.initializer_arguments=()
+        loader.initializer_jobs=lambda i:[100+loader.images.index(i)]
+        calls=loader.take_initializers_for(notify)
+        self.assertEqual([c.label for c in calls if not c.claimed],['/notify initializer'])
+        self.assertNotIn(cpp.path,loader.initializers_scheduled)
+        self.assertNotIn(unrelated.path,loader.initializers_scheduled)
+        later=loader.take_initializers()
+        labels=[c.label for c in later if not c.claimed]
+        self.assertLess(labels.index('/libc++ initializer'),labels.index('/MLAssetIO initializer'))
+
 class Ordinals(unittest.TestCase):
     def test_only_the_top_of_the_range_is_special(self):
         from arm64_dyld import import_ordinal
@@ -51,6 +73,16 @@ class Listed(unittest.TestCase):
         self.assertEqual(self.loader.listed_images(),[self.main,self.low])
         self.loader.delayed.clear();self.loader.delayed.add(self.low.path);self.loader.delayed_changes=1
         self.assertEqual(self.loader.listed_images(),[self.main,late])
+    def test_address_lookup_retains_first_image_and_sees_new_mappings(self):
+        self.main.slide = 0x1000
+        self.main.segments = [(0x2000, 0x100, 0, 0, 1)]
+        self.assertIs(self.loader.image_containing(0x3000), self.main)
+        self.assertIsNone(self.loader.image_containing(0x3100))
+        late = types.SimpleNamespace(slide=0, segments=[(0x3000, 0x200, 0, 0, 1)])
+        self.loader.images.append(late)
+        self.assertIs(self.loader.image_containing(0x3000), self.main)
+        self.assertIs(self.loader.image_containing(0x3100), late)
+
 class Chain(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)

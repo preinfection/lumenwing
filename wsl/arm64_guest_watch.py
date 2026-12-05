@@ -244,22 +244,41 @@ class Watch:
     def find(self, wanted):
         import arm64_progress
         found = {}
+        # Images and their symbol tables are immutable. Repeated watch
+        # installs during dyld startup must not rescan thousands of names
+        # or reread their shared string table for each newly loaded image.
+        cache = self.__dict__.setdefault('_find_symbols', {})
         for image in self.loader().images:
             names = wanted.get(str(image.path).rsplit('/', 1)[-1])
             if not names:
                 continue
-            table = arm64_progress.Table(image)
-            for address, strx in zip(table.addresses, table.strings):
-                text = table.text(strx)
-                if text in names:
-                    found[text] = address
+            entry = cache.setdefault(id(image), (image, {}))[1]
+            missing = set(names) - entry.keys()
+            trie = getattr(image, 'export_trie', None)
+            for text in tuple(missing):
+                record = trie.get(text) if trie is not None else None
+                if record is not None and not record['flags'] & 8 and record['resolver'] is None:
+                    entry[text] = record['address']
+                    missing.remove(text)
+            if missing:
+                table = arm64_progress.Table(image)
+                for address, strx in zip(table.addresses, table.strings):
+                    text = table.text(strx)
+                    if text in missing:
+                        entry[text] = address
+                for text in missing:
+                    entry.setdefault(text, None)
             for text in names:
+                if entry[text] is not None:
+                    found[text] = entry[text]
+                    continue
                 # Real objc_msgSend has no value in libobjc's symbol table, only an export.
-                if text not in found:
-                    import arm64_dyld
-                    address = arm64_dyld.find_export(image, text)
-                    if address is not None:
-                        found[text] = address
+                # Reexports can become resolvable as dependencies load, so
+                # this fallback's misses are deliberately not cached.
+                import arm64_dyld
+                address = arm64_dyld.find_export(image, text)
+                if address is not None:
+                    found[text] = address
         return found
 
     def forget_translation(self, addresses):

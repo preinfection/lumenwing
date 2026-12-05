@@ -1,5 +1,21 @@
 """Mach kernel timers reached by CFRunLoop, per XNU kern/mk_timer.c."""
-import struct,time
+import json,os,struct,time
+def _record_boot_timer(kernel, action, note, queue, now):
+    target = os.environ.get('LUMENWING_BOOT_TIMERS')
+    executable = os.path.basename(str(kernel.main_path or ''))
+    if not target or executable not in {
+        'com.apple.CoreSimulator.CoreSimulatorService', 'SimLaunchHost.arm64', 'simctl'
+    }:
+        return
+    row = dict(at=time.time(), monotonic_ns=now, pid=os.getpid(), image=executable,
+               action=action, ident=hex(note.ident), deadline_ns=note.deadline,
+               period_ns=note.period, queue=id(queue), workloop=queue.workloop_id)
+    try:
+        with open(target, 'a', encoding='utf-8') as stream:
+            stream.write(json.dumps(row) + '\n')
+    except OSError:
+        pass
+
 class Timers:
     def __init__(self,kernel):self.kernel=kernel;self.armed={};self.names=set();self.knotes={}
     def call(self,number,args):
@@ -19,6 +35,10 @@ class Timers:
             k.machine.mem_write(args[1],struct.pack('<Q',deadline))
         return 0
     def expire(self):
+        if not hasattr(self,'bootstrap_grace'):
+            from arm64_bootstrap_grace import BootstrapGrace
+            self.bootstrap_grace=BootstrapGrace(self)
+        self.bootstrap_grace.tick()
         now=time.monotonic_ns();k=self.kernel
         for name,deadline in list(self.armed.items()):
             if deadline>now:continue
@@ -35,6 +55,7 @@ class Timers:
             k._enqueue(name,message)
         for kn,queue in list(self.knotes.items()):
             if kn.deadline>now:continue
+            _record_boot_timer(k, 'fire', kn, queue, now)
             if kn.period and not kn.flags&0x10: # EV_ONESHOT clear: an interval knote counts every period since it last fired.
                 count=1+(now-kn.deadline)//kn.period;kn.deadline+=count*kn.period
             else:count=1;del self.knotes[kn]
@@ -44,6 +65,19 @@ class Timers:
                 else:k.workloop_wakeup(queue)
     def knote_arm(self,queue,kn):
         """EVFILT_TIMER knote with kn.deadline and kn.period set: fires from expire(), which real idle waits reach."""
+        if not hasattr(self,'bootstrap_grace'):
+            from arm64_bootstrap_grace import BootstrapGrace
+            self.bootstrap_grace=BootstrapGrace(self)
+        self.bootstrap_grace.prepare(queue,kn)
         self.knotes[kn]=queue
-    def knote_cancel(self,kn):self.knotes.pop(kn,None)
-    def next_deadline(self):return min([*self.armed.values(),*(kn.deadline for kn in self.knotes)],default=None)
+        _record_boot_timer(self.kernel, 'arm', kn, queue, time.monotonic_ns())
+        if self.bootstrap_grace.seconds and kn.ident==0xffffffffffffff00 and kn.filter==-7 and not kn.period:
+            self.bootstrap_grace.next_scan=0
+            self.bootstrap_grace.tick()
+    def knote_cancel(self,kn):
+        queue = self.knotes.pop(kn, None)
+        if queue is not None:
+            _record_boot_timer(self.kernel, 'cancel', kn, queue, time.monotonic_ns())
+    def next_deadline(self):
+        if hasattr(self,'bootstrap_grace'):self.bootstrap_grace.tick()
+        return min([*self.armed.values(),*(kn.deadline for kn in self.knotes)],default=None)

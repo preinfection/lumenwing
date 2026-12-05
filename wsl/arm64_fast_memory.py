@@ -101,4 +101,5 @@ class FastMemory:
 
 def install(machine):
     """On when asked for by LUMENWING_FAST_MEMORY=1. Before any hook or mapping. Returns the FastMemory, or None when off."""
+    if enabled() and getattr(machine,'macrun_shared_backend',False):return machine.enable_checked_memory()
     return FastMemory(machine) if enabled() else None

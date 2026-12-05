@@ -44,7 +44,8 @@ parser.add_argument("--metal-remote-descriptor",type=Path,
 parser.add_argument("--portal-evidence", type=Path)
 parser.add_argument("--relocate-portals",action=argparse.BooleanOptionalAction,default=True,
                     help="Relocate verified self-context portal fields so native button labels resolve")
-args = parser.parse_args()
+component_options = globals().get("metal_component_options")
+args = component_options if component_options is not None else parser.parse_args()
 if not (1 <= args.width <= 4096 and 1 <= args.height <= 4096):
     parser.error("Invalid render size")
 repo = (args.repo / "wsl").resolve()
@@ -57,13 +58,15 @@ from unicorn import arm64_const as r  # noqa: E402
 
 base = args.scout.resolve()
 out = base / "cross-plugin"
-native = c.CDLL(
-    str(
-        args.bridge_library.resolve()
-        if args.bridge_library
-        else base / "bridge-target/debug/libxnu_m2v.so"
-    )
-) if args.metal_remote_descriptor is None else __import__('arm64_metal_rpc').RemoteLibrary(args.metal_remote_descriptor)
+native = globals().get('metal_component_library')
+if native is None:
+    native = c.CDLL(
+        str(
+            args.bridge_library.resolve()
+            if args.bridge_library
+            else base / "bridge-target/debug/libxnu_m2v.so"
+        )
+    ) if args.metal_remote_descriptor is None else __import__('arm64_metal_rpc').RemoteLibrary(args.metal_remote_descriptor)
 recording=None
 if args.record_metal_calls:
     from arm64_metal_recording import Recording
@@ -230,12 +233,12 @@ for operation, kind, params in (
         params,
     )
 dev = None
+device_claimed = False
 init = arm64_ipc.IPCKernel.__init__
 
 
-def instrument(kernel, *a, **kw):
+def attach_metal_backend(kernel):
     global native_memmove
-    init(kernel, *a, **kw)
     native_memmove=getattr(kernel.read.__self__,'native_memmove',None)
     kernel.BSD_SYSCALLS = kernel.BSD_SYSCALLS | {32752, 32753, 32754}
     original = kernel.bsd_trap
@@ -287,7 +290,7 @@ def instrument(kernel, *a, **kw):
         return (pointer, length) if host is not None and host[0].address + host[1] == pointer else None
 
     def trap(number, pc, call=None):
-        global dev, pending_readback, sample_cache, native_setters, compositor_clear_queue, batched_clear_target, batched_clear_command
+        global dev, device_claimed, pending_readback, sample_cache, native_setters, compositor_clear_queue, batched_clear_target, batched_clear_command
         if number not in (32752, 32753, 32754):
             return original(number, pc)
         m = kernel.machine
@@ -449,11 +452,12 @@ def instrument(kernel, *a, **kw):
                     integer += 1
 
         if call == "_xm2v_device_open_direct":
-            if dev:
+            if globals().get('device_claimed', False):
                 raise RuntimeError("Duplicate device request")
-            dev = open_device(
-                b"libvulkan.so.1", None, None, os.fsencode(out / "pipeline-cache")
-            )
+            if not dev:
+                dev = open_device(
+                    b"libvulkan.so.1", None, None, os.fsencode(out / "pipeline-cache")
+                )
             if not dev:
                 raise RuntimeError(f"XNULinux Vulkan device: {error()!r}")
             if use_sample_cache:
@@ -470,15 +474,38 @@ def instrument(kernel, *a, **kw):
             buffer = c.create_string_buffer(512)
             name(dev, buffer, len(buffer))
             print("HOST_METAL_DEVICE", buffer.value, flush=True)
+            device_claimed = True
             result = 1
         elif not dev:
             raise RuntimeError("Guest called without a live device")
         elif call in scalar_calls:
             fn, kind, params = scalar_calls[call]
-            result = fn(resource(a, kind), *scalar_arguments(params))
+            handle = resource(a, kind)
+            if component_options is not None and call == '_xm2v_command_buffer_wait_until_completed':
+                from arm64_metal_wait import wait_for_completion
+                def failed():
+                    detail = c.create_string_buffer(2048)
+                    signature('command_buffer_error', sz, ptr, ptr, sz)(handle, detail, len(detail))
+                    print('HOST_METAL_COMMAND_FAILURE', call, detail.value, flush=True)
+                wait_for_completion(kernel, pc, handle, argument(1), fn,
+                                    signature('command_buffer_status', c.c_uint32, ptr), failed)
+                return
+            result = fn(handle, *scalar_arguments(params))
             if not result:
-                raise RuntimeError(f"{call}: {error()!r}")
-            if call=='_xm2v_command_buffer_commit' and batched_clear_command==resource(a,kind):
+                if kind == "command_buffer":
+                    status = signature("command_buffer_status", c.c_uint32, ptr)(handle)
+                    detail = c.create_string_buffer(2048)
+                    signature("command_buffer_error", sz, ptr, ptr, sz)(handle, detail, len(detail))
+                    message = (f"{call}: command buffer status {status}, command error {detail.value!r}, "
+                               f"last native error {error()!r}")
+                    # The Metal guest method is void and exposes a terminal failure
+                    # through the command buffer's status and error accessors.
+                    if component_options is None or call != "_xm2v_command_buffer_wait_until_completed" or status != 5:
+                        raise RuntimeError(message)
+                    print("HOST_METAL_COMMAND_FAILURE", message, flush=True)
+                else:
+                    raise RuntimeError(f"{call}: {error()!r}")
+            if call=='_xm2v_command_buffer_commit' and batched_clear_command==handle:
                 batched_clear_command=None;batched_clear_stats['submitted']+=1
         elif call == "_xm2v_render_encoder_end":
             handle = resource(a, "render_encoder")
@@ -522,8 +549,33 @@ def instrument(kernel, *a, **kw):
             result = fn(resource(a, "texture"), *dimensions, data, row, image)
             if not result:
                 raise RuntimeError(f"{call}: {error()!r}")
+        elif call == "_xm2v_texture_get_bytes":
+            dimensions = [argument(i) for i in range(4, 12)]
+            size = (e or d * max(1, dimensions[4])) * max(1, dimensions[5])
+            if not 0 < size <= 64 * 1024 * 1024 or not kernel.writable_pointer(b, size):
+                raise ValueError("Invalid guest Metal texture readback destination")
+            owner = kernel.allocations.containing(b)
+            mapped = kernel.hosts.get(owner[0]) if owner and b+size <= owner[0]+owner[1] else None
+            if mapped:
+                host, offset = mapped
+                target = c.c_void_p(host.address + offset + b-owner[0])
+            else:
+                data = m.mem_read(b, size)
+                target = (c.c_ubyte * size).from_buffer(data)
+            result = download(resource(a, "texture"), target, d, e, *dimensions)
+            if not result:
+                raise RuntimeError(f"{call}: {error()!r}")
+            if not mapped:
+                m.mem_write(b, bytes(data))
         elif call == "_xm2v_command_buffer_status":
             result = signature(call[6:], c.c_uint32, ptr)(resource(a, "command_buffer"))
+        elif call == "_xm2v_command_buffer_error":
+            if d > 1024 * 1024 or d and not kernel.writable_pointer(b, d):
+                raise ValueError("Invalid guest Metal command error destination")
+            detail = c.create_string_buffer(d) if d else None
+            result = signature(call[6:], sz, ptr, ptr, sz)(resource(a, "command_buffer"), detail, d)
+            if result and d:
+                m.mem_write(b, detail.raw[:min(d, result + 1)])
         elif call == "_xm2v_buffer_did_modify_range":
             handle = resource(a, "buffer")
             sync_buffer(a, handle, b, d)
@@ -536,6 +588,15 @@ def instrument(kernel, *a, **kw):
             )
             if not result:
                 raise RuntimeError(f"{call}: {error()!r}")
+        elif call in ("_xm2v_library_function_count", "_xm2v_library_extern_function_count"):
+            result = signature(call[6:], sz, ptr)(resource(a, "library"))
+        elif call in ("_xm2v_library_function_name_at", "_xm2v_library_extern_function_name_at"):
+            if e > 1024 * 1024 or e and not kernel.writable_pointer(d, e):
+                raise ValueError("Invalid guest Metal library function name destination")
+            name_buffer = c.create_string_buffer(e) if e else None
+            result = signature(call[6:], sz, ptr, sz, ptr, sz)(resource(a, "library"), b, name_buffer, e)
+            if result and e:
+                m.mem_write(d, name_buffer.raw[:min(e, result + 1)])
         elif call in (
             "_xm2v_library_new_function_with_descriptor",
             "_xm2v_library_new_function",
@@ -595,7 +656,11 @@ def instrument(kernel, *a, **kw):
             result = retain(handle, "function")
         elif call == "_xm2v_function_type":
             result = signature(call[6:], c.c_uint32, ptr)(resource(a, "function"))
-        elif call in ("_xm2v_function_release", "_xm2v_render_pipeline_release"):
+        elif call == "_xm2v_texture_new_view":
+            view = signature("texture_new_view", ptr, ptr, *[u64]*6)(
+                resource(a, "texture"), *(argument(index) for index in range(1,7)))
+            result = retain(view, "texture")
+        elif call in ("_xm2v_function_release", "_xm2v_render_pipeline_release", "_xm2v_library_release"):
             kind = call[6:-8]
             handle = resource(a, kind)
             resources.pop(a)
@@ -887,7 +952,13 @@ def instrument(kernel, *a, **kw):
             # A pure question about a Metal pixel format; the bridge's own export answers it (xnu_m2v.h: bool (uint64_t)).
             result = int(signature(call[6:], c.c_bool, u64)(a))
         else:
-            raise RuntimeError(f"Unwired XNULinux call {call}")
+            from arm64_metal_compute import execute
+            result = execute(call, argument, dev, m, signature, types, resources, resource, retain, sync_buffer)
+            if result is None:
+                from arm64_metal_blit import execute as execute_blit
+                result = execute_blit(call, argument, signature, types, resources, resource, retain)
+            if result is None:
+                raise RuntimeError(f"Unwired XNULinux call {call}")
         metal_result(result,pc)
         elapsed = time.monotonic_ns() - start
         for run_stats in (durations, frame_calls):
@@ -913,7 +984,13 @@ def instrument(kernel, *a, **kw):
         kernel.inline_bsd_trap = try_inline
 
 
-arm64_ipc.IPCKernel.__init__ = instrument
+def instrument(kernel, *a, **kw):
+    init(kernel, *a, **kw)
+    attach_metal_backend(kernel)
+
+
+if component_options is None:
+    arm64_ipc.IPCKernel.__init__ = instrument
 
 
 def prepare_driver(text):
@@ -990,106 +1067,107 @@ def prepare_driver(text):
     )
 
 
-guest = run / "guest-root"
-guest.mkdir(parents=True, exist_ok=True)
-if not (guest / "usr").exists():
-    (guest / "usr").symlink_to(out / "guest/usr", target_is_directory=True)
-companion_args = [
-    "--source",
-    str(args.source.resolve()),
-    "--out",
-    str(run),
-    "--width",
-    str(args.width),
-    "--height",
-    str(args.height),
-    "--context",
-    str(args.context),
-    "--wall-seconds",
-    str(args.wall_seconds),
-    "--frames-per-commit",
-    "1",
-    "--source-label",
-    "Apple QuartzCore Metal via native Windows Vulkan" if args.metal_remote_descriptor else "Apple QuartzCore Metal via experimental XNULinux bridge",
-]
-if args.source_pid:
-    companion_args.extend(("--source-pid", str(args.source_pid)))
-else:
-    companion_args.append("--apply-future-commits-now")
-if args.max_commits:
-    companion_args.extend(("--max-commits", str(args.max_commits)))
-if args.stream_frames:
-    companion_args.extend(("--stream-frames", str(args.stream_frames.resolve())))
-if args.damage_only:
-    companion_args.append("--damage-only")
-if args.dump_native_tree:
-    companion_args.append("--dump-native-tree")
-if args.portal_evidence:
-    if not args.relocate_portals:parser.error('--portal-evidence requires portal relocation')
-    companion_args.extend(
-        ("--relocate-portals", "--portal-evidence", str(args.portal_evidence.resolve()))
-    )
-elif args.relocate_portals:
-    companion_args.append('--relocate-portals')
-try:
-    sys.exit(
-        arm64_ca_companion.main(
-            companion_args,
-            prepare_driver=prepare_driver,
-            read_frame=consume_readback,
-            renderer="native-windows-metal2vulkan" if args.metal_remote_descriptor else "xnulinux-metal2vulkan",
-            changed_frames_only=args.changed_frames_only,
-            native_presentation=args.native_window,
+if component_options is None:
+    guest = run / "guest-root"
+    guest.mkdir(parents=True, exist_ok=True)
+    if not (guest / "usr").exists():
+        (guest / "usr").symlink_to(out / "guest/usr", target_is_directory=True)
+    companion_args = [
+        "--source",
+        str(args.source.resolve()),
+        "--out",
+        str(run),
+        "--width",
+        str(args.width),
+        "--height",
+        str(args.height),
+        "--context",
+        str(args.context),
+        "--wall-seconds",
+        str(args.wall_seconds),
+        "--frames-per-commit",
+        "1",
+        "--source-label",
+        "Apple QuartzCore Metal via native Windows Vulkan" if args.metal_remote_descriptor else "Apple QuartzCore Metal via experimental XNULinux bridge",
+    ]
+    if args.source_pid:
+        companion_args.extend(("--source-pid", str(args.source_pid)))
+    else:
+        companion_args.append("--apply-future-commits-now")
+    if args.max_commits:
+        companion_args.extend(("--max-commits", str(args.max_commits)))
+    if args.stream_frames:
+        companion_args.extend(("--stream-frames", str(args.stream_frames.resolve())))
+    if args.damage_only:
+        companion_args.append("--damage-only")
+    if args.dump_native_tree:
+        companion_args.append("--dump-native-tree")
+    if args.portal_evidence:
+        if not args.relocate_portals:parser.error('--portal-evidence requires portal relocation')
+        companion_args.extend(
+            ("--relocate-portals", "--portal-evidence", str(args.portal_evidence.resolve()))
         )
-    )
-finally:
-    if gpu_timing_enabled:
-        (run/'gpu-command-buffer-times.json').write_text(json.dumps(gpu_times,indent=2))
-    if native_memmove is not None:
-        (run/'native-memmove-counts.json').write_text(json.dumps(dict(calls=native_memmove.state.calls,
-            bytes=native_memmove.state.bytes,fallbacks=native_memmove.state.fallbacks,
-            rangeCalls=native_memmove.state.range_calls)))
-        native_memmove.close()
-    if native_setters is not None:
-        (run/'native-setter-counts.json').write_text(json.dumps(dict(calls=native_setters.state.calls,error=native_setters.state.error,
-            abi=native_setters.abi,sparse_stage=native_setters.remote_queue.snapshot_stats() if native_setters.remote_queue is not None else None)))
-        native_setters.close()
-        resources.dispatch=None
-    if sample_cache is not None:
-        (run / "sample-cache-counts.json").write_text(json.dumps(sample_cache.stats, indent=2))
-        sample_cache.close()
-    (run / "metal-call-timings.json").write_text(json.dumps(durations, indent=2) + "\n")
-    if partial_clear_zero is not None:(run/'native-partial-clear.json').write_text(json.dumps(partial_clear_stats,indent=2))
-    if os.environ.get('LUMENWING_CA_BATCH_CLEAR')=='1':(run/'native-batched-clear.json').write_text(json.dumps(batched_clear_stats,indent=2))
-    (run / "metal-frame-timings.json").write_text(
-        json.dumps(frame_profiles, indent=2) + "\n"
-    )
-    (run / "linear-texture-descriptors.json").write_text(json.dumps(list(linear_descriptors), indent=2))
-    if dev and hasattr(native, "xm2v_device_work_counts_text"):
-        snapshot = signature("device_work_counts_text", ptr, ptr)(dev)
-        if snapshot:
-            try:
-                (run / "metal-runtime-counts.txt").write_text(c.string_at(snapshot).decode("utf-8"))
+    elif args.relocate_portals:
+        companion_args.append('--relocate-portals')
+    try:
+        sys.exit(
+            arm64_ca_companion.main(
+                companion_args,
+                prepare_driver=prepare_driver,
+                read_frame=consume_readback,
+                renderer="native-windows-metal2vulkan" if args.metal_remote_descriptor else "xnulinux-metal2vulkan",
+                changed_frames_only=args.changed_frames_only,
+                native_presentation=args.native_window,
+            )
+        )
+    finally:
+        if gpu_timing_enabled:
+            (run/'gpu-command-buffer-times.json').write_text(json.dumps(gpu_times,indent=2))
+        if native_memmove is not None:
+            (run/'native-memmove-counts.json').write_text(json.dumps(dict(calls=native_memmove.state.calls,
+                bytes=native_memmove.state.bytes,fallbacks=native_memmove.state.fallbacks,
+                rangeCalls=native_memmove.state.range_calls)))
+            native_memmove.close()
+        if native_setters is not None:
+            (run/'native-setter-counts.json').write_text(json.dumps(dict(calls=native_setters.state.calls,error=native_setters.state.error,
+                abi=native_setters.abi,sparse_stage=native_setters.remote_queue.snapshot_stats() if native_setters.remote_queue is not None else None)))
+            native_setters.close()
+            resources.dispatch=None
+        if sample_cache is not None:
+            (run / "sample-cache-counts.json").write_text(json.dumps(sample_cache.stats, indent=2))
+            sample_cache.close()
+        (run / "metal-call-timings.json").write_text(json.dumps(durations, indent=2) + "\n")
+        if partial_clear_zero is not None:(run/'native-partial-clear.json').write_text(json.dumps(partial_clear_stats,indent=2))
+        if os.environ.get('LUMENWING_CA_BATCH_CLEAR')=='1':(run/'native-batched-clear.json').write_text(json.dumps(batched_clear_stats,indent=2))
+        (run / "metal-frame-timings.json").write_text(
+            json.dumps(frame_profiles, indent=2) + "\n"
+        )
+        (run / "linear-texture-descriptors.json").write_text(json.dumps(list(linear_descriptors), indent=2))
+        if dev and hasattr(native, "xm2v_device_work_counts_text"):
+            snapshot = signature("device_work_counts_text", ptr, ptr)(dev)
+            if snapshot:
+                try:
+                    (run / "metal-runtime-counts.txt").write_text(c.string_at(snapshot).decode("utf-8"))
+                finally:
+                    signature("work_counts_release", None, ptr)(snapshot)
+        for handle, drop in resources.values():
+            drop(handle)
+        for queue in queues.values():
+            queue_release(queue)
+        if compositor_clear_queue:queue_release(compositor_clear_queue)
+        if dev:
+            release(dev)
+        if recording is not None:
+            failure=sys.exc_info()[1]
+            recording.close(failure is None or isinstance(failure,SystemExit) and failure.code in (None,0))
+        if args.metal_remote_descriptor is not None:
+            try:native.close()
             finally:
-                signature("work_counts_release", None, ptr)(snapshot)
-    for handle, drop in resources.values():
-        drop(handle)
-    for queue in queues.values():
-        queue_release(queue)
-    if compositor_clear_queue:queue_release(compositor_clear_queue)
-    if dev:
-        release(dev)
-    if recording is not None:
-        failure=sys.exc_info()[1]
-        recording.close(failure is None or isinstance(failure,SystemExit) and failure.code in (None,0))
-    if args.metal_remote_descriptor is not None:
-        try:native.close()
-        finally:
-            (run/'native-windows-transport.json').write_text(json.dumps(dict(
-                roundtrips=native.roundtrips,uploaded_bytes=native.uploaded,
-                native_window_readbacks=native.native_readbacks,native_pixel_validation_samples=native.native_pixel_samples,
-                native_pixel_validation_bytes=native.native_sample_bytes,
-                binary_drawing_batches=native.binary_batches,binary_drawing_commands=native.binary_commands,
-                roundtrip_timings=native.roundtrip_timings,
-                queued_native_calls=native.command_queue.calls if native.command_queue else 0,
-                session_failed=native.failed)))
+                (run/'native-windows-transport.json').write_text(json.dumps(dict(
+                    roundtrips=native.roundtrips,uploaded_bytes=native.uploaded,
+                    native_window_readbacks=native.native_readbacks,native_pixel_validation_samples=native.native_pixel_samples,
+                    native_pixel_validation_bytes=native.native_sample_bytes,
+                    binary_drawing_batches=native.binary_batches,binary_drawing_commands=native.binary_commands,
+                    roundtrip_timings=native.roundtrip_timings,
+                    queued_native_calls=native.command_queue.calls if native.command_queue else 0,
+                    session_failed=native.failed)))

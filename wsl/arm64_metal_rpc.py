@@ -6,7 +6,7 @@ are ordered in batches; any deferred refusal stops the stream before readback.
 import ctypes as c
 import json,os,socket,struct,time
 from pathlib import Path
-from arm64_metal_recording import Recording,RETURNS,type_tag,pointer
+from arm64_metal_recording import ENCODER_ENDS,Recording,RETURNS,type_tag,pointer
 from arm64_metal_replay import Replay,ALLOWED
 
 MAX_PACKET=256*1024*1024
@@ -14,7 +14,7 @@ MAX_METADATA=4*1024*1024
 ASYNC={name for name in ALLOWED if name.startswith('render_encoder_set_')}
 ASYNC.update({'render_encoder_draw_primitives','render_encoder_draw_indexed_primitives',
               'render_encoder_end','buffer_did_modify_range'})
-ASYNC.update(kind+'_release' for kind in set(RETURNS.values()))
+ASYNC.update(name for name in ALLOWED if name.endswith('_release'))
 PENDING_RESOURCES={'render_encoder_new','texture_new','render_pipeline_new',
                    'command_buffer_new','depth_stencil_new','sampler_new'}
 
@@ -45,10 +45,20 @@ class LazyNativeFrame:
                 self.library.native_pixel_samples+=1;self.library.native_sample_bytes+=len(self.frame)
         return self.frame
 
-def send_packet(peer,metadata,blobs=()):
+def send_packet(peer,metadata,blobs=(),codec=None):
     sizes=[len(blob) for blob in blobs]
-    header=json.dumps(dict(message=metadata,sizes=sizes),separators=(',',':')).encode()
-    if len(header)>MAX_METADATA or sum(sizes)>MAX_PACKET:raise ValueError('Native Metal packet exceeds its bound')
+    if sum(sizes)>MAX_PACKET:raise ValueError('Native Metal packet exceeds its bound')
+    header=dict(message=metadata,sizes=sizes)
+    if codec is not None:
+        blobs=list(blobs);decoded=[0]*len(blobs)
+        for index,blob in enumerate(blobs):
+            if len(blob)<1024*1024:continue
+            encoded=codec.compress(blob)
+            if len(encoded)<len(blob)*.95:
+                blobs[index]=encoded;decoded[index]=len(blob);sizes[index]=len(encoded)
+        if any(decoded):header['zstd_decoded_sizes']=decoded
+    header=json.dumps(header,separators=(',',':')).encode()
+    if len(header)>MAX_METADATA:raise ValueError('Native Metal packet exceeds its bound')
     prefix=struct.pack('!II',len(header),sum(sizes))+header
     if not hasattr(peer,'sendmsg'):
         peer.sendall(prefix)
@@ -66,15 +76,22 @@ def send_packet(peer,metadata,blobs=()):
         if sent and index<len(views):views[index]=views[index][sent:]
 
 
-def receive_packet(peer):
+def receive_packet(peer,codec=None):
     size,total=struct.unpack('!II',receive_exact(peer,8))
     if not 0<size<=MAX_METADATA or total>MAX_PACKET:raise ValueError('Invalid native Metal packet size')
     header=json.loads(receive_exact(peer,size));sizes=header['sizes']
     if (not isinstance(sizes,list) or len(sizes)>65536 or
             any(type(n) is not int or n<0 for n in sizes) or sum(sizes)!=total):
         raise ValueError('Invalid native Metal packet layout')
+    decoded=header.get('zstd_decoded_sizes')
+    if decoded is not None and (codec is None or not isinstance(decoded,list) or len(decoded)!=len(sizes) or
+            any(type(n) is not int or n<0 for n in decoded) or
+            sum(n or size for n,size in zip(decoded,sizes))>MAX_PACKET):
+        raise ValueError('Invalid native Metal compressed packet layout')
     payload=receive_exact(peer,total);view=memoryview(payload);blobs=[];offset=0
-    for length in sizes:blobs.append(view[offset:offset+length]);offset+=length
+    for index,length in enumerate(sizes):
+        blob=view[offset:offset+length];offset+=length
+        blobs.append(codec.decompress(blob,decoded[index]) if decoded and decoded[index] else blob)
     return header['message'],blobs
 
 
@@ -103,6 +120,10 @@ class RemoteLibrary(Recording):
         self.binary_batches=0;self.binary_commands=0
         self.roundtrip_timings={}
         config=json.loads(Path(descriptor).read_text())
+        self.codec=None
+        if config.get('compression')=='zstd':
+            from arm64_zstd import Zstandard
+            self.codec=Zstandard('libzstd.so.1')
         host=config['host'];port=config['port'];token=bytes.fromhex(config['token'])
         from arm64_surface_stream import local_stream_host
         local_stream_host(host)
@@ -168,7 +189,7 @@ class RemoteLibrary(Recording):
         """Receives every reply already owed, in order. A fatal one fails the session here."""
         while self.outstanding:
             entry=self.outstanding.pop(0)
-            reply,blobs=receive_packet(self.peer);self.roundtrips+=1
+            reply,blobs=receive_packet(self.peer,self.codec);self.roundtrips+=1
             elapsed=time.perf_counter_ns()-entry['sent_ns']
             timing=self.roundtrip_timings.setdefault('async_'+entry['reason'],[0,0,0]);timing[0]+=1;timing[1]+=elapsed;timing[2]=max(timing[2],elapsed)
             if 'fatal' in reply:
@@ -180,7 +201,9 @@ class RemoteLibrary(Recording):
     def send_without_reply(self,reason):
         if self.command_queue:self.command_queue.drain(self)
         entry=dict(reason=reason,reply=None,sent_ns=time.perf_counter_ns())
-        send_packet(self.peer,dict(calls=self.pending),self.payloads)
+        request=dict(calls=self.pending)
+        if self.codec is not None:request['accept_compression']='zstd'
+        send_packet(self.peer,request,self.payloads)
         self.pending=[];self.payloads=[];self.payload_bytes=0
         self.outstanding.append(entry)
         return entry
@@ -202,9 +225,11 @@ class RemoteLibrary(Recording):
             self.drain_outstanding()
             return dict()
         started=time.perf_counter_ns()
-        send_packet(self.peer,dict(calls=self.pending),self.payloads)
+        request=dict(calls=self.pending)
+        if self.codec is not None:request['accept_compression']='zstd'
+        send_packet(self.peer,request,self.payloads)
         self.drain_outstanding()
-        reply,blobs=receive_packet(self.peer);self.roundtrips+=1
+        reply,blobs=receive_packet(self.peer,self.codec);self.roundtrips+=1
         elapsed=time.perf_counter_ns()-started
         timing=self.roundtrip_timings.setdefault(reason,[0,0,0]);timing[0]+=1;timing[1]+=elapsed;timing[2]=max(timing[2],elapsed)
         self.pending=[];self.payloads=[];self.payload_bytes=0
@@ -216,7 +241,8 @@ class RemoteLibrary(Recording):
         return reply
 
     def sync_inputs(self,name,args):
-        if not (name.startswith('render_encoder_') or name in ('buffer_did_modify_range','buffer_new_linear_texture')):return
+        if not (name.startswith(('render_encoder_','compute_encoder_','blit_encoder_')) or
+                name in ('buffer_did_modify_range','buffer_new_linear_texture')):return
         wanted={}
         for arg in args:
             if not isinstance(arg,int):continue
@@ -240,7 +266,7 @@ class RemoteLibrary(Recording):
 
     def call(self,name,result,kinds,args):
         if self.failed:
-            if name.endswith('_release') or name=='render_encoder_end':return None
+            if name.endswith('_release') or name in ENCODER_ENDS:return None
             raise RuntimeError('Native Metal session has failed')
         if self.closed:raise RuntimeError('Native Metal backend is closed')
         if self.command_queue:self.command_queue.drain(self)
@@ -314,8 +340,11 @@ class RemoteLibrary(Recording):
                         self.backings[identity]=group.backing
                         if self.command_queue:self.command_queue.buffer(identity,group.backing)
                 if name=='buffer_new_linear_texture':self.dependencies[identity]=(self.groups[args[0]],)
+                if name=='texture_new_view':self.dependencies[identity]=self.dependencies.get(args[0],())
                 return identity
             return None
+        if name in ENCODER_ENDS:
+            self.retire(args[0])
         if name=='buffer_contents':
             if not answer:return None
             data=reply['blobs'][reply['memory_blob']]
@@ -460,7 +489,7 @@ class RemoteExecutor(Replay):
             if row.get('require_result'):
                 if name not in PENDING_RESOURCES:raise ValueError('Unsupported pending native result')
                 if not answer:raise RuntimeError(f'{name}: {self.error()!r}')
-            if name.endswith('_release') or name=='render_encoder_end':
+            if name.endswith('_release') or name in ENCODER_ENDS:
                 identity=row['args'][0]['handle']
                 if name=='command_buffer_release':
                     self.command_queues.pop(identity,None);self.command_targets.pop(identity,None)
@@ -484,7 +513,8 @@ class RemoteExecutor(Replay):
                 if 'out' in node:
                     if native_window is not None and index==1:continue
                     reply.setdefault('outputs',[]).append([index,len(outputs)])
-                    outputs.append(c.string_at(args[index],node['out']))
+                    # The view retains the native output buffer until the reply is sent.
+                    outputs.append(memoryview(args[index]).cast('B'))
         reply['result']=answer
         message=self.error();reply['error']=message.decode('utf8','replace') if message else ''
         return reply,outputs

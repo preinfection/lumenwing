@@ -52,11 +52,33 @@ def patch_module(module,edited=True):
             setattr(existing,key,value)
         module.__dict__[name]=existing
 def source_hashes():
-    hashes={}
+    hashes={};cache=globals().setdefault('_SOURCE_HASH_CACHE',{})
     for name,module in list(sys.modules.items()):
         path=getattr(module,'__file__',None)
-        if path and (name.startswith('arm64_') or name=='dyld_cache') and name!='arm64_live':
-            with open(path,'rb') as stream:hashes[name]=hashlib.sha256(stream.read()).hexdigest()[:16]
+        if path and path.endswith('.py') and (name.startswith('arm64_') or name=='dyld_cache') and name!='arm64_live':
+            info=os.stat(path)
+            stamp=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+            previous=cache.get(path)
+            if previous is not None and previous[0]==stamp:
+                hashes[name]=previous[1];continue
+            digest=hashlib.sha256()
+            try:
+                with open(path,'rb') as stream:
+                    block=65536;position=0
+                    while True:
+                        try:chunk=stream.read(block)
+                        except OSError as error:
+                            # WSL's file server can reject a larger read under
+                            # host memory pressure. Retry from the last fully
+                            # hashed byte, with bounded smaller requests.
+                            if error.errno!=12 or block<=4096:raise
+                            stream.seek(position);block//=2;continue
+                        if not chunk:break
+                        digest.update(chunk);position+=len(chunk)
+            except OSError as error:
+                raise OSError(error.errno,f'Hashing live module {name}: {error.strerror}',path) from error
+            hashes[name]=digest.hexdigest()[:16]
+            cache[path]=(stamp,hashes[name])
     return hashes
 STAMPS={}
 def stamps():
@@ -80,17 +102,30 @@ def refresh():
 RANKS={'dyld_cache':0,'arm64_mach':1,'arm64_bridge':1,'arm64_threads':2,'arm64_ipc':3,'arm64_launchd':4,'arm64_xpc_peer':5} # Parents before those computing from them.
 class LiveSession:
     def __init__(self,folder,snapshot,result,kernel=None):
+        self.owner_pid=os.getpid()
         self.folder=folder;self.snapshot=snapshot;self.result=result;self.hashes=source_hashes();self.stops=0;self.kernel=kernel
         os.makedirs(folder,exist_ok=True);self.checkpointing=bool(os.environ.get('LUMENWING_CHECKPOINT'))
         for name in ('go','stop.json'):
             if os.path.exists(os.path.join(folder,name)):os.remove(os.path.join(folder,name))
         result['liveReloads']=[]
+    def scope_to_current_process(self):
+        pid=os.getpid()
+        if pid==self.owner_pid:return
+        # A fork may fail before exec creates a new LiveSession. Its inherited
+        # pause handler must use the child's diagnostic folder immediately.
+        expected=os.path.join(self.folder,f'child-{pid}')
+        configured=os.environ.get('LUMENWING_LIVE_DIR')
+        self.folder=configured if configured==expected else expected
+        os.makedirs(self.folder,exist_ok=True)
+        self.owner_pid=pid;self.stops=0;self.checkpointing=False
+        self.checkpoint_pid=None
     def run(self,call):
+        self.scope_to_current_process()
         if self.checkpointing:self.periodic_checkpoint()  # LUMENWING_CHECKPOINT read once: this wraps every retry-safe kernel call
         while True:
             try:return call()
             except Exception as error:
-                if 'measurement limit' in str(error):raise # A limit or a signal from outside, never a stop to pause at.
+                if 'measurement limit' in str(error) or str(error).startswith('Run time budget ended'):raise # A limit or a signal from outside, never a stop to pause at.
                 if type(error).__name__=='ExecRequest':raise # Not a stop: a forked child leaving for its new image. Measured on r61: paused here, it wrote stop.json into its parent's live folder.
                 self.pause(error)
     def periodic_checkpoint(self):
@@ -100,11 +135,12 @@ class LiveSession:
         self.checkpoint()
     def checkpoint(self):
         if not os.environ.get('LUMENWING_CHECKPOINT'):return
+        if os.environ.get('LUMENWING_SHARED_CPU_DIR'):
+            raise ValueError('Host fork checkpoints cannot preserve a shared CPU context; checkpoint creation is refused')
         self.checkpoint_at=time.monotonic()
         previous=getattr(self,'checkpoint_pid',None)
         if previous:
-            try:os.kill(previous,signal.SIGKILL);os.waitpid(previous,0)
-            except OSError:pass
+            raise ValueError('Existing diagnostic checkpoint is preserved; identity-verified retirement is required before replacement')
         sys.stdout.flush();sys.stderr.flush()
         runner=os.getpid();pid=os.fork()
         if pid:
@@ -134,8 +170,9 @@ class LiveSession:
         self.result['liveReloads'].append(dict(stop=self.stops,error='Restored from a checkpoint; this run lost what came after it',changed={},failed=[]))
         with open(os.path.join(self.folder,'restored.json'),'w') as stream:json.dump(dict(pid=os.getpid(),stop=self.stops,atUTC=time.strftime('%H:%M:%SZ',time.gmtime())),stream)
     def pause(self,error):
+        self.scope_to_current_process()
         if self.kernel is not None and hasattr(self.kernel,'flush_stderr'):self.kernel.flush_stderr(True)
-        self.stops+=1;report=dict(stop=self.stops,error=str(error)[:4000],kind=type(error).__name__,
+        self.stops+=1;report=dict(stop=self.stops,hostPid=self.owner_pid,error=str(error)[:4000],kind=type(error).__name__,
             hostFrames=[f'{frame.name}:{frame.lineno}' for frame in traceback.extract_tb(error.__traceback__)[-6:]])
         report.update(self.snapshot())
         temporary=os.path.join(self.folder,'stop.tmp')
@@ -147,15 +184,24 @@ class LiveSession:
                 time.sleep(0.02)
         go=os.path.join(self.folder,'go')
         self.checkpoint()
-        while not os.path.exists(go):time.sleep(0.5)
-        os.remove(go)
+        while True:
+            while not os.path.exists(go):time.sleep(0.5)
+            try:os.remove(go)
+            except FileNotFoundError:continue
+            if os.environ.get('LUMENWING_LIVE_RELOAD')=='0':
+                with open(os.path.join(self.folder,'resume-rejected.json'),'w') as stream:
+                    json.dump(dict(pid=self.owner_pid,reason='Source reload disabled for this run'),stream)
+                continue
+            break
         current=source_hashes();changed=sorted(name for name,digest in current.items() if digest!=self.hashes.get(name))
         failed=[]
         if changed:
             for name in sorted(current,key=lambda name:(RANKS.get(name,6),name)):
                 # A module first imported since the last pause has no earlier hash, so nothing says it was edited.
                 try:patch_module(sys.modules[name],edited=name in self.hashes and self.hashes[name]!=current[name])
-                except Exception as problem:failed.append(f'{name}: {problem}') # A mistake in a fix must not lose the run: report it and pause again on the retry.
+                except Exception as problem:
+                    if 'measurement limit' in str(problem):raise
+                    failed.append(f'{name}: {problem}') # A source error remains retryable; external termination does not.
         self.hashes=current
         # arm64_process adds to BSD_SYSCALLS on the kernel instance, which would hide the class's new value.
         if self.kernel is not None and 'BSD_SYSCALLS' in vars(self.kernel):self.kernel.BSD_SYSCALLS=self.kernel.BSD_SYSCALLS|type(self.kernel).BSD_SYSCALLS

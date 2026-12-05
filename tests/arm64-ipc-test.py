@@ -160,10 +160,85 @@ int main(void) {
         if(MOD(TASK,q,0,-1)||MOD(TASK,q,0,-1)||send(q,1)!=0x1000000a)return 92;
         if(MOD(TASK,q,1,0))return 93;return 42;}''')
         self.assertEqual(r['exitCode'],42)
+    def test_out_of_line_port_array(self):
+        r=guest(r'''
+        struct __attribute__((packed,aligned(4))) ports_message {
+            u32 bits,size,remote,local,voucher,id,count;
+            u64 address;
+            unsigned char deallocate,copy,disposition,kind;
+            u32 entries,value;
+        };
+        int main(void) {
+            u32 destination=port(1),right=port(1),names[]={right,0,0xffffffff,right};
+            struct ports_message m={0x80000013,sizeof(m),destination,0,0,789,1,
+                                    (u64)names,0,1,17,2,4,42};
+            if (MSG(&m,1,sizeof(m),0,0,0,0)!=0x1000000a) return 90;
+            m.disposition=19;
+            if (MSG(&m,1,sizeof(m),0,0,0,0)) return 91;
+            names[0]=0;
+            struct msg out={0};
+            if (recv(destination,&out,0x100,0)) return 92;
+            struct ports_message *received=(void *)&out;
+            if (received->size!=sizeof(m)||received->address==(u64)names||
+                received->count!=1||received->disposition!=17||received->kind!=2||
+                received->copy!=1||received->deallocate!=1||received->entries!=4||
+                received->value!=42) return 93;
+            u32 *copied=(void *)received->address;
+            if (copied[0]!=right||copied[1]||copied[2]!=0xffffffff||copied[3]!=right) return 94;
+            if (MOD(TASK,right,0,-3)||send(right,1)!=0x1000000a) return 95;
+            m.address=0;m.entries=0;
+            if (MSG(&m,1,sizeof(m),0,0,0,0)||recv(destination,&out,0x100,0)) return 96;
+            if (received->address||received->entries||received->value!=42) return 97;
+            return 42;
+        }''')
+        self.assertEqual(r.get('exitCode'),42,str(r.get('error')))
+    def test_native_exception_port_has_a_send_right_and_immovable_receive_right(self):
+        r=guest(r'''
+        struct desc{u32 name,pad;unsigned short pad2;unsigned char disposition,kind;};
+        struct complex{u32 bits,size,remote,local,voucher,id,count;struct desc port;};
+        int main(void) {
+            u32 receiver=port(1),protected=0;
+            struct options opts={0x8010,0,0};
+            int (*construct)(u32,void*,u64,u32*)=(void*)N_mach_port_construct;
+            if (construct(TASK,&opts,0,&protected)||!protected) return 90;
+            struct complex move={0x80000013,sizeof(move),receiver,0,0,789,1,{protected,0,0,16,0}};
+            if (MSG(&move,1,sizeof(move),0,0,0,0)!=0x1000000a) return 91;
+            struct msg out={0};
+            if (recv(receiver,&out,0x100,0)!=0x10004003) return 92;
+            if (send(protected,42)||recv(protected,&out,0x100,0)||out.value!=42) return 93;
+            return 42;
+        }''')
+        self.assertEqual(r.get('exitCode'),42,str(r.get('error')))
     def test_oversize_large_preserves_message(self):
         r=guest(r'''int main(){u32 p=port(1);struct msg m={0};if(send(p,44))return 90;
-        if(MSG(&m,2|4|0x100,0,24,p,0,0)!=0x10004004||m.size!=32)return 91;
+        m.local=0;
+        if(MSG(&m,2|4|8|0x100,0,24,p,0,0)!=0x10004004||m.size!=32||m.local!=p)return 91;
         if(recv(p,&m,0x100,0)||m.value!=44)return 92;return 42;}''')
+        self.assertEqual(r['exitCode'],42)
+    def test_oversize_discard_releases_transferred_rights(self):
+        r=guest(r'''
+        struct desc{u32 name,pad;unsigned short pad2;unsigned char disposition,kind;};
+        struct complex{u32 bits,size,remote,local,voucher,id,count;struct desc ports[2];};
+        int main(){
+            u32 destination=port(1),reply=port(0),sole_send=port(1),receive=port(1),notice=port(0);
+            int(*request)(u32,u32,int,u32,u32,u32,u32*)=(void*)N_mach_port_request_notification;
+            u32 previous=99;
+            if(request(TASK,sole_send,70,1,notice,21,&previous)||previous)return 90;
+            if(send(receive,7))return 91;
+            struct complex m={0x80001513,sizeof(m),destination,reply,0,789,2,
+                {{sole_send,0,0,17,0},{receive,0,0,16,0}}};
+            if(MSG(&m,1,sizeof(m),0,0,0,0))return 92;
+            struct msg out={0};out.rest[0]=0xa5;
+            if(MSG(&out,2|0x100,0,32,destination,0,0)!=0x10004004)return 93;
+            if(out.size!=24||out.remote||out.local!=destination||out.voucher||out.id!=789||
+               out.value!=((u64)8<<32)||out.rest[0]!=0xa5)return 94;
+            if(recv(destination,&out,0x100,0)!=0x10004003)return 95;
+            if(recv(reply,&out,0x100,0)||out.id!=71||out.size!=24||out.bits!=0x1200)return 96;
+            if(recv(notice,&out,0x100,0)||out.id!=70||*(u32*)out.rest!=1)return 97;
+            if(send(receive,8)!=0x10000003)return 98;
+            if(send(destination,9)||recv(destination,&out,0x100,0)||out.value!=9)return 99;
+            return 42;
+        }''')
         self.assertEqual(r['exitCode'],42)
     def test_full_queue_zero_send_timeout_preserves_rights(self):
         r=guest(r'''int main(){u32 p=port(1);struct msg m={17,32,p,0,0,123,8};
@@ -217,6 +292,14 @@ int main(void) {
         if(!timer||((int(*)(u32,u64))N_mk_timer_arm)(timer,now+3000000))return 90;
         if(recv(timer,&m,0,0)||m.id||m.size!=48||m.value||*(u64*)m.rest||*(u64*)(m.rest+8))return 91;
         if(((int(*)(u32))N_mk_timer_destroy)(timer))return 92;return 42;}''')
+        self.assertEqual(r['exitCode'],42)
+    def test_oversize_discard_accepts_a_kernel_message_without_a_voucher(self):
+        r=guest(r'''int main(){u32 timer=((u32(*)(void))N_mk_timer_create)();struct msg m={0};
+        u64 now=((u64(*)(void))N_mach_absolute_time)();
+        if(!timer||((int(*)(u32,u64))N_mk_timer_arm)(timer,now+3000000))return 90;
+        if(MSG(&m,2,0,32,timer,0,0)!=0x10004004||m.id||m.size!=24||m.local!=timer)return 91;
+        if(recv(timer,&m,0x100,0)!=0x10004003)return 92;
+        return ((int(*)(u32))N_mk_timer_destroy)(timer)?93:42;}''')
         self.assertEqual(r['exitCode'],42)
     def test_real_mach_timer_arm_leeway_wakes_receive_with_exact_message(self):
         # r58: real UpdateCycle arms its timer this way, flags 1, leeway 0.
@@ -275,6 +358,16 @@ int main(void) {
         if(c.s<1700000000u)return 96;
         return 42;}''')
         self.assertEqual(r['exitCode'],42)
+    def test_real_mach_timer_leeway_accepts_additional_flag_bits(self):
+        r=guest(r'''int main(){u32 timer=((u32(*)(void))N_mk_timer_create)();struct msg m={0};
+        u64 flags[]={0,1,3,0xffffffffffffffffUL};
+        if(!timer)return 90;
+        for(int i=0;i<4;i++){
+            if(((int(*)(u32,u64,u64,u64))N_mk_timer_arm_leeway)(timer,flags[i],1,1000))return 91;
+            if(recv(timer,&m,0x100,0)||m.id||m.size!=48)return 92;
+        }
+        return ((int(*)(u32))N_mk_timer_destroy)(timer)?93:42;}''')
+        self.assertEqual(r['exitCode'],42)
     def test_real_mach_timer_cancel_returns_armed_deadline_and_no_message(self):
         r=guest(r'''int main(){u32 timer=((u32(*)(void))N_mk_timer_create)();u64 deadline=((u64(*)(void))N_mach_absolute_time)()+1000000000,out=0;struct msg m={0};
         if(((int(*)(u32,u64))N_mk_timer_arm)(timer,deadline)||((int(*)(u32,u64*))N_mk_timer_cancel)(timer,&out)||out!=deadline)return 90;
@@ -316,6 +409,16 @@ int main(void) {
         count=1;if(get(TASK,0x7ffff03,1,&limit,&count)!=15)return 95;       /* no such name */
         count=0;return get(TASK,p,1,&limit,&count)==5?42:96;}''')           # too small a buffer: KERN_FAILURE
         self.assertEqual(r['exitCode'],42)
+    def test_native_dead_name_table_attribute_validates_the_receive_right(self):
+        r=guest(r'''int main(){
+        int(*set)(u32,u32,int,u32*,u32)=(void*)N_mach_port_set_attributes;
+        u32 p=port(1),size=1024;if(!p)return 90;
+        if(set(TASK,p,4,&size,1))return 91;
+        size=0xffffffff;if(set(TASK,p,4,&size,1))return 92; /* ignored by current XNU */
+        if(set(TASK,p,4,&size,0)!=5)return 93;
+        if(set(TASK,0,4,&size,1)!=17)return 94;
+        return set(TASK,0x7ffff03,4,&size,1)==15?42:95;}''')
+        self.assertEqual(r['exitCode'],42,r.get('error'))
     def test_an_idle_app_waits_for_a_timer_over_a_minute_away(self):
         """A real kernel just sleeps: an idle app is not an error, however long until its next timer."""
         r=guest(r'''int main(){u32 timer=((u32(*)(void))N_mk_timer_create)();struct msg m={0};

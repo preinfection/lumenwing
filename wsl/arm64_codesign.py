@@ -10,7 +10,10 @@ Layout (from memory of xnu's cs_blobs.h, the format every signed Mach-O on disk 
   slot 5 entitlements, magic 0xfade7171 (XML plist); slot 7 DER entitlements, magic 0xfade7172.
 The registry: each task writes <LUMENWING_PROC_REGISTRY>/<guest pid> holding its executable's host path, so another task can be asked about.
 """
-import hashlib, os, struct
+from functools import lru_cache
+import hashlib, os, plistlib, stat, struct
+from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 MAGIC_SUPERBLOB, MAGIC_CODEDIRECTORY, MAGIC_ENTITLEMENTS, MAGIC_DER = 0xfade0cc0, 0xfade0c02, 0xfade7171, 0xfade7172
 _cache = {}
@@ -43,6 +46,92 @@ def signature(host_path):
     except (OSError, struct.error, ValueError): result = None
     _cache[host_path] = result
     return result
+
+
+def simulator_xml_entitlements(host_path, runtime_root):
+    """Read Apple simulator entitlements from an explicitly trusted runtime package."""
+    if not runtime_root:
+        return None
+    try:
+        root = Path(runtime_root).resolve(strict=True)
+        path = Path(host_path).resolve(strict=True)
+        if not path.is_relative_to(root):
+            return None
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != root.stat().st_uid or info.st_mode & 0o022:
+            return None
+        fingerprint = (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+        return _simulator_xml(str(path),fingerprint)
+    except (OSError,ValueError,struct.error,ExpatError,plistlib.InvalidFileException,OverflowError):
+        return None
+
+
+@lru_cache(maxsize=128)
+def _simulator_xml(path, fingerprint):
+    with open(path,'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns) != fingerprint:
+            return None
+        image = _thin(stream.read())
+    if struct.unpack_from('<I',image)[0] != 0xfeedfacf:
+        return None
+    count, command_bytes = struct.unpack_from('<II',image,16)
+    commands_end = 32 + command_bytes
+    position = 32
+    section = None
+    signature = b''
+    platform = None
+    for _ in range(count):
+        kind, length = struct.unpack_from('<II',image,position)
+        if length < 8 or position + length > min(commands_end,len(image)):
+            return None
+        if kind == 0x32 and length >= 24:
+            platform = struct.unpack_from('<I',image,position+8)[0]
+        if kind == 0x19 and length >= 72:
+            for offset in range(position+72,position+length-79,80):
+                if image[offset:offset+32] == b'__entitlements\0\0__TEXT' + bytes(10):
+                    size, start = struct.unpack_from('<QI',image,offset+40)
+                    if section is not None or not 0 < size <= 1024*1024:
+                        return None
+                    section = start,start+size
+        if kind == 0x1d and length >= 16:
+            start, size = struct.unpack_from('<II',image,position+8)
+            signature = image[start:start+size]
+        position += length
+    if platform not in (7,8,9,12) or not section or not signature:
+        return None
+    start,end = section
+    if not 0 < start < end <= len(image) or not _signed_simulator_section(image,signature,commands_end,start,end):
+        return None
+    xml = image[start:end].rstrip(b'\0')
+    if not isinstance(plistlib.loads(xml),dict):
+        return None
+    return struct.pack('>II',MAGIC_ENTITLEMENTS,8+len(xml)) + xml
+
+
+def _signed_simulator_section(image, signature, commands_end, start, end):
+    magic, limit, count = struct.unpack_from('>III',signature)
+    if magic != MAGIC_SUPERBLOB or not 12+8*count <= limit <= len(signature):
+        return False
+    for i in range(count):
+        slot, offset = struct.unpack_from('>II',signature,12+8*i)
+        if slot != 0 or offset + 40 > limit:
+            continue
+        magic, length = struct.unpack_from('>II',signature,offset)
+        if magic != MAGIC_CODEDIRECTORY or not 40 <= length <= limit-offset:
+            return False
+        code = signature[offset:offset+length]
+        hashes, _, _, code_slots, code_limit = struct.unpack_from('>5I',code,16)
+        size, method, _, page_bits = struct.unpack_from('>4B',code,36)
+        if (size,method) != (32,2) or not 12 <= page_bits <= 16 or max(end,commands_end) > code_limit:
+            return False
+        page = 1 << page_bits
+        indices = set(range((commands_end+page-1)//page)) | set(range(start//page,(end-1)//page+1))
+        if hashes < 40 or max(indices) >= code_slots or hashes + code_slots*size > length:
+            return False
+        return all(hashlib.sha256(image[index*page:min((index+1)*page,code_limit)]).digest() ==
+                   code[hashes+index*size:hashes+(index+1)*size] for index in indices)
+    return False
 
 
 _hashes = {}
@@ -131,10 +220,14 @@ class TaskPaths(dict):
     """A task's known executable paths of other tasks (pid -> path), falling back to the run's registry, so a task can ask about any task of the
     run, as on a Mac. Measured 2026-11-30: real tccd's proc_pidpath_audittoken() of the SimulatorTrampoline service failed "No such process",
     and tccd could not attribute its request. Paths are the host paths each task's kernel knows its executable by, as main_path is."""
-    def __missing__(self, pid):
+    def __getitem__(self, pid):
+        # The fork record can still name xpcproxy_sim after exec. Prefer the
+        # current image published by the run's registry, with the fork record
+        # as a fallback until the new image has registered.
         path = executable_of(pid)
-        if path is None: raise KeyError(pid)
-        return path
+        if path is not None:
+            return path
+        return super().__getitem__(pid)
     def __contains__(self, pid):
         return dict.__contains__(self, pid) or executable_of(pid) is not None
     def get(self, pid, default=None):

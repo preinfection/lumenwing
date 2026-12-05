@@ -49,11 +49,13 @@ int main(void){
  return 42;
 }'''
 
-def guest(draw,frame_dir=None):
+def guest(draw,frame_dir=None,source=None,extra_symbols=None,native_runtime=True):
     from dyld_cache import Cache
     import arm64_ipc
     symbols={IOSURFACE:['_IOSurfaceIncrementUseCount','_IOSurfaceDecrementUseCount','_IOSurfaceGetUseCount','_IOSurfaceSetPurgeable','_IOSurfaceCreate','_IOSurfaceGetID','_IOSurfaceGetBaseAddress','_IOSurfaceGetWidth','_IOSurfaceGetHeight','_IOSurfaceGetBytesPerRow','_IOSurfaceGetAllocSize','_IOSurfaceLock','_IOSurfaceUnlock','_IOSurfaceGetSeed','_IOSurfaceCreateMachPort','_IOSurfaceLookupFromMachPort','_kIOSurfaceWidth','_kIOSurfaceHeight','_kIOSurfaceBytesPerElement','_kIOSurfaceBytesPerRow','_kIOSurfacePixelFormat'],
              CF:['_CFDictionaryCreateMutable','_CFDictionarySetValue','_CFNumberCreate','_CFRelease','_kCFTypeDictionaryKeyCallBacks','_kCFTypeDictionaryValueCallBacks']}
+    if extra_symbols:
+        for path,names in extra_symbols.items():symbols.setdefault(path,[]).extend(names)
     with Cache(CACHE) as cache:defines=''.join(f'#define N{name} {cache.lookup(path,name):#x}ULL\n' for path,names in symbols.items() for name in names)
     original=arm64_ipc.IPCKernel;kernels=[]
     class Kernel(original):
@@ -69,17 +71,97 @@ def guest(draw,frame_dir=None):
             root=pathlib.Path(folder);contents=root/'SurfaceProbe.app/Contents';executable=contents/'MacOS/SurfaceProbe'
             executable.parent.mkdir(parents=True)
             (contents/'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier='org.macrun.SurfaceProbe',CFBundleExecutable='SurfaceProbe',CFBundlePackageType='APPL',CFBundleName='SurfaceProbe',CFBundleVersion='1')))
-            (root/'main.c').write_text(defines+f'#define DRAW {int(draw)}\n'+SOURCE);(root/'stub.S').write_text('.text\n.globl _stub_unused\n_stub_unused:\n ret\n')
+            (root/'main.c').write_text(defines+f'#define DRAW {int(draw)}\n'+(SOURCE if source is None else source));(root/'stub.S').write_text('.text\n.globl _stub_unused\n_stub_unused:\n ret\n')
             base=['clang-15','-target','arm64-apple-macos11','-nostdlib','-fuse-ld=lld']
             subprocess.run([*base,'-dynamiclib','-Wl,-install_name,'+IOSURFACE,str(root/'stub.S'),'-o',str(root/'stub.dylib')],check=True,capture_output=True)
             subprocess.run([*base,'-O1','-fno-stack-protector','-Wl,-e,_main','-Wl,-needed_library,'+str(root/'stub.dylib'),str(root/'main.c'),'-o',str(executable)],check=True,capture_output=True)
             # This API fixture has its own real .app bundle. It does not need
             # a full system-resource tree or claim an AppKit launch.
-            result=runtime.run_image(executable,library_root=root,host_bridge=True,shared_cache=CACHE,unsigned_pac=True,native_runtime=True,memory_mb=32768,instructions=10**11,timeout_us=30000000)
+            try:result=runtime.run_image(executable,library_root=root,host_bridge=True,shared_cache=CACHE,unsigned_pac=True,native_runtime=native_runtime,memory_mb=32768 if native_runtime else 1024,instructions=10**11 if native_runtime else 5000000,timeout_us=30000000)
+            except runtime.ExecutionBlocked as error:
+                error.add_note(json.dumps(dict(context=error.result.get('blockedContext'),traps=error.result.get('machTraps',[])[-12:]),default=str))
+                raise
         return result,kernels[-1]
     finally:arm64_ipc.IPCKernel=original
 
 class NativeSurfaceTests(unittest.TestCase):
+    def test_native_primary_hid_usage_matches_no_physical_chassis_device(self):
+        result,_=guest(False,source=r'''
+typedef void* obj;
+int main(void){
+    obj matching=((obj(*)(const char*))N_IOServiceMatching)("IOHIDDevice");
+    if(!matching)return 90;
+    const char *keys[]={"PrimaryUsagePage","PrimaryUsage"};
+    int values[]={1,11};
+    for(int i=0;i<2;i++){
+        obj key=((obj(*)(obj,const char*,unsigned))N_CFStringCreateWithCString)(0,keys[i],0x08000100);
+        obj value=((obj(*)(obj,int,const void*))N_CFNumberCreate)(0,3,&values[i]);
+        if(!key||!value)return 91;
+        ((void(*)(obj,obj,obj))N_CFDictionarySetValue)(matching,key,value);
+        ((void(*)(obj))N_CFRelease)(key);
+        ((void(*)(obj))N_CFRelease)(value);
+    }
+    return ((unsigned(*)(unsigned,obj))N_IOServiceGetMatchingService)(0,matching)?92:42;
+}''',extra_symbols={CF:['_CFStringCreateWithCString'],
+                    '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit':['_IOServiceMatching','_IOServiceGetMatchingService']})
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_unavailable_device_tree_plane_has_no_iterator(self):
+        result,kernel=guest(False,source=r'''
+int main(void){
+    unsigned iterator=0;
+    int result=((int(*)(unsigned,const char*,unsigned,unsigned*))N_IORegistryCreateIterator)(0,"IODeviceTree",1,&iterator);
+    return (unsigned)result==0xe00002c2U&&!iterator?42:90;
+}''',extra_symbols={'/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit':['_IORegistryCreateIterator']},native_runtime=False)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_unpublished_registry_entry_id_has_no_service(self):
+        result,kernel=guest(False,source=r'''
+int main(void){
+    void* matching=((void*(*)(unsigned long))N_IORegistryEntryIDMatching)(778835616971358210UL);
+    if(!matching)return 90;
+    unsigned iterator=0;
+    if(((int(*)(unsigned,void*,unsigned*))N_IOServiceGetMatchingServices)(0,matching,&iterator)||!iterator)return 91;
+    if(((unsigned(*)(unsigned))N_IOIteratorNext)(iterator))return 92;
+    return 42;
+}''',extra_symbols={'/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit':['_IORegistryEntryIDMatching','_IOServiceGetMatchingServices','_IOIteratorNext']})
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_power_connection_close_releases_the_real_connection(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ,{'LUMENWING_SIM_PROCESSES':'1'}):
+            result,kernel=guest(False,source=r'''
+int main(void){
+    void* matching=((void*(*)(const char*))N_IOServiceMatching)("IOPMrootDomain");if(!matching)return 90;
+    unsigned service=((unsigned(*)(unsigned,void*))N_IOServiceGetMatchingService)(0,matching),connection=0;
+    if(!service||((int(*)(unsigned,unsigned,unsigned,unsigned*))N_IOServiceOpen)(service,*(unsigned*)N_mach_task_self_,0,&connection)||!connection)return 91;
+    if(((int(*)(unsigned))N_IOServiceClose)(connection))return 92;
+    return 42;
+}''',extra_symbols={'/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit':['_IOServiceMatching','_IOServiceGetMatchingService','_IOServiceOpen','_IOServiceClose'],
+                    '/usr/lib/libSystem.B.dylib':['_mach_task_self_']})
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+        closes=[e for e in result['machTraps'] if e.get('action')=='power client closed']
+        self.assertEqual(len(closes),1)
+
+    def test_native_shared_event_listeners_register_and_unregister_independently(self):
+        result,kernel=guest(False,source=r'''
+typedef void* obj;
+static obj send(obj target,const char* name){
+    obj sel=((obj(*)(const char*))N_sel_registerName)(name);
+    return ((obj(*)(obj,obj))N_objc_msgSend)(target,sel);
+}
+int main(void){
+    obj cls=((obj(*)(const char*))N_objc_getClass)("IOSurfaceSharedEventListener");if(!cls)return 90;
+    obj first=send(send(cls,"alloc"),"init"),second=send(send(cls,"alloc"),"init");
+    if(!first||!second||first==second)return 91;
+    send(first,"release");send(second,"release");return 42;
+}''',extra_symbols={'/usr/lib/libobjc.A.dylib':['_objc_getClass','_sel_registerName','_objc_msgSend']})
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+        records=[e for e in result['machTraps'] if e.get('action','').startswith('surface event listener ')]
+        self.assertEqual([e['action'] for e in records],['surface event listener registered']*2+['surface event listener removed']*2)
+        self.assertEqual({e['listener'] for e in records[:2]},{e['listener'] for e in records[2:]})
+        self.assertFalse(any(p.get('client',{}).get('event_listeners') for p in kernel.ports.values()))
+
     def test_native_surface_memory_mach_port_lookup_and_synthetic_export(self):
         with tempfile.TemporaryDirectory() as subscribed:
             result,kernel=guest(True,subscribed);self.assertEqual(result['exitCode'],42)

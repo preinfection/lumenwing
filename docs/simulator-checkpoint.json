@@ -1,0 +1,30 @@
+{
+  "runtime_revision": 59,
+  "cpu_backend_revision": 59,
+  "qualified_interface_checks": 39,
+  "selector_api_benchmark": {
+    "calls": 8192,
+    "bridge_nanoseconds": 8488414080,
+    "compiled_nanoseconds": 59321005,
+    "actual_compiled_hits": 8323
+  },
+  "native_display_verified": false,
+  "remaining_observed_errors": [
+    "Writable shared-file guest-page tail beyond host EOF needs implementation",
+    "Write bounds in locationd"
+  ],
+  "last_boot_stopped_by_disk_reserve": true,
+  "experimental_mutable_scope": {
+    "patch": "../../experiments/checkpoints/mutable-image-scope-v60.patch",
+    "compiled": false,
+    "tested": false,
+    "activated": false,
+    "reason": "Separate compiler stopped by host memory reserve"
+  },
+  "excludes": [
+    "credentials and authentication tokens",
+    "runtime state and original device backups",
+    "Apple software and compiled binaries",
+    "local conversation transcripts"
+  ]
+}

@@ -72,6 +72,32 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(result['guestCallbacks'][0]['label'],SYSTEM+' initializer')
         self.assertTrue(all(call['status']=='completed' for call in result['guestCallbacks']))
         self.assertEqual(result['instructionsCounted'],False) # No per-instruction hook: counts must not be claimed.
+    def test_dyld_tls_destructors_follow_pthread_and_libc_exit(self):
+        result=self.guest(r'''
+typedef void (*destructor)(void*);
+#define REGISTER ((void(*)(destructor,void*))N__tlv_atexit)
+static volatile int order;
+static void destroy(void*value){
+    int digit=(int)(long)value;
+    order=10*order+digit;
+    if(digit==2)REGISTER(destroy,(void*)3);
+    if(digit==4&&order==2314)((long(*)(int,const char*,long))N_write)(1,"TLV exit\n",9);
+}
+static void*worker(void*unused){
+    REGISTER(destroy,(void*)1);
+    REGISTER(destroy,(void*)2);
+    return (void*)7;
+}
+int main(void){
+    void*thread=0,*value=0;
+    REGISTER(destroy,(void*)4);
+    if(((int(*)(void**,void*,void*(*)(void*),void*))N_pthread_create)(&thread,0,worker,0))return 90;
+    if(((int(*)(void*,void**))N_pthread_join)(thread,&value)||value!=(void*)7||order!=231)return 91;
+    ((void(*)(int))N_exit)(42);
+    return 92;
+}''',('__tlv_atexit','_pthread_create','_pthread_join','_write','_exit'))
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+        self.assertEqual(result['stdout'],'TLV exit\n')
     def test_launch_mode_matches_the_actual_loader_and_cache_header(self):
         from dyld_cache import Cache
         with Cache(CACHE) as cache:
@@ -1443,14 +1469,17 @@ int main(void){
         # Sysctl names as xnu kern_mib.c has them, agreeing with the commpage, which real libdispatch also reads.
         result=self.guest(r'''
 #define BYNAME ((int(*)(const char*,void*,unsigned long*,void*,unsigned long))N_sysctlbyname)
-static const char *names[]={"hw.ncpu","hw.activecpu","hw.physicalcpu","hw.physicalcpu_max","hw.logicalcpu","hw.logicalcpu_max"};
+static const char *names[]={"hw.ncpu","hw.activecpu","hw.physicalcpu","hw.physicalcpu_max","hw.logicalcpu","hw.logicalcpu_max","hw.nperflevels","hw.perflevel0.physicalcpu","hw.perflevel0.physicalcpu_max","hw.perflevel0.logicalcpu","hw.perflevel0.logicalcpu_max"};
 int main(void){
-    for(int i=0;i<6;i++){
+    for(int i=0;i<sizeof names/sizeof names[0];i++){
         int value=-1;unsigned long size=sizeof value;
         if(BYNAME(names[i],&value,&size,0,0))return 90+i;
         if(value!=1||size!=4)return 100+i;
     }
     if(*(volatile unsigned char*)(0xfffffc000UL+0x34)!=1||*(volatile unsigned char*)(0xfffffc000UL+0x36)!=1)return 110;
+    int value=42;unsigned long size=4;
+    if(BYNAME("hw.perflevel1.physicalcpu_max",&value,&size,0,0)!=-1||value!=42||size!=4)return 111;
+    if(BYNAME("hw.perflevel0.physicalcpu_max",0,0,&value,4)!=-1)return 112;
     return 42;
 }''',['_sysctlbyname'])
         self.assertEqual(result['exitCode'],42)

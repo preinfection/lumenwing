@@ -10,6 +10,8 @@ import struct
 
 def install(bridge):
     if os.environ.get('LUMENWING_NATIVE_SELECTOR') != '1': return False
+    # This CPU has no selector-table intrinsic yet; retain the existing bridge.
+    if getattr(bridge.machine,'macrun_shared_backend',False):return False
     from unicorn.unicorn_py3.unicorn import uclib
     configure = getattr(uclib, 'uc_macrun_set_selector', None)
     cache = getattr(bridge, 'cache', None)

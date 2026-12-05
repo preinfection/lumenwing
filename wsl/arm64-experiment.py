@@ -20,7 +20,7 @@ from unicorn.arm64_const import UC_ARM64_REG_PC,UC_ARM64_REG_SP,UC_ARM64_REG_LR,
 
 if str(HERE) not in sys.path: sys.path.insert(0,str(HERE))
 import arm64_cython; arm64_cython.activate()  # opt-in compiled kernel modules (LUMENWING_CYTHON_DIR)
-from arm64_process import process_entrypoint,attach_current_process,current_argv0
+from arm64_process import process_entrypoint,attach_current_process,current_argv0,ExecRequest
 import arm64_scout
 spec=importlib.util.spec_from_file_location('macho_audit',HERE/'xcode-audit.py')
 audit=importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
@@ -50,7 +50,10 @@ def stack_frames(uc,limit=24):
     frames=[];fp=uc.reg_read(register_constants.UC_ARM64_REG_FP)
     for _ in range(limit):
         if not fp or fp&15:break
-        try:parent,link=struct.unpack('<QQ',bytes(uc.mem_read(fp,16)))
+        try:
+            raw=bytes(uc.mem_read(fp,16))
+            if len(raw)!=16:break
+            parent,link=struct.unpack('<QQ',raw)
         except UcError:break
         frames.append(dict(frame=hex(fp),caller=hex(link)))
         if parent<=fp or parent-fp>2*1024*1024:break
@@ -69,7 +72,10 @@ def thread_stacks(uc,kernel):
         fp=value(register_constants.UC_ARM64_REG_FP); frames=[]
         for _ in range(32):
             if not fp or fp&15: break
-            try: parent,link=struct.unpack('<QQ',bytes(uc.mem_read(fp,16)))
+            try:
+                raw=bytes(uc.mem_read(fp,16))
+                if len(raw)!=16:break
+                parent,link=struct.unpack('<QQ',raw)
             except UcError: break
             frames.append(hex(link))
             if parent<=fp: break
@@ -94,15 +100,26 @@ def blocked_context(uc,pager,bridge):
     if bridge is not None: context['callbackDepth']=len(bridge.callbacks.frames)
     return context
 
+def _boot_phase(phase,path):
+    log=os.environ.get('LUMENWING_BOOT_PHASES')
+    if log:
+        data=json.dumps(dict(at=time.monotonic(),pid=os.getpid(),path=str(path),phase=phase))+'\n'
+        fd=os.open(log,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
+        try:os.write(fd,data.encode())
+        finally:os.close(fd)
+
 @contextlib.contextmanager
-def start_slot():
+def start_slot(path):
     """LUMENWING_START_SLOTS=n: at most n tasks of a run link their image at once. Linking waits on no other task, so this cannot deadlock; it keeps a
     boot that starts dozens of tasks from needing every task's peak memory at the same moment (measured 2026-11-30: 37 at once froze an 8 GB machine)."""
     count=int(os.environ.get('LUMENWING_START_SLOTS') or 0)
     if count<1:yield;return
     import fcntl,tempfile
     base=os.environ.get('LUMENWING_PROC_REGISTRY') or tempfile.gettempdir()
-    files=[open(f'{base.rstrip("/")}.slot{i}','w') for i in range(count)]
+    reserved = os.environ.get('LUMENWING_RESERVED_BOOT_SLOT') == '1' and Path(path).name in (
+        'simulator-trampoline', 'launchd_sim_trampoline', 'launchd_sim')
+    slots = (('bootstrap-tank',) if Path(path).name == 'launchd_sim_trampoline' else ('bootstrap',)) if reserved else range(count)
+    files=[open(f'{base.rstrip("/")}.slot{i}','w') for i in slots]
     try:
         held=None
         while held is None:
@@ -114,7 +131,7 @@ def start_slot():
     finally:
         for stream in files:stream.close()
 
-def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host_bridge=False,arguments=None,environment=None,shared_cache=None,unsigned_pac=False,memory_mb=256,guest_heap_mb=None,native_runtime=False,count_blocks=False,instruction_limit=None):
+def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host_bridge=False,arguments=None,environment=None,shared_cache=None,unsigned_pac=False,memory_mb=256,guest_heap_mb=None,native_runtime=False,count_blocks=False,instruction_limit=None,boot_wall_timer=False):
     # Native runtime mode has no per-instruction hook, so far larger budgets are meaningful.
     if native_runtime and not (shared_cache and unsigned_pac): raise ValueError('Native runtime mode requires a shared cache and unsigned-PAC mode')
     if instructions<1 or instructions>(10**13 if native_runtime else 5000000) or timeout_us<1 or timeout_us>(172800000000 if native_runtime else 30000000): raise ValueError('Invalid execution budget')
@@ -129,6 +146,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
     if guest_heap_mb is not None and (not shared_cache or not isinstance(guest_heap_mb,int) or not 1<=guest_heap_mb<=256):
         raise ValueError('A guest heap region requires a shared cache and 1..256 MiB')
     path=Path(path)
+    _boot_phase("image_begin",path)
     slices=audit.read_macho(path)
     # A real system daemon is universal, with an arm64e slice: taken as the loader's Image takes a library's, only in unsigned-PAC mode.
     usable=[s for s in slices or [] if s['arch']=='arm64' and (not s['arm64e'] or unsigned_pac)]
@@ -166,7 +184,11 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         if entryoff is None: raise ValueError('LC_MAIN is required by the probe backend')
         total=sum(((vmaddr%PAGE+vmsize+PAGE-1)//PAGE)*PAGE for vmaddr,vmsize,*_ in segments)
         if total>memory_limit: raise ValueError('Probe exceeds mapped-memory budget')
-        machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM); entry=None
+        if os.environ.get('LUMENWING_SHARED_CPU_DIR'):
+            from shared_loader_cpu import create
+            machine=create(UC_ARCH_ARM64,UC_MODE_ARM)
+        else:machine=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
+        entry=None
         cpu_page_size=os.environ.get('LUMENWING_CPU_PAGE_SIZE')
         if cpu_page_size is not None:
             # The loader maps 4-KiB units. Configure before any API that
@@ -277,9 +299,17 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             result['tlsRegistrations']=bridge.tls_registrations
             result['guestCallbacks']=bridge.callbacks.events
         from arm64_dyld import Loader
+        metal_config=None
+        if native_runtime and os.environ.get('LUMENWING_SIM_METAL'):
+            from arm64_sim_metal import configuration
+            metal_config=configuration(path)
+            if metal_config:
+                library_root=[metal_config['overlay'],*([library_root] if isinstance(library_root,(str,Path)) else library_root or ())]
         loader=Loader(machine,path,library_root or path.parent,total,bridge,cache)
+        _boot_phase("loader_constructed",path)
         loader.initializer_arguments=(len(argv),argv_pointer,environment_pointer,apple_pointer,0)
-        with start_slot():loader.initialize()
+        with start_slot(path):loader.initialize()
+        _boot_phase("loader_initialized",path)
         result['libraries']=loader.library_paths
         from arm64_ipc import IPCKernel as MachVM # Mach VM plus guest threads (bsdthread, ulock, psynch, semaphores)
         reserved_cache=[-1,None]
@@ -299,6 +329,10 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         attach_current_process(kernel)
         result['machTraps']=kernel.events
         kernel.main_header=loader.main_header(); kernel.main_path=str(loader.main.path)
+        if metal_config:
+            from arm64_sim_metal import attach
+            attach(kernel,bridge,loader,metal_config)
+        import arm64_guest_processes;arm64_guest_processes.register_task(kernel)
         import arm64_codesign;arm64_codesign.register(kernel.guest_pid,kernel.main_path) # the run's process registry (LUMENWING_PROC_REGISTRY), for csops about other tasks
         if library_root is not None:
             roots=[library_root] if isinstance(library_root,(str,Path)) else list(library_root)
@@ -439,6 +473,11 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             signed_number=number-(1<<64)
             # A Mach trap fails before it changes anything, so a live run may pause and retry it. Not the message traps, whose rights are already consumed; their services and routines retry inside.
             defer(sliced(lambda:arm64_scout.guarded_trap(kernel,signed_number,address,lambda:kernel.trap(signed_number,address))),retry_safe=signed_number not in (-31,-32,-47));return
+        # Only an actually registered current-thread handler intercepts this
+        # call. Otherwise the original native abort guard below stays reachable.
+        engine=kernel.__dict__.get('exceptions')
+        if number==328 and engine is not None and engine.accepts_software_signal(number):
+            defer(sliced(lambda:engine.software_signal(number,address)),retry_safe=False);return
         if number in kernel.BSD_SYSCALLS:
             inline=getattr(kernel,'inline_bsd_trap',None)
             if inline is not None and inline(number,address):return
@@ -580,9 +619,14 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             def block(uc,address,size,user): result['instructions']+=size//4
             machine.hook_add(UC_HOOK_BLOCK,block); result['instructionsCounted']='executed translation blocks'
     else: machine.hook_add(UC_HOOK_CODE,code)
+    replacing_image=False
     try:
         if native_runtime:
-            import time;kernel.idle_budget_end=time.monotonic_ns()+timeout_us*1000
+            kernel.idle_budget_end=time.monotonic_ns()+timeout_us*1000
+        if native_runtime and os.environ.get('LUMENWING_SIM_HELPERS_DURING_BOOT')=='1':
+            from arm64_simulator_helper_startup import configure
+            configure(kernel.__dict__.get('process_support'),guest_environment)
+        _boot_phase("native_entry",path)
         runner.run(execution_entry,sentinel,result,instructions,timeout_us)
         # A spawned child's main returned: as a Mac's start code does, call real libSystem exit(), which flushes stdio and runs atexit. Without it, a real tool's printf output is lost (measured, real xcode-select). Only a spawned child, so other runs end as before.
         process=kernel.__dict__.get('process_support')
@@ -594,155 +638,192 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             elif machine.reg_read(UC_ARM64_REG_PC)==sentinel: result['exitCode']=machine.reg_read(UC_ARM64_REG_X0)&255
             else: raise ValueError('Probe stopped without completion (instruction/time budget)')
         result['status']='completed'
+        retain_boot_timeout=False
+        if process is not None and result['exitCode']!=0:
+            from arm64_simulator_service_lifetime import retain_native_boot_services
+            retain_boot_timeout=retain_native_boot_services(process,path,arguments,result['exitCode'],streams[2].decode('utf8','replace'))
+        if retain_boot_timeout:
+            # Preserve the real failed CLI result before hosting its existing
+            # native services. The guest CPU is never resumed by this loop.
+            result.update(stdout=streams[1].decode('utf8','replace'),stderr=streams[2].decode('utf8','replace'))
+            result['nativeBootClientExit']=dict(exitCode=result['exitCode'],stderr=result['stderr'],arguments=list(arguments),nativeBootVerified=False)
+            folder=os.environ.get('LUMENWING_LIVE_DIR')
+            if folder:
+                with open(os.path.join(folder,'native-boot-client-exit.json'),'w') as stream:json.dump(result['nativeBootClientExit'],stream)
+        if process is not None and (result['exitCode']==0 or retain_boot_timeout):
+            process.serve_after_exit(int(os.environ.get('LUMENWING_KEEP_SERVICES_SECONDS') or 0),result,
+                                     replace_boot_timer=boot_wall_timer, guest_environment=guest_environment)
+    except ExecRequest as request:
+        replacing_image=True
+        result.update(status='replaced-by-exec',exitCode=None,stdout=streams[1].decode('utf8','replace'),stderr=streams[2].decode('utf8','replace'))
+        request.result=result
+        raise
     except (OSError,ValueError,struct.error,UcError) as exc:
         paging_error=pager.error if pager is not None else None
         if paging_error is None and loader is not None: paging_error=loader.image_pager.error
         cause=paging_error if isinstance(exc,UcError) and paging_error is not None else exc
         message=f'ARM64 execution failed: {cause}' if isinstance(cause,UcError) else str(cause)
         result.update(status='blocked',error=message)
-        result['blockedContext']=blocked_context(machine,pager,bridge)
+        try:result['blockedContext']=blocked_context(machine,pager,bridge)
+        except Exception as diagnostic:
+            result['blockedContext']=dict(reportError=repr(diagnostic))
+            exc.add_note('Stopped-context reporting was incomplete: '+repr(diagnostic))
         raise ExecutionBlocked(message,result) from exc
     finally:
-        if runner.native_quantum is not None:
-            result['nativeSchedulingQuantum']=runner.native_quantum.report()
-            runner.native_quantum.close()
-        result['stdout']=streams[1].decode('utf8','replace'); result['stderr']=streams[2].decode('utf8','replace')
-        import resource; result['hostPeakRSSMiB']=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024
-        result['pc']=hex(machine.reg_read(UC_ARM64_REG_PC))
-        result['mappedMachVMBytes']=kernel.mapped_bytes
-        result['commpageReads']=dict(kernel.commpage_reads)
-        if loader is not None:
-            # Covers cache and image pages, Mach VM, the heap and bootstrap pages. The
-            # stack, the sentinel and the bridge's fixed mappings are not charged.
-            result['memoryBudget']=dict(limitBytes=loader.memory_budget.limit,usedBytes=loader.memory_budget.used)
-            result['libraries']=loader.library_paths; result['unavailableWeakLibraries']=loader.unavailable_weak_libraries
-            result['loaderState']=dict(loader.operation,fixedImages=len(loader.fixed))
-            result['failedDlopens']=loader.failed_opens; result['failedDlsyms']=loader.failed_lookups
-            result['serviceLookups']=list(getattr(getattr(kernel,'launchd',None),'service_lookups',{}).values())
-            # Where each on-disk image was placed, so its frames can be named from fact. Cached images are found through the cache itself.
-            result['diskImageBases']=[dict(path=str(i.path),slide=hex(i.slide),base=hex(min(vm for vm,size,off,length,prot in i.segments if prot)+i.slide)) for i in loader.images if hasattr(i,'segments') and not hasattr(i,'cache')]
-            result['delayedLibraries']=sorted(str(path) for path in loader.delayed)
-            result['functionVariants']=getattr(loader,'function_variants',[])
-            if bridge is not None:
-                result['registeredObjCImages']=len(bridge.objc.images); result['registeredObjCClasses']=len(bridge.objc.names)
-                result['ignoredObjCCategories']=bridge.objc.ignored_categories
-                result['duplicateObjCClasses']=bridge.objc.duplicate_classes
-            result['mappedImageBytes']=total+loader.image_pager.mapped_bytes
-            loader.close()
-        if pager is not None: result['mappedCacheBytes']=pager.mapped_bytes
-        if hasattr(machine,'native_pac_interrupt'):
-            result['pacgaNativeCalls']=machine.native_pac_interrupt[0].calls
-            result['clockNativeCalls']=machine.native_pac_interrupt[0].clock_calls
-        if getattr(machine,'macrun_tcg_pacga',False):
-            import ctypes
-            from unicorn.unicorn_py3.unicorn import uclib
-            count=uclib.uc_macrun_pacga_count
-            count.argtypes=[ctypes.c_void_p];count.restype=ctypes.c_uint64
-            result['pacgaTCGCalls']=count(machine._uch)
-        if os.environ.get('LUMENWING_HOOK_CACHE')=='1':
-            import ctypes
-            from unicorn.unicorn_py3.unicorn import uclib
-            counts=uclib.uc_macrun_hook_cache_counts
-            counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.POINTER(ctypes.c_uint64)]
-            counts.restype=None
-            hits,misses=ctypes.c_uint64(),ctypes.c_uint64()
-            counts(machine._uch,ctypes.byref(hits),ctypes.byref(misses))
-            result['emulatorHookCache']=dict(enabled=True,hits=hits.value,misses=misses.value)
-        native_memmove=getattr(bridge,'native_memmove',None)
-        native_tlv=getattr(bridge,'native_tlv',None)
-        if native_tlv is not None:
-            result['nativeTLV']=native_tlv.report();native_tlv.close()
-        if native_memmove is not None:
-            result['nativeMemmove']=dict(calls=native_memmove.state.calls,
-                bytes=native_memmove.state.bytes,fallbacks=native_memmove.state.fallbacks,
-                rangeCalls=native_memmove.state.range_calls)
-            native_memmove.close()
-        result['machTrapsDropped']=kernel.events_dropped
-        if bridge is not None: result['guestCallbacksDropped']=bridge.callbacks.events_dropped
-        if hasattr(kernel,'thread_report'):
-            result['guestThreads']=kernel.thread_report(); result['guestThreadStacks']=thread_stacks(machine,kernel)
-            result['cpuPageSize']=machine.ctl_get_page_size()
-        if bridge is not None and hasattr(bridge,'heap'):
-            result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
-            if hasattr(bridge,'tcg_dyld_counts'): result['tcgDyldCalls']=bridge.tcg_dyld_counts()
-            if hasattr(bridge,'native_selector_counts'): result['nativeSelector']=bridge.native_selector_counts()
-            if os.environ.get('LUMENWING_DUMP_BRIDGE_CALLS'):
-                import json as _json
-                with open(os.environ['LUMENWING_DUMP_BRIDGE_CALLS'],'w') as _out:_json.dump({hex(k):v for k,v in bridge.calls.items()},_out)
-            result['nativeObjCCallbacks']=bridge.native_objc_callbacks
-            result['recentHostCalls']=list(bridge.recent)[-64:]
-            if kernel.__dict__.get('syscall_profile'):result['syscallProfile']={k:list(v) for k,v in kernel.syscall_profile.items()}
-            if os.environ.get('LUMENWING_GUEST_SYMBOLS') and getattr(bridge,'loader',None) is not None:
-                # Profiling aid: name every guest block Dynarmic compiled (its perf map, PERF_BUILDID_DIR), so host perf samples
-                # can be summed per guest function. Writes {guest pc: "image!symbol+off"}.
-                import json as _json,re as _re,arm64_progress as _progress
-                _perf=os.path.join(os.environ.get('PERF_BUILDID_DIR','/tmp'),f'perf-{os.getpid()}.map');_names={}
-                if os.path.exists(_perf):
-                    _symbols=_progress.Symbols(bridge.loader)
-                    for _line in open(_perf):
-                        _m=_re.search(r'a64_([0-9A-F]{16})_',_line)
-                        if not _m or _m.group(1) in _names:continue
-                        try:_entry=_symbols.name(int(_m.group(1),16))
-                        except Exception as _error:_entry=dict(error=type(_error).__name__)
-                        _names[_m.group(1)]=f"{_entry.get('image','?')}!{_entry.get('name','?')}"
-                with open(os.environ['LUMENWING_GUEST_SYMBOLS'].replace('{pid}',str(os.getpid())),'w') as _out:_json.dump(_names,_out)  # {pid}: one file per process
-        if os.environ.get('LUMENWING_VM_PROFILE')=='1':
-            result['vmChurnProfile']=dict(
-                regionCache=dict(getattr(machine,'_region_cache_stats',{})),
-                liveRegions=len(list(machine.mem_regions())),
-                liveAllocations=len(kernel.allocations) if 'kernel' in locals() else 0,
-            )
-        if os.environ.get('LUMENWING_INCREMENTAL_MAP')=='1':
-            import ctypes
-            from unicorn.unicorn_py3.unicorn import uclib
-            delta_count=uclib.uc_macrun_map_delta_count
-            delta_count.argtypes=[ctypes.c_void_p];delta_count.restype=ctypes.c_uint64
-            result['incrementalMemoryMap']=dict(enabled=True,deltas=int(delta_count(machine._uch)))
-        if os.environ.get('LUMENWING_TCG_FORWARD_TRACE')=='1':
-            import ctypes
-            from unicorn.unicorn_py3.unicorn import uclib
-            trace_sites=uclib.uc_macrun_forward_trace_sites
-            trace_sites.argtypes=[ctypes.c_void_p];trace_sites.restype=ctypes.c_uint64
-            result['nativeForwardTrace']=dict(enabled=True,translated_sites=int(trace_sites(machine._uch)),executed_instructions_counted=False)
-        if cache is not None and hasattr(cache,'selector_cache_stats'):
-            result['immutableSelectorCache']=dict(cache.selector_cache_stats,entries=len(cache.selector_cache),retained_name_bytes=cache.selector_cache_bytes)
-        if os.environ.get('LUMENWING_TB_VICTIM_CACHE')=='1':
-            import ctypes
-            from unicorn.unicorn_py3.unicorn import uclib
-            victim_counts=uclib.uc_macrun_tb_victim_counts
-            victim_counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];victim_counts.restype=None
-            values=(ctypes.c_uint64*2)();victim_counts(machine._uch,values)
-            result['nativeTBVictimCache']=dict(enabled=True,second_slot_hits=int(values[0]),second_slot_misses=int(values[1]))
-        if os.environ.get('LUMENWING_LAZY_FILL_RESTORE') in ('0','1'):
-            import ctypes
-            from unicorn.unicorn_py3.unicorn import uclib
-            lazy_counts=getattr(uclib,'uc_macrun_lazy_fill_counts',None)
-            if lazy_counts is not None: # only the build-lazy-fill emulator exports it
-                lazy_counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];lazy_counts.restype=None
-                values=(ctypes.c_uint64*2)();lazy_counts(machine._uch,values)
-                result['nativeLazyFill']=dict(enabled=os.environ['LUMENWING_LAZY_FILL_RESTORE']=='1',restores_skipped=int(values[0]),jump_cache_clears=int(values[1]))
-            for name,key,fields in (('uc_macrun_jc_miss_counts','nativeJumpCacheMisses',('empty_slot','same_pc_other_flags','other_block')),
-                                    ('uc_macrun_keep_jmp_counts','nativeKeepJumpOnMap',('clears_kept','clears_done'))):
-                counts=getattr(uclib,name,None) # only the build-branch-cache emulator exports these
-                if counts is None:continue
-                counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];counts.restype=None
-                values=(ctypes.c_uint64*len(fields))();counts(machine._uch,values)
-                result[key]=dict(zip(fields,(int(v) for v in values)),bti_flagless=os.environ.get('LUMENWING_BTI_FLAGLESS')=='1',keep_jump_on_map=os.environ.get('LUMENWING_KEEP_JMP_ON_MAP')=='1')
-        clock_server=getattr(getattr(kernel,'launchd',None),'windowserver',None)
-        clock_receiver=getattr(clock_server,'native_timing_receiver',None)
-        if clock_receiver is not None:
-            sample=clock_receiver.latest or {}
-            result['nativeDisplayClock']=dict(transport='authenticated native C++ UDP',
-                accepted_observations=clock_receiver.accepted,provider_pid=sample.get('pid'),
-                last_sequence=sample.get('sequence'),period_ns=sample.get('period_ns'))
-        if translation_cache is not None:
-            result['translationCache']=translation_cache.close(flush=True)
-        if cache is not None: cache.close()
+        if replacing_image:
+            # No CPU reads from an inherited, deliberately detached parent
+            # context. All genuine execution errors retain the reports below.
+            if runner.native_quantum is not None:runner.native_quantum.close()
+            native_tlv=getattr(bridge,'native_tlv',None)
+            if native_tlv is not None:native_tlv.close()
+            native_memmove=getattr(bridge,'native_memmove',None)
+            if native_memmove is not None:native_memmove.close()
+            if loader is not None:loader.close()
+            if translation_cache is not None:translation_cache.close(flush=True)
+            if cache is not None:cache.close()
+        else:
+            if runner.native_quantum is not None:
+                result['nativeSchedulingQuantum']=runner.native_quantum.report()
+                runner.native_quantum.close()
+            result['stdout']=streams[1].decode('utf8','replace'); result['stderr']=streams[2].decode('utf8','replace')
+            import resource; result['hostPeakRSSMiB']=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024
+            result['pc']=hex(machine.reg_read(UC_ARM64_REG_PC))
+            result['mappedMachVMBytes']=kernel.mapped_bytes
+            result['commpageReads']=dict(kernel.commpage_reads)
+            if loader is not None:
+                # Covers cache and image pages, Mach VM, the heap and bootstrap pages. The
+                # stack, the sentinel and the bridge's fixed mappings are not charged.
+                result['memoryBudget']=dict(limitBytes=loader.memory_budget.limit,usedBytes=loader.memory_budget.used)
+                result['libraries']=loader.library_paths; result['unavailableWeakLibraries']=loader.unavailable_weak_libraries
+                result['loaderState']=dict(loader.operation,fixedImages=len(loader.fixed))
+                result['failedDlopens']=loader.failed_opens; result['failedDlsyms']=loader.failed_lookups
+                result['serviceLookups']=list(getattr(getattr(kernel,'launchd',None),'service_lookups',{}).values())
+                # Where each on-disk image was placed, so its frames can be named from fact. Cached images are found through the cache itself.
+                result['diskImageBases']=[dict(path=str(i.path),slide=hex(i.slide),base=hex(min(vm for vm,size,off,length,prot in i.segments if prot)+i.slide)) for i in loader.images if hasattr(i,'segments') and not hasattr(i,'cache')]
+                result['delayedLibraries']=sorted(str(path) for path in loader.delayed)
+                result['functionVariants']=getattr(loader,'function_variants',[])
+                if bridge is not None:
+                    result['registeredObjCImages']=len(bridge.objc.images); result['registeredObjCClasses']=len(bridge.objc.names)
+                    result['ignoredObjCCategories']=bridge.objc.ignored_categories
+                    result['duplicateObjCClasses']=bridge.objc.duplicate_classes
+                result['mappedImageBytes']=total+loader.image_pager.mapped_bytes
+                loader.close()
+            if pager is not None: result['mappedCacheBytes']=pager.mapped_bytes
+            if hasattr(machine,'native_pac_interrupt'):
+                result['pacgaNativeCalls']=machine.native_pac_interrupt[0].calls
+                result['clockNativeCalls']=machine.native_pac_interrupt[0].clock_calls
+            if getattr(machine,'macrun_tcg_pacga',False):
+                import ctypes
+                from unicorn.unicorn_py3.unicorn import uclib
+                count=uclib.uc_macrun_pacga_count
+                count.argtypes=[ctypes.c_void_p];count.restype=ctypes.c_uint64
+                result['pacgaTCGCalls']=count(machine._uch)
+            if os.environ.get('LUMENWING_HOOK_CACHE')=='1':
+                import ctypes
+                from unicorn.unicorn_py3.unicorn import uclib
+                counts=uclib.uc_macrun_hook_cache_counts
+                counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.POINTER(ctypes.c_uint64)]
+                counts.restype=None
+                hits,misses=ctypes.c_uint64(),ctypes.c_uint64()
+                counts(machine._uch,ctypes.byref(hits),ctypes.byref(misses))
+                result['emulatorHookCache']=dict(enabled=True,hits=hits.value,misses=misses.value)
+            native_memmove=getattr(bridge,'native_memmove',None)
+            native_tlv=getattr(bridge,'native_tlv',None)
+            if native_tlv is not None:
+                result['nativeTLV']=native_tlv.report();native_tlv.close()
+            if native_memmove is not None:
+                result['nativeMemmove']=dict(calls=native_memmove.state.calls,
+                    bytes=native_memmove.state.bytes,fallbacks=native_memmove.state.fallbacks,
+                    rangeCalls=native_memmove.state.range_calls)
+                native_memmove.close()
+            result['machTrapsDropped']=kernel.events_dropped
+            if bridge is not None: result['guestCallbacksDropped']=bridge.callbacks.events_dropped
+            if hasattr(kernel,'thread_report'):
+                result['guestThreads']=kernel.thread_report(); result['guestThreadStacks']=thread_stacks(machine,kernel)
+                result['cpuPageSize']=machine.ctl_get_page_size()
+            if bridge is not None and hasattr(bridge,'heap'):
+                result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
+                if hasattr(bridge,'tcg_dyld_counts'): result['tcgDyldCalls']=bridge.tcg_dyld_counts()
+                if hasattr(bridge,'native_selector_counts'): result['nativeSelector']=bridge.native_selector_counts()
+                if os.environ.get('LUMENWING_DUMP_BRIDGE_CALLS'):
+                    import json as _json
+                    with open(os.environ['LUMENWING_DUMP_BRIDGE_CALLS'],'w') as _out:_json.dump({hex(k):v for k,v in bridge.calls.items()},_out)
+                result['nativeObjCCallbacks']=bridge.native_objc_callbacks
+                result['recentHostCalls']=list(bridge.recent)[-64:]
+                if kernel.__dict__.get('syscall_profile'):result['syscallProfile']={k:list(v) for k,v in kernel.syscall_profile.items()}
+                if os.environ.get('LUMENWING_GUEST_SYMBOLS') and getattr(bridge,'loader',None) is not None:
+                    # Profiling aid: name every guest block Dynarmic compiled (its perf map, PERF_BUILDID_DIR), so host perf samples
+                    # can be summed per guest function. Writes {guest pc: "image!symbol+off"}.
+                    import json as _json,re as _re,arm64_progress as _progress
+                    _perf=os.path.join(os.environ.get('PERF_BUILDID_DIR','/tmp'),f'perf-{os.getpid()}.map');_names={}
+                    if os.path.exists(_perf):
+                        _symbols=_progress.Symbols(bridge.loader)
+                        for _line in open(_perf):
+                            _m=_re.search(r'a64_([0-9A-F]{16})_',_line)
+                            if not _m or _m.group(1) in _names:continue
+                            try:_entry=_symbols.name(int(_m.group(1),16))
+                            except Exception as _error:_entry=dict(error=type(_error).__name__)
+                            _names[_m.group(1)]=f"{_entry.get('image','?')}!{_entry.get('name','?')}"
+                    with open(os.environ['LUMENWING_GUEST_SYMBOLS'].replace('{pid}',str(os.getpid())),'w') as _out:_json.dump(_names,_out)  # {pid}: one file per process
+            if os.environ.get('LUMENWING_VM_PROFILE')=='1':
+                result['vmChurnProfile']=dict(
+                    regionCache=dict(getattr(machine,'_region_cache_stats',{})),
+                    liveRegions=len(list(machine.mem_regions())),
+                    liveAllocations=len(kernel.allocations) if 'kernel' in locals() else 0,
+                )
+            if os.environ.get('LUMENWING_INCREMENTAL_MAP')=='1':
+                import ctypes
+                from unicorn.unicorn_py3.unicorn import uclib
+                delta_count=uclib.uc_macrun_map_delta_count
+                delta_count.argtypes=[ctypes.c_void_p];delta_count.restype=ctypes.c_uint64
+                result['incrementalMemoryMap']=dict(enabled=True,deltas=int(delta_count(machine._uch)))
+            if os.environ.get('LUMENWING_TCG_FORWARD_TRACE')=='1':
+                import ctypes
+                from unicorn.unicorn_py3.unicorn import uclib
+                trace_sites=uclib.uc_macrun_forward_trace_sites
+                trace_sites.argtypes=[ctypes.c_void_p];trace_sites.restype=ctypes.c_uint64
+                result['nativeForwardTrace']=dict(enabled=True,translated_sites=int(trace_sites(machine._uch)),executed_instructions_counted=False)
+            if cache is not None and hasattr(cache,'selector_cache_stats'):
+                result['immutableSelectorCache']=dict(cache.selector_cache_stats,entries=len(cache.selector_cache),retained_name_bytes=cache.selector_cache_bytes)
+            if os.environ.get('LUMENWING_TB_VICTIM_CACHE')=='1':
+                import ctypes
+                from unicorn.unicorn_py3.unicorn import uclib
+                victim_counts=uclib.uc_macrun_tb_victim_counts
+                victim_counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];victim_counts.restype=None
+                values=(ctypes.c_uint64*2)();victim_counts(machine._uch,values)
+                result['nativeTBVictimCache']=dict(enabled=True,second_slot_hits=int(values[0]),second_slot_misses=int(values[1]))
+            if os.environ.get('LUMENWING_LAZY_FILL_RESTORE') in ('0','1'):
+                import ctypes
+                from unicorn.unicorn_py3.unicorn import uclib
+                lazy_counts=getattr(uclib,'uc_macrun_lazy_fill_counts',None)
+                if lazy_counts is not None: # only the build-lazy-fill emulator exports it
+                    lazy_counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];lazy_counts.restype=None
+                    values=(ctypes.c_uint64*2)();lazy_counts(machine._uch,values)
+                    result['nativeLazyFill']=dict(enabled=os.environ['LUMENWING_LAZY_FILL_RESTORE']=='1',restores_skipped=int(values[0]),jump_cache_clears=int(values[1]))
+                for name,key,fields in (('uc_macrun_jc_miss_counts','nativeJumpCacheMisses',('empty_slot','same_pc_other_flags','other_block')),
+                                        ('uc_macrun_keep_jmp_counts','nativeKeepJumpOnMap',('clears_kept','clears_done'))):
+                    counts=getattr(uclib,name,None) # only the build-branch-cache emulator exports these
+                    if counts is None:continue
+                    counts.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64)];counts.restype=None
+                    values=(ctypes.c_uint64*len(fields))();counts(machine._uch,values)
+                    result[key]=dict(zip(fields,(int(v) for v in values)),bti_flagless=os.environ.get('LUMENWING_BTI_FLAGLESS')=='1',keep_jump_on_map=os.environ.get('LUMENWING_KEEP_JMP_ON_MAP')=='1')
+            clock_server=getattr(getattr(kernel,'launchd',None),'windowserver',None)
+            clock_receiver=getattr(clock_server,'native_timing_receiver',None)
+            if clock_receiver is not None:
+                sample=clock_receiver.latest or {}
+                result['nativeDisplayClock']=dict(transport='authenticated native C++ UDP',
+                    accepted_observations=clock_receiver.accepted,provider_pid=sample.get('pid'),
+                    last_sequence=sample.get('sequence'),period_ns=sample.get('period_ns'))
+            if translation_cache is not None:
+                result['translationCache']=translation_cache.close(flush=True)
+            if cache is not None: cache.close()
     return result
 
-run_image=process_entrypoint(run_image)
+from shared_loader_cpu import image_scope as shared_cpu_image_scope
+run_image=process_entrypoint(shared_cpu_image_scope(run_image))
 
 def main():
+    trace_owner=os.getpid()
     parser=argparse.ArgumentParser(description=__doc__); parser.add_argument('binary'); parser.add_argument('--library-root',action='append',help='ordered library root; repeat for several (first match wins)')
     parser.add_argument('--host-bridge',action='store_true'); parser.add_argument('--trace',type=Path)
     parser.add_argument('--shared-cache'); parser.add_argument('--unsigned-pac',action='store_true')
@@ -754,6 +835,12 @@ def main():
     parser.add_argument('--count-blocks',action='store_true',help='native mode: count instructions from executed blocks; slows the run, so do not time it')
     parser.add_argument('--instruction-limit',action='store_true',default=None,help="native mode: enforce --instructions with Unicorn's count, measured 35x slower. Otherwise only --timeout-us stops a native run")
     args=parser.parse_args()
+    def write_trace(result):
+        # Forked guests inherit the CLI and can reach its error handler. Their
+        # diagnostics must not replace a trace from the original invocation.
+        pid=os.getpid()
+        path=args.trace if pid==trace_owner else args.trace.with_name(f'{args.trace.name}.child-{pid}')
+        path.write_text(json.dumps(result,indent=2,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))+'\n')
     if args.wall_seconds or args.trace:
         import signal,traceback
         def stopped_from_outside(number,frame):
@@ -775,12 +862,13 @@ def main():
             from functools import partial
             from arm64_process import run_exec_chain
             invoke=partial(run_exec_chain,run_image)
-        result=invoke(args.binary,library_root=args.library_root,host_bridge=args.host_bridge,instructions=args.instructions,timeout_us=args.timeout_us,shared_cache=args.shared_cache,unsigned_pac=args.unsigned_pac,memory_mb=args.memory_mb,guest_heap_mb=args.guest_heap_mb,native_runtime=args.native_runtime,count_blocks=args.count_blocks,instruction_limit=args.instruction_limit)
-        if args.trace: args.trace.write_text(json.dumps(result,indent=2,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))+'\n')
+        result=invoke(args.binary,library_root=args.library_root,host_bridge=args.host_bridge,instructions=args.instructions,timeout_us=args.timeout_us,shared_cache=args.shared_cache,unsigned_pac=args.unsigned_pac,memory_mb=args.memory_mb,guest_heap_mb=args.guest_heap_mb,native_runtime=args.native_runtime,count_blocks=args.count_blocks,instruction_limit=args.instruction_limit,boot_wall_timer=bool(args.wall_seconds))
+        if args.trace: write_trace(result)
         print(json.dumps(result,indent=2,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))); return result['exitCode']
     except (OSError,ValueError,struct.error,UcError) as exc:
         if args.trace:
-            result=exc.result if isinstance(exc,ExecutionBlocked) else dict(status='blocked',error=str(exc),instructions=0)
-            args.trace.write_text(json.dumps(result,indent=2,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))+'\n')
+            from native_failure_diagnostics import failure_report
+            result=failure_report(exc,ExecutionBlocked)
+            write_trace(result)
         print(str(exc),file=sys.stderr); return 2
 if __name__=='__main__': sys.exit(main())

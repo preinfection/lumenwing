@@ -45,3 +45,11 @@ build-*/
 *.before-*
 .env
 .env.*
+
+# Local credentials and native-worker authentication state
+*.p12
+*.pfx
+*.pem
+*.key
+**/cpu/token
+**/cpu/cpu.sock

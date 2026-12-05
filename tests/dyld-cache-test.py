@@ -56,10 +56,13 @@ class CacheTests(unittest.TestCase):
         struct.pack_into('<QQQII',data,800,self.BASE+4096,0,0,848,0)
         name=self.NAME.encode()+b'\0'; data[848:848+len(name)]=name
         trie=b'\0\1_probe\0\x0a\x03\0\x80\x02\0'
-        struct.pack_into('<8I',data,4096,0xfeedfacf,0x100000c,0x80000002,6,2,88,0,0)
+        struct.pack_into('<8I',data,4096,0xfeedfacf,0x100000c,0x80000002,6,3,160,0,0)
         struct.pack_into('<II16sQQQQIIII',data,4128,0x19,72,b'__TEXT',self.BASE+4096,4096,4096,4096,5,5,0,0)
-        struct.pack_into('<IIII',data,4200,0x80000033,16,4608,len(trie))
-        data[4608:4608+len(trie)]=trie; data[4352:4352+len(code)]=code
+        # Cached export tries belong to __LINKEDIT. Keep its page separate
+        # from __TEXT, just as the split-cache reader now requires.
+        struct.pack_into('<II16sQQQQIIII',data,4200,0x19,72,b'__LINKEDIT',self.BASE,4096,0,4096,1,1,0,0)
+        struct.pack_into('<IIII',data,4272,0x80000033,16,1024,len(trie))
+        data[1024:1024+len(trie)]=trie; data[4352:4352+len(code)]=code
         path=self.root/'dyld_shared_cache_arm64e'
         if subcache:
             uuid=bytes(range(16)); data[900:916]=uuid; struct.pack_into('<Q',data,916,8192); data[924:928]=b'.01\0'
@@ -134,6 +137,61 @@ class CacheTests(unittest.TestCase):
                 path=self.fixture(); data=bytearray(path.read_bytes())
                 struct.pack_into('<QQ',data,264,self.BASE+3000,len(trie)); data[3000:3000+len(trie)]=trie; path.write_bytes(data)
                 with self.assertRaisesRegex(ValueError,message): Cache(path)
+    def test_reused_alias_index_is_isolated_and_changes_when_trie_bytes_change(self):
+        path=self.fixture(); data=bytearray(path.read_bytes())
+        old=b'/usr/lib/libAlias.dylib'; new=b'/usr/lib/libOther.dylib'
+        def write_alias(alias):
+            trie=b'\0\1'+alias+b'\0'+bytes([len(alias)+4])+b'\1\0\0'
+            struct.pack_into('<QQ',data,264,self.BASE+3000,len(trie)); data[3000:3000+len(trie)]=trie
+            path.write_bytes(data)
+        write_alias(old)
+        with Cache(path) as cache:
+            self.assertEqual(cache.canonical(old.decode()),self.NAME)
+            cache.aliases.clear()
+        with Cache(path) as cache:
+            self.assertEqual(cache.canonical(old.decode()),self.NAME)
+        write_alias(new)
+        with Cache(path) as cache:
+            self.assertEqual(cache.canonical(new.decode()),self.NAME)
+            self.assertNotIn(old.decode(),cache.aliases)
+    def test_reused_image_index_owns_names_and_detects_path_only_edits(self):
+        path=self.fixture()
+        with Cache(path) as cache:
+            cache.images.clear()
+        with Cache(path) as cache:
+            self.assertEqual(cache.images,{self.NAME:self.BASE+4096})
+        data=bytearray(path.read_bytes()); replacement='/usr/lib/libNextc.dylib'
+        self.assertEqual(len(replacement),len(self.NAME))
+        data[848:848+len(replacement)]=replacement.encode(); path.write_bytes(data)
+        with Cache(path) as cache:
+            self.assertEqual(cache.images,{replacement:self.BASE+4096})
+
+    def test_sim_host_cache_inherited_from_before_live_reload_still_has_a_path(self):
+        from sim_cache import SimHostCache
+
+        path = self.fixture().resolve()
+        inherited = SimHostCache.__new__(SimHostCache)
+        inherited.__dict__['path'] = path
+        self.assertEqual(inherited.path, path)
+        with Cache(path) as cache:
+            self.assertEqual(cache.path, path)
+
+    @unittest.skipUnless(os.name=='posix' and os.uname().sysname=='Linux', 'requires Linux catalog cache')
+    def test_persisted_catalog_rejects_changed_asset_identity(self):
+        import dyld_cache
+        path=self.fixture()
+        with patch.dict(os.environ,TMPDIR=str(self.root)),patch.object(dyld_cache,'DISK_CATALOG_MIN_IMAGES',1):
+            with Cache(path) as cache:
+                self.assertEqual(cache.images,{self.NAME:self.BASE+4096})
+            dyld_cache._CATALOG_INDEX.clear()
+            with patch.object(Cache,'read_images',side_effect=AssertionError('catalog was reparsed')):
+                with Cache(path) as cache:
+                    self.assertEqual(cache.images,{self.NAME:self.BASE+4096})
+            data=bytearray(path.read_bytes()); replacement='/usr/lib/libNewer.dylib'
+            self.assertEqual(len(replacement),len(self.NAME))
+            data[848:848+len(replacement)]=replacement.encode(); path.write_bytes(data)
+            with Cache(path) as cache:
+                self.assertEqual(cache.images,{replacement:self.BASE+4096})
     def test_cyclic_export_and_bad_terminal_rejected(self):
         with self.assertRaisesRegex(ValueError,'Cyclic'): export_trie(b'\0\1x\0\0',0)
         with self.assertRaisesRegex(ValueError,'terminal'): export_trie(b'\x20\0',0)

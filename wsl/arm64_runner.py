@@ -71,15 +71,26 @@ class Runner:
                 if self.watchdog_pid!=os.getpid(): self.start_watchdog()
                 self.pending=None; started=time.monotonic_ns(); Runner.active=self; self.emu_deadline=time.monotonic()+time_left/1000000; self.watchdog_stopped=False
                 if self.native_quantum is not None:self.native_quantum.arm()
+                engine=getattr(self.machine,'exception_delivery',None)
+                if engine is not None:engine.begin_emulation()
                 self.in_emulation=True
                 try: self.machine.emu_start(current,sentinel,timeout=0,count=remaining if self.use_count else 0)
                 except Exception as fault:
                     # arm64_fast_memory: no fault hooks inside Unicorn, so an unmapped access ends emu_start here, at a known instruction with
                     # nothing half done (tests/arm64-fast-memory-test.py). A handler that maps the page lets the same instruction run again.
                     fast=getattr(self.machine,'fast_memory',None)
-                    if fast is None or self.__dict__.get('stop_request') is not None: raise
-                    if not fast.handle(fault): raise # handle raises the unmapped-access error itself when no handler maps the page.
-                    self.pending=self.resume_after_fault; self.retry_safe=False
+                    if self.__dict__.get('stop_request') is not None or self.watchdog_stopped:raise
+                    engine=getattr(self.machine,'exception_delivery',None)
+                    terminal=fault
+                    try:handled=bool(fast is not None and fast.handle(fault))
+                    except Exception as mapped_fault:
+                        from unicorn import UcError
+                        if not isinstance(mapped_fault,UcError):raise
+                        handled=False;terminal=mapped_fault
+                    if handled:self.pending=self.resume_after_fault
+                    elif engine is not None and engine.prepare_fault(terminal):self.pending=engine.deliver_prepared
+                    else:raise terminal
+                    self.retry_safe=False
                 finally:
                     with self.watchdog_lock: self.in_emulation=False
                     emulated_us+=(time.monotonic_ns()-started)//1000
