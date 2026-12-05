@@ -27,6 +27,7 @@ def main():
     p.add_argument('--quiet-guest-boot',action='store_true',help='defer detailed guest log hooks during startup')
     p.add_argument('--bootstrap-grace-seconds',type=int,choices=(0,120),default=0,help='explicit 120-second grace for the verified native CoreSimulator bootstrap timer')
     p.add_argument('--cpu-worker-directory',type=pathlib.Path)
+    p.add_argument('--debugger',action='store_true',help='freeze the whole guest system and clocks on a diagnostic stop; requires a clock-aware worker')
     p.add_argument('--private-cache-chunks',action='store_true',help='explicit reviewed lazy private raw-cache mapping mode')
     p.add_argument('--decoded-cache-root',type=pathlib.Path,help='verified immutable decoded-cache artifacts for the shared CPU worker')
     p.add_argument('--original-shared-worker',action='store_true',help='explicit reviewed original-device shared CPU mode; requires the preserved data inode')
@@ -35,6 +36,12 @@ def main():
     p.add_argument('--native-async-client',type=pathlib.Path,help='explicit native CoreSimulator asynchronous boot client')
     p.add_argument('--native-async-client-sha256',help='pinned SHA-256 of the explicit native boot client')
     a=p.parse_args()
+    if a.debugger:
+        if a.cpu_worker_directory is None:p.error('--debugger requires an explicit CPU worker')
+        sys.path.insert(0,str(ROOT/'wsl'))
+        from guest_debugger import control
+        try:control(a.cpu_worker_directory,'status')
+        except (OSError,RuntimeError,ValueError) as error:p.error('Debugger worker verification failed: '+str(error))
     if a.native_async_client is not None or a.native_async_client_sha256 is not None:
         if a.native_async_client is None or a.native_async_client_sha256 is None or not a.original_shared_worker:
             p.error('Native asynchronous boot requires a binary, digest and preserved original worker')
@@ -126,7 +133,7 @@ def main():
         LUMENWING_TCG_DYLD='1',LUMENWING_NATIVE_SELECTOR='1',LUMENWING_NATIVE_PAC_INTERRUPT='1',LUMENWING_NATIVE_CLOCK='1',
         LUMENWING_PAC_LIBRARY=str(a.assets/'unicorn-fast/libmacrun_pac_service.so'),LUMENWING_NATIVE_TLV=str(a.assets/'unicorn-fast/libmacrun_tlv_v1.so'),
         LUMENWING_CYTHON_DIR='',LUMENWING_WARM_FRAMEWORKS='0',LUMENWING_START_SLOTS='4',LUMENWING_FRESH_CODE='0',
-        LUMENWING_LIVE_RELOAD='0',LUMENWING_ALLOW_STATE_QUERY='0',
+        LUMENWING_LIVE_RELOAD='1' if a.debugger else '0',LUMENWING_DEBUGGER='1' if a.debugger else '0',LUMENWING_ALLOW_STATE_QUERY='0',
         LUMENWING_SPAWN_CHILDREN='1',LUMENWING_DISKARBITRATION='1',LUMENWING_SIM_PROCESSES='1',LUMENWING_CODESIGN='1',LUMENWING_FILE_EXTENSIONS='1',
         LUMENWING_KEEP_SERVICES_SECONDS=str(a.seconds),LUMENWING_WRITABLE_ROOT=str(home),LUMENWING_PROC_REGISTRY=str(run/'procs'),
         LUMENWING_LIVE_DIR=str(run/'live'),LUMENWING_CHILD_WATCH=str(run/'live'),

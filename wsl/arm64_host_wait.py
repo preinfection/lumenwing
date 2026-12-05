@@ -17,7 +17,7 @@ def _fd(value):
     if number<0:raise ValueError('file descriptor cannot be a negative integer')
     if number>0x7fffffff:raise OverflowError('file descriptor is greater than maximum')
     return number
-def select_fds(readers,writers,exceptional,timeout=None):
+def _host_select_fds(readers,writers,exceptional,timeout=None):
     if _ppoll is None:return select.select(readers,writers,exceptional,timeout)
     groups=[list(readers),list(writers),list(exceptional)];fds=[[_fd(value) for value in group] for group in groups]
     if not any(fd>=1024 for group in fds for fd in group):return select.select(*groups,timeout)
@@ -46,3 +46,18 @@ def select_fds(readers,writers,exceptional,timeout=None):
     if any(events&select.POLLNVAL for events in ready.values()):raise OSError(errno.EBADF,os.strerror(errno.EBADF))
     conditions=[select.POLLIN|select.POLLHUP|select.POLLERR,select.POLLOUT|select.POLLERR,select.POLLPRI]
     return tuple([value for value,fd in zip(group,numbers) if ready.get(fd,0)&mask] for group,numbers,mask in zip(groups,fds,conditions))
+
+def select_fds(readers,writers,exceptional,timeout=None):
+    import guest_clock
+    clock=guest_clock.reader()
+    if clock is None or timeout is None:return _host_select_fds(readers,writers,exceptional,timeout)
+    # Materialize iterators once: the same FD sets survive an interrupted wait.
+    readers,writers,exceptional=list(readers),list(writers),list(exceptional)
+    seconds=float(timeout)
+    if not math.isfinite(seconds) or seconds<0:return _host_select_fds(readers,writers,exceptional,timeout)
+    end=clock.monotonic_ns()+int(seconds*1e9)
+    while True:
+        clock.wait()
+        remaining=max(0,(end-clock.monotonic_ns())/1e9)
+        ready=_host_select_fds(readers,writers,exceptional,remaining)
+        if any(ready) or clock.monotonic_ns()>=end:return ready

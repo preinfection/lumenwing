@@ -1,4 +1,5 @@
 """Wait for genuine native Metal completion without parking the guest scheduler."""
+import guest_clock as guest_time
 import time
 
 
@@ -13,7 +14,7 @@ def wait_for_completion(kernel, pc, handle, timeout_ms, native_wait, native_stat
     an event before this command can complete. A blocking ctypes wait on the
     emulator's only CPU thread prevents that work from ever running.
     """
-    deadline = time.monotonic_ns() + timeout_ms * 1_000_000 if timeout_ms else None
+    deadline = guest_time.monotonic_ns() + timeout_ms * 1_000_000 if timeout_ms else None
 
     def result():
         if native_wait(handle, 1):
@@ -22,7 +23,7 @@ def wait_for_completion(kernel, pc, handle, timeout_ms, native_wait, native_stat
             if failed is not None:
                 failed()
             return 0
-        if deadline is not None and time.monotonic_ns() >= deadline:
+        if deadline is not None and guest_time.monotonic_ns() >= deadline:
             return 0
         return None
 
@@ -39,7 +40,7 @@ def wait_for_completion(kernel, pc, handle, timeout_ms, native_wait, native_stat
             thread.deadline = next_poll()
 
     def next_poll():
-        now = time.monotonic_ns()
+        now = guest_time.monotonic_ns()
         return min(now + POLL_NS, deadline) if deadline is not None else now + POLL_NS
 
     kernel.block(pc, dict(on='metal_command_buffer', handle=handle), next_poll(), poll)

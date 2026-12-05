@@ -1,4 +1,5 @@
 """Bounded Mach VM for the emulator's one virtual task, not host Mach IPC."""
+import guest_clock as guest_time
 from arm64_host_wait import select_fds as _macrun_host_select
 import bisect,struct,os,time
 from pathlib import Path
@@ -184,11 +185,11 @@ class HostPipeEnd:
     def read(self,size):return os.read(self.fd,size) if size else b''
     def write(self,data):
         import select
-        view=memoryview(bytes(data));end=time.monotonic()+self.WRITE_WAIT
+        view=memoryview(bytes(data));end=guest_time.monotonic()+self.WRITE_WAIT
         while view:
             try:view=view[os.write(self.fd,view):]
             except BlockingIOError:
-                if time.monotonic()>end:raise ValueError('write to a full pipe that no other process drained is not implemented')
+                if guest_time.monotonic()>end:raise ValueError('write to a full pipe that no other process drained is not implemented')
                 _macrun_host_select([],[self.fd],[],0.05)
             except BrokenPipeError:raise ValueError('write on a pipe with no reader would raise SIGPIPE, which is not implemented')
         return len(data)
@@ -403,7 +404,7 @@ class MachVM:
         # +0x038 _COMM_PAGE_MEMORY_SIZE: all the memory this guest can ever map is its budget.
         writable=dict(self.COMMPAGE_FIELDS);writable[0x38]=(8,self.budget.limit)
         # +0x0a0 _COMM_PAGE_BOOTTIME_USEC: wall time when the monotonic clock behind the time traps read zero.
-        writable[0xa0]=(8,int((time.time()-time.monotonic())*1000000))
+        writable[0xa0]=(8,int((guest_time.time()-guest_time.monotonic())*1000000))
         for base,label,fields in ((self.COMMPAGE,'',writable),(self.COMMPAGE_RO,'read-only ',self.COMMPAGE_RO_FIELDS)):
             if not self.available(base,self.PAGE):raise ValueError('Commpage region overlaps another mapping')
             self.budget.claim(self.PAGE);self.machine.mem_map(base,self.PAGE,1)
@@ -1515,13 +1516,13 @@ class MachVM:
                 self.machine.mem_write(buffer,bytes(data));error=0
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
         if number==116: # gettimeofday(timeval,timezone,mach_absolute): real host wall time.
-            timeval,zone,absolute=args[0],args[1],args[2];now=time.time_ns()
+            timeval,zone,absolute=args[0],args[1],args[2];now=guest_time.time_ns()
             for pointer in (p for p in (timeval,zone,absolute) if p):
                 if not self.writable_pointer(pointer,8):
                     event.update(returnValue=14);self.bsd_finish(pc,14,True);return
             if timeval:self.machine.mem_write(timeval,struct.pack('<qi4x',now//1000000000,(now//1000)%1000000))
             if zone:self.machine.mem_write(zone,bytes(8)) # UTC with no daylight rule.
-            if absolute:self.machine.mem_write(absolute,struct.pack('<Q',time.monotonic_ns()))
+            if absolute:self.machine.mem_write(absolute,struct.pack('<Q',guest_time.monotonic_ns()))
             event.update(returnValue=0);self.bsd_finish(pc,0);return
         if number==165: # quotactl(path, cmd, id, addr), number from memory of syscalls.master. Measured asker: r75, after real Next on the new project form, on the way to the real in-process save panel. This kernel keeps no disk quotas on any volume: ENOTSUP, as for a volume without them.
             event.update(returnValue=45);self.bsd_finish(pc,45,True);return
@@ -2647,15 +2648,15 @@ class MachVM:
         return bytes(16)
     def time_trap(self,number,pc,poll=True):
         """arm64 machine-dependent clock traps: real host monotonic time, in one-nanosecond ticks."""
-        value=time.monotonic_ns();self.record(dict(kind='machdep',number=number,pc=hex(pc),returnValue=value))
+        value=guest_time.monotonic_ns();self.record(dict(kind='machdep',number=number,pc=hex(pc),returnValue=value))
         self.machine.reg_write(regs.UC_ARM64_REG_X0,value);self.machine.reg_write(regs.UC_ARM64_REG_PC,pc+4)
         if not poll:return
         self.poll_host_events(value)
     def poll_child_watch(self):
         """A child task has no input folder; its guest watch and thread dumps are polled here, at most once a second, from its own live folder.
         Also called from the idle wait (arm64_task_link), where a child blocked on another task spends its time."""
-        if time.monotonic()<getattr(self,'child_watch_next',0):return
-        self.child_watch_next=time.monotonic()+1;folder=os.environ['LUMENWING_CHILD_WATCH']
+        if guest_time.monotonic()<getattr(self,'child_watch_next',0):return
+        self.child_watch_next=guest_time.monotonic()+1;folder=os.environ['LUMENWING_CHILD_WATCH']
         import arm64_guest_watch;arm64_guest_watch.poll(self,os.path.join(folder,'input'))
         if os.path.exists(os.path.join(folder,'threads-dump-request')):
             from arm64_window_input import dump_threads;dump_threads(self,os.path.join(folder,'input'))
@@ -2666,7 +2667,7 @@ class MachVM:
             except Exception as problem:self.record(dict(kind='state-dump',error=repr(problem))) # a failed question must not stop the task
     def poll_host_events(self,value=None):
         """Poll actual host events outside CPU execution, without changing guest registers."""
-        if value is None:value=time.monotonic_ns()
+        if value is None:value=guest_time.monotonic_ns()
         self.clock_poll_deadline=value+1_000_000
         profile=self.__dict__.get('syscall_profile') if os.environ.get('LUMENWING_POLL_PROFILE')=='1' else None
         def timed(label,started):  # LUMENWING_POLL_PROFILE=1: time each host poll by part, in the syscall profile
@@ -2793,7 +2794,7 @@ class MachVM:
             return True,struct.pack('<IIIHBB',1,self.clock_ports[clock],0,0,17,0)
         if port['kind']=='clock' and message==1000: # clock_get_time(clock,&time): xnu clock_oldops.c, mach_timespec_t {u32 seconds, i32 nanoseconds}. Clock 0 is the system clock, 1 the calendar. Measured asker: a real XPC service starting.
             if body:raise ValueError('Malformed clock_get_time request')
-            seconds,nanoseconds=divmod(time.time_ns() if port['clock']==1 else time.monotonic_ns(),1000000000)
+            seconds,nanoseconds=divmod(guest_time.time_ns() if port['clock']==1 else guest_time.monotonic_ns(),1000000000)
             return False,ndr+struct.pack('<iIi',0,seconds&0xffffffff,nanoseconds)
         if port['kind']=='host' and message==217: # host_request_notification(host,type,port), named from memory of mach_host.defs. Measured asker: real libdispatch's calendar-change registration, r73, real Xcode's workspace window.
             # Port descriptor, NDR, type: 1 CALENDAR_CHANGE or 2 CALENDAR_SET, from memory of host_info.h. Accepted and the right is held, as a real kernel does. Nothing here changes the calendar, so it is never sent, and a clock jump across a restore goes unreported.

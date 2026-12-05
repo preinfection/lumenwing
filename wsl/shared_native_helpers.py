@@ -65,6 +65,10 @@ class RegisterCallbacks:
             except ValueError:poll_ns=1000000
             if not 100000<=poll_ns<=20000000:poll_ns=1000000
             self.machine.configure_native_clock(handle,poll_ns)
+            if getattr(getattr(self.machine,'client',None),'debug_clock',None) is not None:
+                # Worker fast clocks use virtual time. Expired/observed traps
+                # must reach the Python guest clock, not this legacy host shim.
+                state.native_clock=0
         return True
 
 class SharedNativeTLV:

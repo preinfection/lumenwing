@@ -58,12 +58,15 @@ def install(bridge):
             pager=getattr(bridge,'pager',None)
             if pager is None:raise ValueError('Native selector needs the checked shared-cache pager')
             pager.ensure(selector_table,span)
+    mutable=bool(shared and os.environ.get('LUMENWING_NATIVE_MUTABLE_IMAGES')=='1' and getattr(bridge.machine.client,'native_mutable_image',False) and getattr(bridge.machine.client,'native_dyld_metadata',False))
     records=[];names=[]
     for address,name in bridge.calls.items():
         # Bridge-owned thunks share a range hook; leave those on their old path.
         selector=bool(selector_table and name=='__dyld_get_objc_selector')
-        if bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE and not selector: continue
-        if selector: value,auxiliary,kind=selector_table,0,5
+        mutable_entry=mutable and name=='@dyld_mark_image_mutable'
+        if bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE and not (selector or mutable_entry): continue
+        if mutable_entry:value,auxiliary,kind=0,0,6
+        elif selector: value,auxiliary,kind=selector_table,0,5
         elif name in constants: value,auxiliary,kind=constants[name],0,0
         elif name in kinds: value,auxiliary,kind=0,0,kinds[name]
         elif name in comparisons and platform==1:
@@ -85,7 +88,25 @@ def install(bridge):
                 # lookup so later calls can use the compiled path.
                 if result:bridge.pager.ensure(result,len(name)+1)
                 return result
-        bridge.machine.install_dyld_metadata([(r.address,r.value,r.auxiliary,r.instruction,r.kind) for r in records],**(dict(selector_fallback=fallback) if selector_table else {}))
+        options={}
+        if selector_table:options['selector_fallback']=fallback
+        if mutable:options['mutable_image_fallback']=lambda a,b:bridge.invoke('@dyld_mark_image_mutable',a,b,0,{})
+        bridge.machine.install_dyld_metadata([(r.address,r.value,r.auxiliary,r.instruction,r.kind) for r in records],**options)
+        if mutable:
+            current=[(0,0)]
+            def update_mutable_scope(block,images):
+                desired=(block,images)
+                if current[0]!=desired:
+                    bridge.machine.mutable_image_scope(block,images)
+                    current[0]=desired  # A cancelled/failed update is never acknowledged.
+            bridge.native_mutable_scope=update_mutable_scope
+            indices_mutable=[i for i,record in enumerate(records) if record.kind==6]
+            def mutable_counts():
+                native=bridge.machine.client.op('dyld_metadata_counts',bridge.machine.context)
+                if len(native)!=len(records):raise RuntimeError('Mutable-image counter shape mismatch')
+                return dict(native=sum(native[i] for i in indices_mutable),bridge=sum(bridge.machine._dyld_counts[i] for i in indices_mutable))
+            bridge.native_mutable_counts=mutable_counts
+
         bridge.tcg_dyld_counts=lambda:dict(zip(names,bridge.machine.dyld_metadata_counts()))
         if selector_table:
             indices=[i for i,record in enumerate(records) if record.kind==5]

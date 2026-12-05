@@ -10,6 +10,7 @@ from unicorn import (arm64_const as regs,UC_HOOK_CODE,UC_HOOK_MEM_UNMAPPED,UC_HO
     UC_MEM_READ_PROT,UC_MEM_WRITE_PROT,UC_MEM_FETCH_PROT,UC_ERR_ARG,UC_ERR_READ_UNMAPPED,UC_ERR_WRITE_UNMAPPED,UcError,
     UC_HOOK_INTR,UC_ERR_FETCH_UNMAPPED,UC_ERR_READ_PROT,UC_ERR_WRITE_PROT,UC_ERR_FETCH_PROT,UC_ERR_INSN_INVALID,UC_ERR_EXCEPTION)
 import copy,ctypes,sys,time,os
+import guest_clock as guest_time
 from native_cpu import State
 from native_worker import state_dict
 from native_cpu import unsigned
@@ -116,15 +117,16 @@ class KernelCpu:
             from shared_loader_cpu import CheckedMemory
             self.fast_memory=CheckedMemory(self)
         return self.fast_memory
-    def install_dyld_metadata(self,records,*,selector_fallback=None):
+    def install_dyld_metadata(self,records,*,selector_fallback=None,mutable_image_fallback=None):
         if len(records)>32:raise ValueError('Pure dyld metadata table exceeds 32 entries')
         checked=[];addresses=set()
         for record in records:
             if len(record)!=5:raise ValueError('Invalid dyld metadata record')
             address,value,auxiliary,word,kind=record
             unsigned(address);unsigned(value);unsigned(auxiliary);unsigned(word,32);unsigned(kind,32)
-            if address%4 or address in addresses or kind>5:raise ValueError('Invalid dyld metadata address/kind')
+            if address%4 or address in addresses or kind>6:raise ValueError('Invalid dyld metadata address/kind')
             if kind==5 and (not getattr(self.client,'native_selector',False) or not callable(selector_fallback)):raise ValueError('Native selector requires a negotiated backend and a real fallback')
+            if kind==6 and (not getattr(self.client,'native_mutable_image',False) or not callable(mutable_image_fallback)):raise ValueError('Mutable images require a negotiated backend and a real fallback')
             addresses.add(address);checked.append(record)
         counts=[0]*len(checked);handles=[]
         try:
@@ -137,6 +139,7 @@ class KernelCpu:
                     elif kind==3:result=int(auxiliary>=a>>32 if a&0xffffffff==0xffffffff else (value&0xffffffff)==(a&0xffffffff) and value>>32>=a>>32)
                     elif kind==4:result=int((a&0xffffffff)==(b&0xffffffff) and a>>32>=b>>32)
                     elif kind==5:result=selector_fallback(a)
+                    elif kind==6:result=mutable_image_fallback(a,b)
                     machine.reg_write(regs.UC_ARM64_REG_X0,result);machine.reg_write(regs.UC_ARM64_REG_PC,machine.reg_read(regs.UC_ARM64_REG_LR));counts[index]+=1
                 handles.append(self.hook_add(UC_HOOK_CODE,invoke,begin=address,end=address))
         except BaseException:
@@ -145,6 +148,11 @@ class KernelCpu:
         for handle in self._dyld_handles:self.hook_del(handle)
         self._dyld_handles=handles;self._dyld_counts=counts;self._dyld_records=list(checked);self._dyld_config_generation+=1
         self._sync_native_metadata()
+    def mutable_image_scope(self,block,images):
+        if not getattr(self.client,'native_mutable_image',False):raise RuntimeError('Compiled mutable-image scope unavailable')
+        unsigned(block);unsigned(images,32)
+        if (not block)!=(not images) or block%8 or images>65536:raise ValueError('Invalid granted mutable-image scope')
+        self.client.op('mutable_image_scope',self.context,block=block,images=images)
     def _sync_native_metadata(self):
         if not getattr(self.client,'native_dyld_metadata',False):return
         generation=(self._code_hook_generation,self._dyld_config_generation,self._until)
@@ -199,7 +207,13 @@ class KernelCpu:
     def mem_write(self,address,data):
         unsigned(address);data=memoryview(data).tobytes()
         if not data:return
-        try:self.client.host_write(self.context,address,data)
+        # Mach-O segments can exceed one bounded transport packet (locationd
+        # has a 25.4 MiB __TEXT). Keep each worker transfer bounded without
+        # imposing that packet limit on an already-mapped image segment.
+        if len(data)>(1<<64)-address:raise ValueError('Host write address wraps')
+        try:
+            for offset in range(0,len(data),16*1024*1024):
+                self.client.host_write(self.context,address+offset,data[offset:offset+16*1024*1024])
         except RuntimeError as error:
             if str(error)=='Host write outside mapped guest memory':raise UcError(UC_ERR_WRITE_UNMAPPED) from error
             raise
@@ -377,9 +391,9 @@ class KernelCpu:
         old_until=self._until;self._until=until
         try:
             self._sync_code_hooks();self._emu_running=True
-            deadline=time.monotonic()+timeout/1000000 if timeout else None;executed=0
+            deadline=guest_time.monotonic()+timeout/1000000 if timeout else None;executed=0
             while not self._stop_requested and (not until or self.state['pc']!=until):
-                if deadline is not None and time.monotonic()>=deadline:return
+                if deadline is not None and guest_time.monotonic()>=deadline:return
                 if count:
                     if executed>=count:return
                     # Finite-count callers get exact architectural stepping;

@@ -39,12 +39,16 @@ class NativeCpu:
         signatures['keys_off']=[U64,U64,C.c_uint32]
         signatures['code_domain']=[U64,U64,C.c_uint32]
         signatures['cache_affinity']=[U64,U64,C.c_uint32]
+        self.guest_clock_available=hasattr(self.lib,'mr_cpu_guest_clock_abi') and hasattr(self.lib,'mr_cpu_guest_clock')
+        if self.guest_clock_available:signatures['guest_clock']=[U64,C.c_int]
         self.native_clock_available=hasattr(self.lib,'mr_cpu_native_clock')
         if self.native_clock_available:signatures['native_clock']=[U64,U64,C.c_uint32,U64]
         self.native_dyld_metadata_available=hasattr(self.lib,'mr_cpu_dyld_metadata') and hasattr(self.lib,'mr_cpu_dyld_metadata_counts')
         if self.native_dyld_metadata_available:
             signatures['dyld_metadata']=[U64,U64,C.POINTER(U64),C.c_size_t]
             signatures['dyld_metadata_counts']=[U64,U64,C.POINTER(U64),C.c_size_t,C.POINTER(C.c_size_t)]
+        self.native_mutable_image_available=hasattr(self.lib,'mr_cpu_mutable_image_abi') and hasattr(self.lib,'mr_cpu_mutable_image_scope')
+        if self.native_mutable_image_available:signatures['mutable_image_scope']=[U64,U64,U64,C.c_uint32]
         for name,args in signatures.items():
             f=getattr(self.lib,'mr_cpu_'+name);f.argtypes=args;f.restype=C.c_int
         self.lib.mr_cpu_last_error.restype=C.c_char_p
@@ -55,6 +59,9 @@ class NativeCpu:
         feature=getattr(self.lib,'mr_cpu_selector_abi',None)
         if feature is not None:feature.argtypes=[];feature.restype=C.c_uint32
         self.native_selector_available=feature is not None and feature()==1
+        if self.native_mutable_image_available:
+            self.lib.mr_cpu_mutable_image_abi.argtypes=[];self.lib.mr_cpu_mutable_image_abi.restype=C.c_uint32
+            self.native_mutable_image_available=self.lib.mr_cpu_mutable_image_abi()==1
         handle=U64();self.check(self.lib.mr_cpu_open(unsigned(cache_bytes),C.byref(handle)));self.runtime=handle.value
     def check(self,status):
         if status:raise RuntimeError(self.lib.mr_cpu_last_error().decode('utf8','replace'))
@@ -70,10 +77,20 @@ class NativeCpu:
     def cache_affinity(self,context,enabled):
         if type(enabled) is not bool:raise ValueError('Expected cache affinity boolean')
         self.call('cache_affinity',unsigned(context),int(enabled))
+    def attach_guest_clock(self,fd):
+        if not self.guest_clock_available:raise RuntimeError('Backend cannot freeze guest clocks')
+        feature=self.lib.mr_cpu_guest_clock_abi;feature.argtypes=[];feature.restype=C.c_uint32
+        if feature()!=1:raise RuntimeError('Guest clock ABI mismatch')
+        self.call('guest_clock',fd)
     def native_clock(self,context,enabled,poll_ns):
         if not self.native_clock_available:raise RuntimeError('Native worker clock capability is unavailable')
         if type(enabled) is not bool:raise ValueError('Expected native clock boolean')
         self.call('native_clock',unsigned(context),int(enabled),unsigned(poll_ns))
+    def mutable_image_scope(self,context,block,images):
+        if not self.native_mutable_image_available:raise RuntimeError('Compiled mutable-image scope unavailable')
+        unsigned(block);unsigned(images,32)
+        if (not block)!=(not images) or block%8 or images>65536:raise ValueError('Invalid granted mutable-image scope')
+        self.call('mutable_image_scope',unsigned(context),block,images)
     def dyld_metadata(self,context,records):
         if not self.native_dyld_metadata_available:raise RuntimeError('Compiled dyld metadata unavailable')
         if type(records) is not list or len(records)>32:raise ValueError('Pure dyld metadata table exceeds 32 entries')
@@ -82,7 +99,7 @@ class NativeCpu:
             if type(record) not in (list,tuple) or len(record)!=6:raise ValueError('Invalid dyld metadata record')
             address,value,auxiliary,instruction,kind,enabled=record
             unsigned(address);unsigned(value);unsigned(auxiliary);unsigned(instruction,32);unsigned(kind,32)
-            if address%4 or kind>5 or address in seen or type(enabled) is not bool:raise ValueError('Invalid dyld metadata record')
+            if address%4 or kind>6 or address in seen or type(enabled) is not bool:raise ValueError('Invalid dyld metadata record')
             seen.add(address);words.extend([address,value,auxiliary,instruction,kind,int(enabled)])
         array=(U64*len(words))(*words);self.call('dyld_metadata',unsigned(context),array,len(records))
     def dyld_metadata_counts(self,context):

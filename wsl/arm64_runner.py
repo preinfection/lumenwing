@@ -1,4 +1,5 @@
 """Pause guest execution before running host calls and changing image maps."""
+import guest_clock as guest_time
 import os,threading,time
 
 class Runner:
@@ -23,7 +24,7 @@ class Runner:
     def progress_tick(self):
         """At most once per interval, with emu_start returned. Read-only; a failure here stops the reports, never the run."""
         import arm64_progress
-        self.progress_at=time.monotonic()+arm64_progress.INTERVAL
+        self.progress_at=guest_time.monotonic()+arm64_progress.INTERVAL
         if self.live is None:
             self.progress_at=float('inf');return
         try:
@@ -36,10 +37,10 @@ class Runner:
             self.progress_at=float('inf')
             arm64_progress.fail(self.live.folder,problem)
     def defer(self,callback,retry_safe=False):
-        if time.monotonic()>=self.progress_at:
+        if guest_time.monotonic()>=self.progress_at:
             inner=callback
             def callback():
-                if time.monotonic()>=self.progress_at:self.progress_tick() # run() may have just reported: it also reports as emu_start returns.
+                if guest_time.monotonic()>=self.progress_at:self.progress_tick() # run() may have just reported: it also reports as emu_start returns.
                 inner()
         self.pending=callback;self.retry_safe=retry_safe;self.machine.emu_stop()
     # One watchdog thread, not emu_start's timeout: that makes Unicorn start, poll and join a thread on every entry, measured 300 to 350 us a call against 17 to 21 (work/claude-2/emu-start-cost.py), and real Xcode
@@ -54,10 +55,10 @@ class Runner:
     def watchdog(self,pid):
         while self.watchdog_pid==pid:
             deadline=self.emu_deadline
-            time.sleep(0.1 if deadline is None else min(0.1,max(0.001,deadline-time.monotonic())))
+            guest_time.sleep(0.1 if deadline is None else min(0.1,max(0.001,deadline-guest_time.monotonic())))
             if not self.in_emulation:continue
             deadline=self.emu_deadline
-            if deadline is not None and time.monotonic()>=deadline:
+            if deadline is not None and guest_time.monotonic()>=deadline:
                 with self.watchdog_lock:
                     if self.in_emulation:
                         self.watchdog_stopped=True
@@ -69,7 +70,7 @@ class Runner:
                 remaining=instructions-state['instructions']; time_left=timeout_us-emulated_us
                 if remaining<=0 or time_left<=0: return
                 if self.watchdog_pid!=os.getpid(): self.start_watchdog()
-                self.pending=None; started=time.monotonic_ns(); Runner.active=self; self.emu_deadline=time.monotonic()+time_left/1000000; self.watchdog_stopped=False
+                self.pending=None; started=guest_time.monotonic_ns(); Runner.active=self; self.emu_deadline=guest_time.monotonic()+time_left/1000000; self.watchdog_stopped=False
                 if self.native_quantum is not None:self.native_quantum.arm()
                 engine=getattr(self.machine,'exception_delivery',None)
                 if engine is not None:engine.begin_emulation()
@@ -89,18 +90,26 @@ class Runner:
                         handled=False;terminal=mapped_fault
                     if handled:self.pending=self.resume_after_fault
                     elif engine is not None and engine.prepare_fault(terminal):self.pending=engine.deliver_prepared
+                    elif self.live is not None and os.environ.get('LUMENWING_DEBUGGER')=='1' and getattr(self.machine,'macrun_shared_backend',False):
+                        # The shared CPU returned the precise unhandled fault
+                        # state. Park it for inspection; never advance PC or
+                        # convert the fault into a success/zero-filled read.
+                        self.live.pause(terminal)
+                        self.machine.client.debug_resume_generation=self.live.debug_pause
+                        self.live.debug_pause=None
+                        self.pending=self.resume_after_fault
                     else:raise terminal
                     self.retry_safe=False
                 finally:
                     with self.watchdog_lock: self.in_emulation=False
-                    emulated_us+=(time.monotonic_ns()-started)//1000
+                    emulated_us+=(guest_time.monotonic_ns()-started)//1000
                 request=self.__dict__.pop('stop_request',None)
                 if request is not None: raise request
                 if self.watchdog_stopped:return # An asynchronous stop is always final, even if a checkpoint also fired.
                 if self.native_quantum is not None and self.native_quantum.expired() and self.pending is None:
                     self.pending=self.native_quantum.service;self.retry_safe=False
                 if self.pending is None: return # The guest finished, or the watchdog ended it; see above for why it is never resumed.
-                if time.monotonic()>=self.progress_at: self.progress_tick()
+                if guest_time.monotonic()>=self.progress_at: self.progress_tick()
                 # dylib fixups, class registration and callbacks can map many
                 # pages. Perform those operations after emu_start has returned,
                 # outside Unicorn's running CPU and timeout worker.

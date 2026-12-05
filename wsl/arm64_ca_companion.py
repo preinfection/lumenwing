@@ -1,3 +1,4 @@
+import guest_clock as guest_time
 #!/usr/bin/env python3
 """Persistent native QuartzCore companion for saved commits; source guest read-only.
 
@@ -201,7 +202,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                 if number!=32755:return original_bsd(number,pc)
                 timeout=kernel.machine.reg_read(UC_ARM64_REG_X0)/1e6
                 if not 0<=timeout<=.2:raise ValueError('Source wait exceeds its bound')
-                now=time.monotonic_ns()
+                now=guest_time.monotonic_ns()
                 deadlines=[t.deadline for t in kernel.threads.values() if t.state=='blocked' and t.deadline is not None]
                 if deadlines:timeout=min(timeout,max(0,(min(deadlines)-now)/1e9))
                 if any(t.runnable() for t in kernel.run_queue):timeout=0
@@ -210,7 +211,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                     return feed.inflight is not None or feed.done
                 source_waiter.wait(timeout,ready)
                 kernel.bsd_finish(pc,0)
-                kernel.expire_due(time.monotonic_ns())
+                kernel.expire_due(guest_time.monotonic_ns())
                 if any(t.runnable() for t in kernel.run_queue):kernel.switch()
             kernel.bsd_trap=wait_trap
         consumed=0;pending=b'';last_render_calls=0;frame_sequence=0

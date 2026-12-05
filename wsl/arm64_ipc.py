@@ -4,6 +4,7 @@ Contracts: XNU mach/message.h, ipc_kmsg.c and ipc_mqueue.c. No Mach daemon,
 notification or reply is invented.
 Service handlers run as virtual kernel services, not guest user processes.
 """
+import guest_clock as guest_time
 import collections,os,struct,time
 from dataclasses import dataclass,field
 from unicorn import UcError,arm64_const as regs
@@ -104,7 +105,7 @@ class IPCKernel(ThreadedMachVM):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs);self.ipc_ports={};self.ipc_sequence=0
         self.ipc_waiter_states={};self.ipc_waiter_serial=0;self.ipc_waiter_index_ready=True
-        self.task_start_ns=time.time_ns()
+        self.task_start_ns=guest_time.time_ns()
         # The launcher creates the guest's first audit session. This is guest
         # configuration, not the host's session. AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS (0x10, bsm/audit.h) is true: this session has a WindowServer. LaunchServices NormalizeLSSessionID (0x185c0ce4c)
         # uses the real session number only with that bit, and its page cache is keyed by it. No authentication or console flags are granted.
@@ -405,7 +406,7 @@ class IPCKernel(ThreadedMachVM):
                     raise ValueError('kqueue Mach-port wake delivery is not implemented; message remains queued')
     def _expire(self):
         self.timers.expire()
-        now=time.monotonic_ns()
+        now=guest_time.monotonic_ns()
         self._ensure_waiter_index()
         for _,waiters in sorted(self.ipc_waiter_states.items()):
             for waiter in list(waiters):
@@ -568,7 +569,7 @@ class IPCKernel(ThreadedMachVM):
                 status,message,size,actual=self._take(name,capacity,options,receive_aux)
                 return self._copyout(data,actual,options,status,message,capacity,receive_aux)
             if options&0x100 and timeout==0:return RCV_TIMED_OUT
-            deadline=time.monotonic_ns()+timeout*1000000 if options&0x100 else None
+            deadline=guest_time.monotonic_ns()+timeout*1000000 if options&0x100 else None
             waiter=dict(thread=self.current,buffer=data,capacity=capacity,options=options,deadline=deadline,aux=receive_aux)
             state['waiters'].append(waiter)
             def expired(thread):
@@ -1021,7 +1022,7 @@ class IPCKernel(ThreadedMachVM):
             event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args]);self.record(event)
             if args[1]&0xffffffff or args[2]&0xffffffff!=1 or args[3]&0xffffffff!=1:raise ValueError(f'__semwait_signal form {[hex(v) for v in args[:4]]} is not implemented')
             self.active_event=event
-            self.block(pc,dict(on='semwait_signal'),time.monotonic_ns()+args[4]*1000000000+(args[5]&0xffffffff),lambda thread:self.wake(thread,60,True))
+            self.block(pc,dict(on='semwait_signal'),guest_time.monotonic_ns()+args[4]*1000000000+(args[5]&0xffffffff),lambda thread:self.wake(thread,60,True))
             return
         self._expire()
         if number==336:
@@ -1188,7 +1189,7 @@ class IPCKernel(ThreadedMachVM):
             if poll_input(self):return
             waits=[t.deadline for t in self.threads.values() if t.state=='blocked' and t.deadline is not None]
             deadlines=[*waits,*([self.timers.next_deadline()] if self.timers.next_deadline() is not None else [])]
-            now=time.monotonic_ns()
+            now=guest_time.monotonic_ns()
             if self.idle_budget_end is not None and now>self.idle_budget_end:raise ValueError('Run time budget ended while every thread was idle, waiting for input')
             remaining=(min(deadlines)-now)/1e9 if deadlines else .1
             if remaining>0:
@@ -1196,16 +1197,16 @@ class IPCKernel(ThreadedMachVM):
                 # expired only once its actual deadline has arrived below.
                 wait_for_input(self,min(.1,remaining))
                 if poll_input(self):return
-                if not deadlines or time.monotonic_ns()<min(deadlines):return
+                if not deadlines or guest_time.monotonic_ns()<min(deadlines):return
         timer=self.timers.next_deadline()
         if timer is None:return super().expire_earliest_deadline()
         waits=[t.deadline for t in self.threads.values() if t.state=='blocked' and t.deadline is not None]
         if waits and min(waits)<timer:return super().expire_earliest_deadline()
         # A real kernel just sleeps, however far away the timer is, so an idle app stays alive. Only this run's own time budget ends the wait.
-        now=time.monotonic_ns();remaining=timer-now;budget=self.idle_budget_end
+        now=guest_time.monotonic_ns();remaining=timer-now;budget=self.idle_budget_end
         if budget is not None and min(timer,now+60_000_000_000)>budget:
             raise ValueError(f'Run time budget ended while every thread was idle; the next timer was {remaining/1e9:.1f} s away')
-        if remaining>0:time.sleep(min(remaining,60_000_000_000)/1e9)
+        if remaining>0:guest_time.sleep(min(remaining,60_000_000_000)/1e9)
         self.timers.expire()
     def remove_port(self,name,port):
         # Match _port()'s normalization when a receive-only name is destroyed

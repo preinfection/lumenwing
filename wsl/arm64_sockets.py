@@ -4,6 +4,7 @@ without which its system domain never leaves bootstrap mode, so logd and notifyd
 A socket's path is a file of the guest's view: bound in the writable home, found by any task through its own view. No network family exists here
 (EAFNOSUPPORT, as before). What is not handled stops by name. Constants and layouts: xnu sys/socket.h, sys/un.h, netinet, from memory, except where
 a real caller is named."""
+import guest_clock as guest_time
 from arm64_host_wait import select_fds as _macrun_host_select
 import errno,os,select,socket,struct,time
 
@@ -61,11 +62,11 @@ def wait(kernel,pc,event,fd,entry,attempt,writing=False):
     if got is not None:return kernel.bsd_return(pc,event,*got)
     if entry['nonblock']:return kernel.bsd_return(pc,event,0,35)
     def poll(thread):
-        got=once();now=time.monotonic_ns()
+        got=once();now=guest_time.monotonic_ns()
         if got is not None:return kernel.wake(thread,got[1] or got[0],bool(got[1]))
         if kernel.idle_budget_end is not None and now>kernel.idle_budget_end:raise ValueError('Run time budget ended while waiting on a socket')
         thread.deadline=now+10_000_000
-    kernel.active_event=event;kernel.block(pc,dict(on='socket',fd=fd),time.monotonic_ns()+10_000_000,poll)
+    kernel.active_event=event;kernel.block(pc,dict(on='socket',fd=fd),guest_time.monotonic_ns()+10_000_000,poll)
 
 
 def vectors(kernel,pointer,count):
@@ -259,7 +260,7 @@ def poll(kernel):
     """Fire the READ/WRITE knotes whose descriptor became ready. At most once a millisecond while threads run."""
     queue=kernel.__dict__.get('kqueue')
     if queue is None or not queue.__dict__.get('file_notes'):return
-    now=time.monotonic()
+    now=guest_time.monotonic()
     if now<kernel.__dict__.get('file_notes_next',0):return
     kernel.file_notes_next=now+.001;found=False
     for owner in [queue,*queue.workloops.values()]:

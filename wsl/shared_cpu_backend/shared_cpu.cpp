@@ -1,5 +1,6 @@
 #include "shared_selector.hpp"
 #include "shared_cpu.hpp"
+#include "guest_clock.hpp"
 #include "file_atomic_guard.hpp"
 #include "shared_arm64_isa.hpp"
 #include <algorithm>
@@ -54,7 +55,7 @@ struct Mapping {
     const std::byte* bytes() const { return shared_bytes ? shared_bytes : data ? data->data() : code->bytes.data(); }
     std::byte* mutable_bytes() const {return shared_bytes ? shared_bytes : data ? data->data() : nullptr;}
 };
-struct Context { std::vector<DyldMetadata> metadata;std::vector<std::uint64_t> metadata_hits; bool native_clock{},clock_resume_pending{};std::uint64_t clock_deadline{},clock_poll_ns{1000000}; ContextId id{};std::bitset<8> validated_banks;std::uint64_t next_region{1};bool keys_off{},cache_affinity{};unsigned code_domain{};CpuState state;std::map<std::uint64_t,Mapping> pages;std::set<std::uint64_t> executable_pages;std::vector<CodeHookRange> hook_ranges;std::vector<CodeHookRange> observer_ranges;std::set<std::uint64_t> step_pcs;
+struct Context { std::uint64_t mutable_block{};std::uint32_t mutable_images{};std::vector<DyldMetadata> metadata;std::vector<std::uint64_t> metadata_hits; bool native_clock{},clock_resume_pending{};std::uint64_t clock_deadline{},clock_poll_ns{1000000}; ContextId id{};std::bitset<8> validated_banks;std::uint64_t next_region{1};bool keys_off{},cache_affinity{};unsigned code_domain{};CpuState state;std::map<std::uint64_t,Mapping> pages;std::set<std::uint64_t> executable_pages;std::vector<CodeHookRange> hook_ranges;std::vector<CodeHookRange> observer_ranges;std::set<std::uint64_t> step_pcs;
     // std::map nodes remain stable across insertion, protection and backing
     // changes. Cache only the node, never permissions or backing pointers.
     // Erasure clears all entries before any node is released. Absent pages
@@ -120,6 +121,7 @@ bool transfer(Context& c, std::uint64_t address, void* buffer, std::size_t bytes
 }
 }
 struct Runtime::Impl final : Dynarmic::A64::UserCallbacks {
+    GuestClock guest_clock;
     file_atomic::Owner file_fault_owner;
     mutable std::mutex mutex;
     std::unordered_map<ContextId,std::unique_ptr<Context>> contexts;
@@ -406,11 +408,11 @@ struct Runtime::Impl final : Dynarmic::A64::UserCallbacks {
             return;
         }
         // Same two machine-dependent clocks as the existing native helper.
-        // Return real host monotonic nanoseconds, never a synthetic time value.
+        // Return the run clock; explicit debugger pauses freeze it for all tasks.
         // The first/expired read goes to the unchanged host kernel/poll path.
         if(active && active->native_clock && !stepping && immediate==0x80U &&
                 (jit->GetRegister(16)==0xfffffffdULL || jit->GetRegister(16)==0xfffffffcULL)){
-            const auto now=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            const auto now=guest_clock.now();
             if(active->clock_deadline && now<active->clock_deadline){jit->SetRegister(0,now);return;}
             active->clock_resume_pending=true;
         }
@@ -433,6 +435,10 @@ struct Runtime::Impl final : Dynarmic::A64::UserCallbacks {
             case 2:{const auto platform=std::uint32_t(a);result=platform==7 || platform==8 || platform==9 || platform==12;break;}
             case 3:result=std::uint32_t(a)==0xffffffffU ? found->auxiliary>=a>>32 : std::uint32_t(found->value)==std::uint32_t(a) && found->value>>32>=a>>32;break;
             case 4:result=std::uint32_t(a)==std::uint32_t(b) && a>>32>=b>>32;break;
+            case 6:{
+                if(!active->mutable_block || a!=active->mutable_block || std::uint32_t(b)>=active->mutable_images)return false;
+                result=0;break;
+            }
             case 5:{
                 auto read=[&](std::uint64_t at,void* out,std::size_t bytes){at=data_address(at);return accessible(*active,at,bytes,false) && transfer(*active,at,out,bytes,false);};
                 if(!macrun_selector::lookup(read,found->value,a,result))return false;
@@ -461,7 +467,7 @@ struct Runtime::Impl final : Dynarmic::A64::UserCallbacks {
     void AddTicks(std::uint64_t ticks) override {remaining=ticks>=remaining ? 0 : remaining-ticks;}
     std::uint64_t GetTicksRemaining() override {return remaining;}
     std::uint64_t GetCNTPCT() override {
-        const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const auto ns=guest_clock.now();
         return std::uint64_t(ns/16); // 62.5 MHz, matching the advertised counter frequency.
     }
     void load_state(const CpuState& s) {
@@ -494,6 +500,7 @@ struct Runtime::Impl final : Dynarmic::A64::UserCallbacks {
 };
 Runtime::Runtime(std::size_t bytes):impl_(std::make_unique<Impl>(bytes)) {}
 Runtime::~Runtime()=default;
+void Runtime::attach_guest_clock(int fd){std::lock_guard lock(impl_->mutex);if(!impl_->contexts.empty())throw std::invalid_argument("Attach debugger clock before creating contexts");impl_->guest_clock.attach(fd);}
 ContextId Runtime::create_context() {
     std::lock_guard lock(impl_->mutex);auto id=next_id.load();
     do {if (id==std::numeric_limits<ContextId>::max()) throw std::overflow_error("Context IDs exhausted");}
@@ -737,12 +744,17 @@ void Runtime::set_cache_affinity(ContextId id,bool enabled) {
         if(!enabled)for(unsigned i=2;i<impl_->banks.size();++i)if(impl_->banks[i] && impl_->banks[i]->owner==id)impl_->banks[i]->owner=0;
     }
 }
+void Runtime::set_mutable_image_scope(ContextId id,std::uint64_t block,std::uint32_t images) {
+    std::lock_guard lock(impl_->mutex);auto& c=impl_->context(id);
+    if((!block)!=(!images) || block%8 || images>65536)throw std::invalid_argument("Invalid granted mutable-image scope");
+    c.mutable_block=block;c.mutable_images=images;
+}
 void Runtime::set_dyld_metadata(ContextId id,std::span<const DyldMetadata> records) {
     if(records.size()>32)throw std::invalid_argument("Pure dyld metadata table exceeds 32 entries");
     std::lock_guard lock(impl_->mutex);auto& c=impl_->context(id);std::set<std::uint64_t> seen;
     std::vector<DyldMetadata> checked(records.begin(),records.end());
     for(const auto& record:checked){
-        if(record.address%4 || record.kind>5 || !seen.insert(record.address).second)throw std::invalid_argument("Invalid dyld metadata address/kind");
+        if(record.address%4 || record.kind>6 || !seen.insert(record.address).second)throw std::invalid_argument("Invalid dyld metadata address/kind");
         if(record.enabled){
             std::size_t covering=0;bool exact=false;
             for(const auto& range:c.observer_ranges)if(range.begin>range.end || (range.begin<=record.address && record.address<=range.end)){++covering;exact|=range.begin==record.address && range.end==record.address;}
@@ -766,6 +778,7 @@ RunResult Runtime::run(ContextId id,std::uint64_t budget) {return execute(id,bud
 RunResult Runtime::step_instruction(ContextId id) {return execute(id,1,true);}
 RunResult Runtime::execute(ContextId id,std::uint64_t budget,bool stepping) {
     std::lock_guard lock(impl_->mutex);if (!budget || budget>1000000000ULL) throw std::invalid_argument("Invalid instruction budget");
+    if(impl_->guest_clock.paused())throw std::runtime_error("Guest execution is debugger-paused");
     auto& c=impl_->context(id);impl_->select_context_bank(c);impl_->refresh_dirty();impl_->select_code(c);impl_->active=&c;impl_->remaining=budget;impl_->stepping=stepping;
     impl_->reason.reset();impl_->detail=0;impl_->fault_address=0;impl_->fault_access=FaultAccess::none;impl_->fault_size=0;impl_->fault_value=0;++impl_->switches;
     impl_->jit->ClearHalt(impl_->bank->last_halt);
@@ -774,7 +787,7 @@ RunResult Runtime::execute(ContextId id,std::uint64_t budget,bool stepping) {
     // Start the next interval after the host serviced the preceding trap.
     // Transport/poll time must not consume the whole next guest interval.
     if(c.native_clock && c.clock_resume_pending){
-        const auto now=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        const auto now=impl_->guest_clock.now();
         c.clock_deadline=now+c.clock_poll_ns;c.clock_resume_pending=false;
     }
     try {impl_->bank->last_halt=stepping?impl_->jit->Step():impl_->jit->Run();c.state=impl_->save_state();

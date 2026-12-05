@@ -1,30 +1,51 @@
 {
-  "runtime_revision": 59,
-  "cpu_backend_revision": 59,
+  "runtime_revision": 63,
+  "cpu_backend_revision": 62,
   "qualified_interface_checks": 39,
   "selector_api_benchmark": {
     "calls": 8192,
     "bridge_nanoseconds": 8488414080,
     "compiled_nanoseconds": 59321005,
-    "actual_compiled_hits": 8323
+    "actual_compiled_hits": 8323,
+    "measured_revision": 59
   },
   "native_display_verified": false,
-  "remaining_observed_errors": [
-    "Writable shared-file guest-page tail beyond host EOF needs implementation",
-    "Write bounds in locationd"
-  ],
-  "last_boot_stopped_by_disk_reserve": true,
-  "experimental_mutable_scope": {
-    "patch": "../../experiments/checkpoints/mutable-image-scope-v60.patch",
-    "compiled": false,
-    "tested": false,
-    "activated": false,
-    "reason": "Separate compiler stopped by host memory reserve"
-  },
+  "remaining_observed_errors": [],
   "excludes": [
     "credentials and authentication tokens",
     "runtime state and original device backups",
     "Apple software and compiled binaries",
     "local conversation transcripts"
-  ]
+  ],
+  "debugger": {
+    "implemented": true,
+    "guest_clock_abi": 1,
+    "whole_system_pause": true,
+    "preserves_fault_pc": true,
+    "host_resource_guards_continue": true,
+    "retry_safe_handler_reload": true,
+    "display_verified": false,
+    "live_system_test": {
+      "passed": true,
+      "guest_processes": 12,
+      "cpu_contexts": 12,
+      "guest_clocks_frozen": true,
+      "host_guard_continued": true
+    }
+  },
+  "boot_status": "Native boot in progress; first frame unverified",
+  "display_path_fully_implemented": false,
+  "verified_fixes": [
+    "Mach-O writes larger than one 16 MiB transport packet",
+    "Writable shared-file tails within a 16 KiB guest page"
+  ],
+  "previous_checkpoint_boot_stopped_by_disk_reserve": true,
+  "mutable_image_scope": {
+    "compiled": true,
+    "native_caller_test_passed": true,
+    "opt_in": true,
+    "compiled_repeats": 8192,
+    "real_initial_permission_grants": 1,
+    "fixture_uses_synthetic_notification_scope": true
+  }
 }

@@ -5,6 +5,7 @@ KEVENT_FLAG_WORKQ (kevent_get_kqwq, kevent_internal, kevent_register) and the EV
 (filt_userattach / filt_usertouch). Anything else, including delivering an active knote to a kevent
 workqueue thread, other filters and file-descriptor kqueues, stops by name with the decoded change.
 """
+import guest_clock as guest_time
 import struct
 import time
 
@@ -45,7 +46,7 @@ FILTERS = {-1: 'READ', -2: 'WRITE', -3: 'AIO', -4: 'VNODE', -5: 'PROC', -6: 'SIG
 
 
 def now_ns():
-    return time.monotonic_ns()
+    return guest_time.monotonic_ns()
 
 
 def guest_memory_fault(error):
@@ -419,9 +420,9 @@ class KQueue:
         if units & (units - 1): return EINVAL, 0, 0
         if data < 0: return ERANGE, 0, 0
         scale = {NOTE_SECONDS: 1000000000, NOTE_USECONDS: 1000, NOTE_NSECONDS: 1, NOTE_MACHTIME: 1, 0: 1000000}[units]
-        now = time.monotonic_ns()
+        now = guest_time.monotonic_ns()
         if fflags & NOTE_ABSOLUTE:  # calendar epoch, unless NOTE_MACHTIME says mach time; always one shot
-            return 0, data if units == NOTE_MACHTIME else now + data * scale - time.time_ns(), 0
+            return 0, data if units == NOTE_MACHTIME else now + data * scale - guest_time.time_ns(), 0
         return 0, now + data * scale, max(data * scale, 1)
 
     def timer_set(self, kn, kev):

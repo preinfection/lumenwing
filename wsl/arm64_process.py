@@ -9,6 +9,7 @@ remains untouched. Attach at kernel construction; use run_exec_chain at the host
 runner boundary. Primary contracts: xnu spawn_internal.h/kern_exec.c and Apple's
 Libnotify notify_ipc.defs/libnotify.c. See outputs/codex/HANDOFF.md.
 """
+import guest_clock as guest_time
 import contextvars,functools,gc,hashlib,json,os,signal,socket,struct,sys,time
 from dataclasses import dataclass
 
@@ -160,12 +161,12 @@ class ProcessSupport:
         got=attempt()
         if got is not None:return k.bsd_return(pc,event,got,0)
         def poll(thread):
-            got=attempt();now=time.monotonic_ns()
+            got=attempt();now=guest_time.monotonic_ns()
             if got is not None:return k.wake(thread,got,False)
             if k.idle_budget_end is not None and now>k.idle_budget_end:raise ValueError('Run time budget ended while waiting on a pipe')
             thread.deadline=now+self.WAIT_READ_NS
         k.active_event=event
-        k.block(pc,dict(on='pipe read',fd=args[0]&0xffffffff),time.monotonic_ns()+self.WAIT_READ_NS,poll)
+        k.block(pc,dict(on='pipe read',fd=args[0]&0xffffffff),guest_time.monotonic_ns()+self.WAIT_READ_NS,poll)
     def attach_world(self,kernel):
         from arm64_ipc import Right
         from arm64_task_link import TaskWorld
@@ -503,8 +504,8 @@ class ProcessSupport:
     def poll_children(self):
         kqueue=getattr(self.kernel,'kqueue',None)
         watched=self.__dict__.get('watched_tasks')
-        if watched and kqueue is not None and time.monotonic()>=self.__dict__.get('watch_tasks_at',0):
-            self.watch_tasks_at=time.monotonic()+.25
+        if watched and kqueue is not None and guest_time.monotonic()>=self.__dict__.get('watch_tasks_at',0):
+            self.watch_tasks_at=guest_time.monotonic()+.25
             for pid in list(watched):
                 if self.task_ended(pid):del watched[pid];kqueue.child_exited(pid,0)
         for pid,child in list(self.children.items()):
@@ -548,13 +549,13 @@ class ProcessSupport:
         done=self.reap(candidates,status)
         if done or options&1:return k.bsd_return(pc,event,done or 0,0) # WNOHANG returns 0 while no child has finished.
         def poll(thread):
-            done=self.reap(candidates,status);now=time.monotonic_ns()
+            done=self.reap(candidates,status);now=guest_time.monotonic_ns()
             if done:return k.wake(thread,done,False)
             budget=k.idle_budget_end
             if budget is not None and now>budget:raise ValueError(f'Run time budget ended while waiting for child {candidates}')
             thread.deadline=now+self.WAIT_POLL_NS
         k.active_event=event
-        k.block(pc,dict(on='wait4',pid=pid),time.monotonic_ns()+self.WAIT_POLL_NS,poll)
+        k.block(pc,dict(on='wait4',pid=pid),guest_time.monotonic_ns()+self.WAIT_POLL_NS,poll)
     def report_and_exit(self,exit_code,error=None,result=None):
         """The end of a forked child: its result goes to the parent, and the host process really exits with its exit code. It never returns to the caller of the parent's run."""
         result=result or {}
@@ -638,7 +639,7 @@ class ProcessSupport:
         """
         if not seconds or self.child_report is not None or not self.spawn_children or self.world is None:return
         if not 0<seconds<=86400:raise ValueError('Service host duration must be between 1 and 86400 seconds')
-        started=time.monotonic();deadline=started+seconds
+        started=guest_time.monotonic();deadline=started+seconds
         folder=os.environ.get('LUMENWING_LIVE_DIR')
         result['serviceHost']=dict(guestExited=True,guestExitCode=result.get('exitCode'),limitSeconds=seconds)
         import arm64_runner
@@ -654,7 +655,7 @@ class ProcessSupport:
         try:
             if folder:
                 with open(os.path.join(folder,'guest-completed.json'),'w') as stream:json.dump(result['serviceHost'],stream)
-            while self.world.links and time.monotonic()<deadline:
+            while self.world.links and guest_time.monotonic()<deadline:
                 runner=arm64_runner.Runner.active
                 request=getattr(runner,'stop_request',None)
                 if request is not None:raise request
@@ -669,7 +670,7 @@ class ProcessSupport:
                     os.unlink(os.path.join(folder,'state-dump-request'))
                     import arm64_state_dump;arm64_state_dump.dump(self.kernel,folder)
                 time.sleep(.005)
-            result['serviceHost']['elapsedSeconds']=round(time.monotonic()-started,3)
+            result['serviceHost']['elapsedSeconds']=round(guest_time.monotonic()-started,3)
             self.poll_children()
             result['serviceHost']['children']=[dict(pid=p,waitStatus=c.get('status')) for p,c in self.children.items()]
         finally:

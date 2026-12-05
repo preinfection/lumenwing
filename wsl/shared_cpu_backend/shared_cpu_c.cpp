@@ -39,6 +39,8 @@ mr_cpu_state encode(const CpuState& s) {
 }
 }
 extern "C" {
+uint32_t mr_cpu_mutable_image_abi(void) {return 1;}
+int mr_cpu_mutable_image_scope(uint64_t r,uint64_t c,uint64_t block,uint32_t images) {return checked([&]{lookup(r)->set_mutable_image_scope(c,block,images);});}
 uint32_t mr_cpu_selector_abi(void) {return 1;}
 uint32_t mr_cpu_abi_version() {return MR_CPU_ABI_VERSION;}
 size_t mr_cpu_state_size() {return sizeof(mr_cpu_state);}
@@ -76,12 +78,14 @@ int mr_cpu_cache_affinity(uint64_t r,uint64_t c,uint32_t enabled) {return checke
 int mr_cpu_dyld_metadata(uint64_t r,uint64_t c,const uint64_t* words,size_t count) {return checked([&]{
     if(count>32)throw std::invalid_argument("Pure dyld metadata table exceeds 32 entries");if(count)pointer(words);
     std::vector<DyldMetadata> records;records.reserve(count);
-    for(size_t i=0;i<count;++i){const auto* a=words+6*i;if(a[3]>UINT32_MAX || a[4]>5 || a[5]>1)throw std::invalid_argument("Invalid dyld metadata record");records.push_back({a[0],a[1],a[2],uint32_t(a[3]),uint32_t(a[4]),bool(a[5])});}
+    for(size_t i=0;i<count;++i){const auto* a=words+6*i;if(a[3]>UINT32_MAX || a[4]>6 || a[5]>1)throw std::invalid_argument("Invalid dyld metadata record");records.push_back({a[0],a[1],a[2],uint32_t(a[3]),uint32_t(a[4]),bool(a[5])});}
     lookup(r)->set_dyld_metadata(c,records);
 });}
 int mr_cpu_dyld_metadata_counts(uint64_t r,uint64_t c,uint64_t* output,size_t capacity,size_t* needed) {return checked([&]{
     pointer(needed);auto values=lookup(r)->dyld_metadata_counts(c);*needed=values.size();if(capacity<values.size())throw std::invalid_argument("Metadata count output capacity too small");if(!values.empty()){pointer(output);std::copy(values.begin(),values.end(),output);}
 });}
+uint32_t mr_cpu_guest_clock_abi(void){return 1;}
+int mr_cpu_guest_clock(uint64_t r,int fd){return checked([&]{lookup(r)->attach_guest_clock(fd);});}
 int mr_cpu_native_clock(uint64_t r,uint64_t c,uint32_t enabled,uint64_t poll_ns) {return checked([&]{if(enabled>1)throw std::invalid_argument("Invalid native clock flag");lookup(r)->set_native_clock(c,enabled,poll_ns);});}
 int mr_cpu_stats(uint64_t r,mr_cpu_statistics* output) {return checked([&]{pointer(output);auto s=lookup(r)->statistics();*output={s.contexts,s.context_switches,s.code_reads,s.invalidated_pages,s.live_code_pages,s.jit_instances};});}
 }

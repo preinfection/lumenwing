@@ -5,6 +5,7 @@ general Objective-C/Swift, threads and frameworks are not implemented.
 Unicorn is isolated under /root/macrun-tools/arm64-deps. Unsupported operations
 fail explicitly. This backend is never selected automatically by macrun.
 """
+import guest_clock as guest_time
 import argparse, contextlib, importlib.util, json, os, struct, sys, time
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
@@ -488,13 +489,13 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             if (hasattr(kernel,'slice_started')
                     and not getattr(kernel.current,'suspend_count',0)
                     and (not getattr(kernel,'deadline_preempt',False)
-                         or time.monotonic_ns()<getattr(kernel,'deadline_checked_at',0))
-                    and time.monotonic_ns()-kernel.slice_started<kernel.SLICE_NS
+                         or guest_time.monotonic_ns()<getattr(kernel,'deadline_checked_at',0))
+                    and guest_time.monotonic_ns()-kernel.slice_started<kernel.SLICE_NS
                     and (not any(os.environ.get(name) for name in
                                 ('LUMENWING_INPUT_DIR','LUMENWING_NATIVE_CAPTURE_REQUEST','LUMENWING_LIVE_DIR'))
                          or (os.environ.get('LUMENWING_CLOCK_FAST')=='1'
                              and os.environ.get('LUMENWING_NATIVE_CLOCK')!='1'
-                             and time.monotonic_ns()<getattr(kernel,'clock_poll_deadline',0)))):
+                             and guest_time.monotonic_ns()<getattr(kernel,'clock_poll_deadline',0)))):
                 kernel.time_trap(number,address,poll=False);return
             defer(sliced(lambda:kernel.time_trap(number,address)),retry_safe=True);return
         if number==1:
@@ -622,7 +623,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
     replacing_image=False
     try:
         if native_runtime:
-            kernel.idle_budget_end=time.monotonic_ns()+timeout_us*1000
+            kernel.idle_budget_end=guest_time.monotonic_ns()+timeout_us*1000
         if native_runtime and os.environ.get('LUMENWING_SIM_HELPERS_DURING_BOOT')=='1':
             from arm64_simulator_helper_startup import configure
             configure(kernel.__dict__.get('process_support'),guest_environment)
@@ -745,6 +746,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
                 result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
                 if hasattr(bridge,'tcg_dyld_counts'): result['tcgDyldCalls']=bridge.tcg_dyld_counts()
                 if hasattr(bridge,'native_selector_counts'): result['nativeSelector']=bridge.native_selector_counts()
+                if hasattr(bridge,'native_mutable_counts'): result['nativeMutableImages']=bridge.native_mutable_counts()
                 if os.environ.get('LUMENWING_DUMP_BRIDGE_CALLS'):
                     import json as _json
                     with open(os.environ['LUMENWING_DUMP_BRIDGE_CALLS'],'w') as _out:_json.dump({hex(k):v for k,v in bridge.calls.items()},_out)

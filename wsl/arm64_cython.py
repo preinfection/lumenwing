@@ -21,6 +21,7 @@ class _CompiledFinder:
 
 
 def activate():
+    if os.environ.get('LUMENWING_DEBUGGER')=='1':return False # Timers must use this run's shared clock.
     folder = os.environ.get('LUMENWING_CYTHON_DIR')
     if not folder or any(isinstance(f, _CompiledFinder) for f in sys.meta_path): return False
     try: manifest = json.load(open(os.path.join(folder, 'manifest.json')))

@@ -74,8 +74,10 @@ public:
     void set_code_domain(ContextId id,unsigned domain);
     // Optional per-VM affinity within six LRU slots; all VM/code guards remain.
     void set_cache_affinity(ContextId id,bool enabled);
+    void set_mutable_image_scope(ContextId id,std::uint64_t block,std::uint32_t images);
     void set_dyld_metadata(ContextId id,std::span<const DyldMetadata> records);
     std::vector<std::uint64_t> dyld_metadata_counts(ContextId id) const;
+    void attach_guest_clock(int fd);
     void set_native_clock(ContextId id,bool enabled,std::uint64_t poll_ns);
     void write_data(ContextId id, std::uint64_t address, std::span<const std::byte> bytes);
     void read_data(ContextId id, std::uint64_t address, std::span<std::byte> bytes) const;

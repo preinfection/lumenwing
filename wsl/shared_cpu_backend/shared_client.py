@@ -10,13 +10,13 @@ def _after_fork():
 os.register_at_fork(after_in_child=_after_fork)
 
 class SharedClient:
-    def __init__(self,directory,timeout=10):
+    def __init__(self,directory,timeout=10,debugger=False):
         directory=Path(directory);self.owner_pid=os.getpid();self.socket=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);self.socket.settimeout(timeout);self.lock=threading.Lock()
         try:
             self.socket.connect(str(directory/'cpu.sock'))
             pid,uid,gid=struct.unpack('3i',self.socket.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
             if uid!=os.getuid():raise RuntimeError('CPU worker UID mismatch')
-            result=self.call({'token':(directory/'token').read_text().strip()})
+            result=self.call(dict(token=(directory/'token').read_text().strip(),**({'role':'debugger'} if debugger else {})))
             if result.get('abi')!=ABI_VERSION or result.get('peer_pid')!=os.getpid():raise RuntimeError('CPU worker handshake mismatch')
             self.combined_execution=result.get('combined_execution',False)
             if type(self.combined_execution) is not bool:raise RuntimeError('Invalid combined execution capability')
@@ -28,29 +28,49 @@ class SharedClient:
             if type(self.native_dyld_metadata) is not bool:raise RuntimeError('Invalid compiled dyld metadata capability')
             self.native_selector=result.get('native_selector',False)
             if type(self.native_selector) is not bool:raise RuntimeError('Invalid native selector capability')
+            self.native_mutable_image=result.get('native_mutable_image',False)
+            if type(self.native_mutable_image) is not bool:raise RuntimeError('Invalid mutable-image capability')
+            from guest_clock import ClockReader
+            descriptor=result.get('debugger_clock')
+            self.debug_clock=ClockReader(descriptor) if descriptor else None
+            if descriptor is not None and descriptor['pid']!=pid:raise RuntimeError('Clock owner differs from authenticated worker')
             self.worker_pid=pid
             _clients.add(self)
         except BaseException:self.socket.close();raise
-    def close(self):self.socket.close()
+    def close(self):
+        self.socket.close()
+        if getattr(self,'debug_clock',None) is not None:self.debug_clock.close();self.debug_clock=None
     def call(self,request,fd=None):
         if os.getpid()!=self.owner_pid:raise RuntimeError('A forked CPU client must reconnect and clone its private context')
         packet=json.dumps(request,separators=(',',':'),allow_nan=False).encode()
         if len(packet)>65536:raise ValueError('Request packet too large')
-        with self.lock:
-            sent=self.socket.send(packet) if fd is None else self.socket.sendmsg([packet],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))])
-            if sent!=len(packet):raise RuntimeError('Incomplete CPU request')
-            packet,ancillary,flags,_=self.socket.recvmsg(65536)
-            if not packet or flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC):raise RuntimeError('CPU worker disconnected or malformed response')
-            response=json.loads(packet)
-            if type(response) is not dict or type(response.get('ok')) is not bool:raise RuntimeError('Invalid CPU response')
-            if not response['ok']:raise RuntimeError(response.get('error','CPU worker rejected request'))
-            return response['value']
+        while True:
+            with self.lock:
+                sent=self.socket.send(packet) if fd is None else self.socket.sendmsg([packet],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))])
+                if sent!=len(packet):raise RuntimeError('Incomplete CPU request')
+                reply_packet,ancillary,flags,_=self.socket.recvmsg(65536)
+                if not reply_packet or flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC):raise RuntimeError('CPU worker disconnected or malformed response')
+                response=json.loads(reply_packet)
+                if type(response) is not dict or type(response.get('ok')) is not bool:raise RuntimeError('Invalid CPU response')
+                if response['ok']:return response['value']
+                if response.get('paused') is not True or response.get('not_executed') is not True:raise RuntimeError(response.get('error','CPU worker rejected request'))
+            # Only a worker-confirmed unexecuted operation may be resent.
+            # Release the socket lock while parked; inspections remain usable.
+            if response.get('holder')==self.owner_pid and request.get('op') in ('run','step','run_state','step_state'):
+                raise RuntimeError('Repair attempted guest execution before the paused handler completed')
+            clock=getattr(self,'debug_clock',None)
+            if clock is None:raise RuntimeError('Worker paused without a negotiated clock')
+            clock.wait()
     def op(self,op,context=None,**kwargs):return self.call(dict(op=op,**({'context':context} if context is not None else {}),**kwargs))
     def execute_state(self,context,state,budget=100000,*,single_step=False):
         context=unsigned(context)
         if type(single_step) is not bool:raise ValueError('Expected single-step boolean')
         budget=unsigned(budget)
         if not 1<=budget<=1000000:raise ValueError('Worker execution slice exceeded')
+        generation=getattr(self,'debug_resume_generation',None)
+        if generation is not None:
+            self.op('debug_resume',generation=generation)
+            self.debug_resume_generation=None
         if self.combined_execution:
             return self.op('step_state' if single_step else 'run_state',context,state=state,**({} if single_step else {'budget':budget}))
         # An older authenticated worker keeps its existing checked operations.

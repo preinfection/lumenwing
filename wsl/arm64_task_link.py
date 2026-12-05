@@ -9,6 +9,7 @@ Not carried yet, and what happens: a voucher is dropped (the receiver sees none,
 bounded non-executable shared entries use live memfd pages and SCM_RIGHTS. Other kernel objects stop by name. A moved receive right with waiters or a port set stops by name. A full remote queue
 does not hold the sender back. Notifications addressed to a port in another task are dropped.
 """
+import guest_clock as guest_time
 from arm64_host_wait import select_fds as _macrun_host_select
 import array,json,os,pickle,select,socket,struct,time
 from arm64_ipc import Message,Right
@@ -21,7 +22,7 @@ def _session_wire(link, action, key, message, size=0, pending=0):
     target = os.environ.get('LUMENWING_SESSION_WIRE_JOURNAL')
     if not target:
         return
-    row = dict(at=time.time(), monotonic_ns=time.monotonic_ns(), pid=os.getpid(),
+    row = dict(at=time.time(), monotonic_ns=guest_time.monotonic_ns(), pid=os.getpid(),
                image=os.path.basename(str(getattr(link.kernel, 'main_path', '') or '')),
                peer=link.label, socket_fd=link.sock.fileno(), action=action,
                message=message, target=key, bytes=size, pending=pending)
@@ -83,10 +84,10 @@ class Link:
     SEND_WAIT=1.0
     def flush(self,wait=0):
         """Write what is queued, in order. Descriptor rights accompany the first byte of their message once, even after a partial write. True when nothing is left."""
-        end=time.monotonic()+wait
+        end=guest_time.monotonic()+wait
         while self.outbox and not self.closed:
             # Keep draining a peer that is also sending.
-            readable,writable,_=_macrun_host_select([self.sock],[self.sock],[],max(0,min(end-time.monotonic(),wait)))
+            readable,writable,_=_macrun_host_select([self.sock],[self.sock],[],max(0,min(end-guest_time.monotonic(),wait)))
             if readable and not self.fill():break
             if writable:
                 frame=self.outbox[0]
@@ -105,7 +106,7 @@ class Link:
                             _session_wire(self, 'written', *tracked, count, len(self.outbox) - 1)
                         del self.outbox[0]
                     continue
-            if time.monotonic()>=end:break
+            if guest_time.monotonic()>=end:break
         if self.closed:
             for _,fds in self.outbox:
                 for fd in fds:os.close(fd)
@@ -532,7 +533,7 @@ class TaskWorld:
                 from arm64_window_input import poll_input
                 if poll_input(k):return
             elif os.environ.get('LUMENWING_CHILD_WATCH') and hasattr(k,'poll_child_watch'):k.poll_child_watch()
-            now=time.monotonic_ns();waits=[t.deadline for t in k.threads.values() if t.state=='blocked' and t.deadline is not None]
+            now=guest_time.monotonic_ns();waits=[t.deadline for t in k.threads.values() if t.state=='blocked' and t.deadline is not None]
             timer=k.timers.next_deadline()
             if timer is not None:waits.append(timer)
             soonest=min(waits) if waits else None

@@ -16,6 +16,7 @@ Kernel behaviour follows Darling's copies of Apple's sources: libpthread kern/ke
 (bsdthread_register, bsdthread_create, bsdthread_terminate), xnu bsd/kern/sys_ulock.c (ulock_wait2,
 ulock_wake) and osfmk/kern/sync_sema.c (semaphore traps). Anything else stops by name.
 """
+import guest_clock as guest_time
 import collections, os, struct, time
 from unicorn import arm64_const as regs
 from arm64_mach import MachVM
@@ -192,12 +193,12 @@ class ThreadedMachVM(MachVM):
 
     def flush_stderr(self, force=False):
         """The guest's real stderr, kept current in <live folder>/stderr.txt. It was only written at the run's end, and real Xcode's own report of an uncaught exception goes there (r71). Here, not in arm64_live, because arm64_live is not reloaded in a live run. Read only on the guest."""
-        now = time.monotonic()
+        now = guest_time.monotonic()
         if not force and now - self.__dict__.get('stderr_at', 0) < 2: return  # checked first: this runs after every kernel call
         self.stderr_at = now
         folder = os.environ.get('LUMENWING_LIVE_DIR')
         if folder and os.environ.get('LUMENWING_THREAD_CPU') == '1':  # per-guest-thread host time, sampled every 2 s
-            stamp = time.monotonic_ns(); current = self.__dict__.get('current')
+            stamp = guest_time.monotonic_ns(); current = self.__dict__.get('current')
             totals = {t.ident: getattr(t, 'cpu_ns', 0) + (stamp - getattr(self, 'slice_started', stamp) if t is current else 0) for t in self.threads.values()}
             with open(os.path.join(folder, 'threads-cpu.jsonl'), 'a') as stream: stream.write(__import__('json').dumps(dict(at=stamp, pid=os.getpid(), cpu=totals, kinds={t.ident: t.kind for t in self.threads.values()}, syscalls=self.__dict__.get('syscall_profile'))) + '\n')
         streams = self.__dict__.get('captured_streams')
@@ -212,7 +213,7 @@ class ThreadedMachVM(MachVM):
         if getattr(self.current, 'suspend_count', 0):
             self.switch()
             return
-        now = time.monotonic_ns()
+        now = guest_time.monotonic_ns()
         if getattr(self,'deadline_preempt',False) and now>=getattr(self,'deadline_checked_at',0):
             self.deadline_checked_at=now+1_000_000
             awakened=self.expire_due(now)
@@ -258,7 +259,7 @@ class ThreadedMachVM(MachVM):
             chosen.blocked_event = None
             event['resumedWith'] = self.machine.reg_read(regs.UC_ARM64_REG_X0)
             if event.get('kind') == 'bsd': event['failed'] = bool(self.machine.reg_read(regs.UC_ARM64_REG_NZCV) & CARRY)
-        now_ns = time.monotonic_ns()
+        now_ns = guest_time.monotonic_ns()
         previous.cpu_ns = getattr(previous, 'cpu_ns', 0) + now_ns - getattr(self, 'slice_started', now_ns)  # host time while it was current
         chosen.state = 'running'; self.current = chosen; self.switches += 1; self.slice_started = now_ns
         self.record(dict(kind='thread', action='run', thread=chosen.ident, previous=previous.ident))
@@ -270,8 +271,8 @@ class ThreadedMachVM(MachVM):
             raise ValueError('Every guest thread is blocked and none has a timeout; no wakeup was synthesized: ' +
                              repr([t.describe() for t in self.threads.values() if t.state != 'exited']))
         thread = min(timed, key=lambda t: (t.deadline, t.ident))
-        remaining = thread.deadline - time.monotonic_ns()
-        if remaining > 0: time.sleep(remaining / 1e9)
+        remaining = thread.deadline - guest_time.monotonic_ns()
+        if remaining > 0: guest_time.sleep(remaining / 1e9)
         thread.on_timeout(thread)
 
     def block(self, pc, wait, deadline=None, on_timeout=None):
@@ -888,7 +889,7 @@ class ThreadedMachVM(MachVM):
         if opcode == UL_UNFAIR_LOCK: ull['owner'] = owner
         thread = self.current; ull['waiters'].append(thread); ull['nwaiters'] += 1
         thread.wake_flags = flags
-        deadline = time.monotonic_ns() + timeout_ns if timeout_ns else None
+        deadline = guest_time.monotonic_ns() + timeout_ns if timeout_ns else None
 
         def expired(waiter, address=address):
             self.ulocks[address]['waiters'].remove(waiter)
@@ -980,7 +981,7 @@ class ThreadedMachVM(MachVM):
             seconds, nanoseconds = timeout
             if nanoseconds >= 1000000000: return self.mach_return(pc, event, KERN_INVALID_VALUE)
             if not seconds and not nanoseconds: noblock = True
-            else: deadline = time.monotonic_ns() + seconds * 1000000000 + nanoseconds
+            else: deadline = guest_time.monotonic_ns() + seconds * 1000000000 + nanoseconds
         port, kr = self.semaphore_port(name)
         if kr: return self.mach_return(pc, event, kr)
         signal = None

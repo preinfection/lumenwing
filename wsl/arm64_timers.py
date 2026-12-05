@@ -1,4 +1,5 @@
 """Mach kernel timers reached by CFRunLoop, per XNU kern/mk_timer.c."""
+import guest_clock as guest_time
 import json,os,struct,time
 def _record_boot_timer(kernel, action, note, queue, now):
     target = os.environ.get('LUMENWING_BOOT_TIMERS')
@@ -39,7 +40,7 @@ class Timers:
             from arm64_bootstrap_grace import BootstrapGrace
             self.bootstrap_grace=BootstrapGrace(self)
         self.bootstrap_grace.tick()
-        now=time.monotonic_ns();k=self.kernel
+        now=guest_time.monotonic_ns();k=self.kernel
         for name,deadline in list(self.armed.items()):
             if deadline>now:continue
             del self.armed[name]
@@ -70,14 +71,14 @@ class Timers:
             self.bootstrap_grace=BootstrapGrace(self)
         self.bootstrap_grace.prepare(queue,kn)
         self.knotes[kn]=queue
-        _record_boot_timer(self.kernel, 'arm', kn, queue, time.monotonic_ns())
+        _record_boot_timer(self.kernel, 'arm', kn, queue, guest_time.monotonic_ns())
         if self.bootstrap_grace.seconds and kn.ident==0xffffffffffffff00 and kn.filter==-7 and not kn.period:
             self.bootstrap_grace.next_scan=0
             self.bootstrap_grace.tick()
     def knote_cancel(self,kn):
         queue = self.knotes.pop(kn, None)
         if queue is not None:
-            _record_boot_timer(self.kernel, 'cancel', kn, queue, time.monotonic_ns())
+            _record_boot_timer(self.kernel, 'cancel', kn, queue, guest_time.monotonic_ns())
     def next_deadline(self):
         if hasattr(self,'bootstrap_grace'):self.bootstrap_grace.tick()
         return min([*self.armed.values(),*(kn.deadline for kn in self.knotes)],default=None)

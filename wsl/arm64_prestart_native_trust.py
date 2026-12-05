@@ -21,7 +21,8 @@ def maybe_prestart(launchd,name):
     if device!=canonical or not Path(expected).is_absolute():raise ValueError('Native trust startup binding is incomplete')
     from arm64_boot_client_identity import validate_boot_client
     validate_boot_client(launchd.kernel.main_path or '',shlex.split(os.environ.get('LUMENWING_GUEST_ARGS','')),device,expected_path=expected)
-    if os.environ.get('LUMENWING_LIVE_RELOAD')!='0' or os.environ.get('LUMENWING_ALLOW_STATE_QUERY')!='0':raise ValueError('Native trust startup requires immutable source and disabled executable queries')
+    from guest_debugger import allows_handler_reload
+    if (os.environ.get('LUMENWING_LIVE_RELOAD')!='0' and not allows_handler_reload(launchd.kernel)) or os.environ.get('LUMENWING_ALLOW_STATE_QUERY')!='0':raise ValueError('Native trust startup requires immutable source and disabled executable queries')
     folder=Path(os.environ.get('LUMENWING_LIVE_DIR',''));registry=Path(os.environ.get('LUMENWING_PROC_REGISTRY',''));live=getattr(launchd.kernel,'live_session',None)
     if live is None or live.owner_pid!=os.getpid() or Path(live.folder)!=folder or not folder.is_absolute() or not folder.is_dir() or folder.is_symlink():raise ValueError('Native trust startup live owner differs')
     if not registry.is_dir() or registry.is_symlink() or registry.resolve().parent!=folder.resolve().parent:raise ValueError('Native trust startup registry is outside this run')

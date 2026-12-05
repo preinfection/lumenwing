@@ -22,6 +22,8 @@ typedef struct {
 } mr_cpu_statistics;
 typedef struct {uint64_t begin, end;} mr_cpu_hook_range;
 typedef struct {uint64_t begin,end;uint32_t protection,reserved;} mr_cpu_memory_region;
+uint32_t mr_cpu_mutable_image_abi(void);
+int mr_cpu_mutable_image_scope(uint64_t runtime,uint64_t context,uint64_t block,uint32_t images);
 uint32_t mr_cpu_selector_abi(void);
 uint32_t mr_cpu_abi_version(void);
 size_t mr_cpu_state_size(void);
@@ -59,6 +61,8 @@ int mr_cpu_cache_affinity(uint64_t runtime,uint64_t context,uint32_t enabled);
 /* Six uint64 words per record: address,value,auxiliary,instruction,kind,enabled. */
 int mr_cpu_dyld_metadata(uint64_t runtime,uint64_t context,const uint64_t* records,size_t count);
 int mr_cpu_dyld_metadata_counts(uint64_t runtime,uint64_t context,uint64_t* output,size_t capacity,size_t* needed);
+uint32_t mr_cpu_guest_clock_abi(void);
+int mr_cpu_guest_clock(uint64_t runtime,int fd);
 int mr_cpu_native_clock(uint64_t runtime,uint64_t context,uint32_t enabled,uint64_t poll_ns);
 int mr_cpu_stats(uint64_t runtime, mr_cpu_statistics* result);
 #ifdef __cplusplus

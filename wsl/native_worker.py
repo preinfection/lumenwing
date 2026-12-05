@@ -3,9 +3,11 @@
 Code transfers copy bounded immutable pages; data can use size-sealed memfds.
 It is not the simulator adapter and does not open original device data.
 """
-import argparse,array,base64,ctypes,hmac,json,os,selectors,socket,stat,struct
+import argparse,array,base64,ctypes,hmac,json,os,selectors,socket,stat,struct,signal
 from pathlib import Path
 from native_cpu import NativeCpu,State,unsigned,ABI_VERSION
+
+from guest_debugger import Debugger,DebugPaused
 
 MAX_PACKET=65536
 MAX_CLIENTS=16
@@ -41,8 +43,10 @@ def decode_data(value):
     return data
 
 class Worker:
-    def __init__(self,library,profile='offline'):
+    def __init__(self,library,profile='offline',debugger=None):
         self.max_clients,self.max_pages,self.total_limit=PROFILES[profile];self.total_pages=0;self.cpu=NativeCpu(library)
+        self.debugger=debugger
+        if debugger is not None:self.cpu.attach_guest_clock(debugger.clock.fd)
         self.max_code_domains=2 if profile in ('simulator-fixture','simulator-original') else 1
         self.cache_affinity_capacity=6 if profile in ('simulator-fixture','simulator-original') else 0
     def check_pages(self,client,pages):
@@ -53,6 +57,27 @@ class Worker:
     def dispatch(self,client,request,fds=()):
         if type(request) is not dict:raise ValueError('Expected request object')
         op=request.get('op')
+        if type(op) is not str:raise ValueError('Expected operation name')
+        if op.startswith('debug_'):
+            if fds or self.debugger is None:raise ValueError('Debugger unavailable or unexpected descriptors')
+            d=self.debugger
+            if op=='debug_status' and set(request)=={'op'}:return d.status()
+            if op=='debug_pause' and set(request)=={'op','reason'}:
+                return d.pause(client['pid'] if client.get('role')!='debugger' else 0,request['reason'])
+            if op=='debug_resume' and set(request)<={'op','generation'}:
+                if client.get('role')!='debugger' and client['pid']!=d.holder:raise ValueError('Pause belongs to another client')
+                return d.resume(request.get('generation'))
+            if op=='debug_snapshot' and set(request)<={'op','cursor'}:
+                if client.get('role')!='debugger':raise ValueError('Debugger connection required')
+                cursor=unsigned(request.get('cursor',0));rows=[]
+                for peer in self.clients.values():
+                    for context in peer['contexts']:rows.append((peer['pid'],context))
+                return dict(status=d.status(),contexts=[dict(pid=pid,context=ctx,state=state_dict(self.cpu.get(ctx))) for pid,ctx in rows[cursor:cursor+8]],next=cursor+8 if cursor+8<len(rows) else None)
+            raise ValueError('Invalid debugger operation schema')
+        if op=='stats' and set(request)=={'op'} and not fds:return self.cpu.stats()
+        if client.get('role')=='debugger':raise ValueError('Debugger connection cannot mutate guest contexts')
+        if self.debugger is not None and not self.debugger.permitted(client,op):raise DebugPaused()
+
         if len(fds)!=(1 if op in ('map_shared','map_shared_memory','map_shared_file','map_private_file','host_write_fd','notify_backing','notify_file') else 0):raise ValueError('Unexpected shared memory descriptors')
         if op=='create':
             if len(client['contexts'])>=MAX_CONTEXTS:raise ValueError('Context quota exceeded')
@@ -101,6 +126,9 @@ class Worker:
                 except (ValueError,RuntimeError) as error:
                     raise RuntimeError(f'Memory batch operation {index}: {error}') from error
             return values
+        if op=='mutable_image_scope':
+            if set(request)!={'op','context','block','images'}:raise ValueError('Exact mutable-image scope schema required')
+            self.cpu.mutable_image_scope(context,request['block'],request['images']);return {}
         if op=='dyld_metadata':
             if set(request)!={'op','context','records'}:raise ValueError('Exact dyld metadata schema required')
             self.cpu.dyld_metadata(context,request['records']);return {}
@@ -182,7 +210,9 @@ class Worker:
         for context,pages in client['contexts'].items():self.cpu.destroy(context);self.total_pages-=pages
         client['contexts'].clear()
 
-def serve(directory,library,profile='offline'):
+def serve(directory,library,profile='offline',debugger_enabled=False):
+    def stopped(number,frame):raise SystemExit(128+number)
+    signal.signal(signal.SIGTERM,stopped)
     directory=Path(directory);info=directory.stat()
     if info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:raise ValueError('Worker directory must be owned mode 0700')
     tokenfile=directory/'token';info=tokenfile.lstat()
@@ -190,19 +220,24 @@ def serve(directory,library,profile='offline'):
     token=tokenfile.read_text().strip()
     if len(token)!=64:raise ValueError('Expected 256-bit token')
     endpoint=directory/'cpu.sock';listener=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
-    worker=Worker(library,profile);selector=selectors.DefaultSelector();clients={};bound=False
+    debugger=Debugger(directory) if debugger_enabled else None
+    worker=Worker(library,profile,debugger);selector=selectors.DefaultSelector();clients={};worker.clients=clients;bound=False
     def drop(conn):
         client=clients.pop(conn);selector.unregister(conn);conn.close();worker.release(client)
+        # A pause held by a guest that has gone can never be released by it.
+        # Resume rather than leave the whole guest system stopped for good.
+        if debugger is not None and debugger.clock.paused and debugger.holder==client['pid'] and client.get('role')!='debugger':
+            debugger.resume()
     try:
         listener.bind(str(endpoint));bound=True;os.chmod(endpoint,0o600);listener.listen(worker.max_clients);listener.setblocking(False);selector.register(listener,selectors.EVENT_READ)
         own_stat=Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()
-        (directory/'ready.json').write_text(json.dumps({'pid':os.getpid(),'start_ticks':int(own_stat[19]),'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'abi':ABI_VERSION,'socket':str(endpoint),'profile':profile,'code_domains':worker.max_code_domains,'cache_affinity_capacity':worker.cache_affinity_capacity,'shared_regular_files':True,'limits':dict(clients=worker.max_clients,per_client_pages=worker.max_pages,total_pages=worker.total_limit),'simulator_integrated':False}))
+        (directory/'ready.json').write_text(json.dumps({'pid':os.getpid(),'start_ticks':int(own_stat[19]),'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'abi':ABI_VERSION,'socket':str(endpoint),'profile':profile,'code_domains':worker.max_code_domains,'cache_affinity_capacity':worker.cache_affinity_capacity,'shared_regular_files':True,'limits':dict(clients=worker.max_clients,per_client_pages=worker.max_pages,total_pages=worker.total_limit),'simulator_integrated':False,'debugger_clock':debugger.clock.descriptor() if debugger else None}))
         while True:
             for key,events in selector.select(timeout=1):
                 conn=key.fileobj
                 if conn is listener:
                     conn,_=listener.accept();pid,uid,gid=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-                    if uid!=os.getuid() or len(clients)>=worker.max_clients:conn.close();continue
+                    if uid!=os.getuid() or len(clients)>=worker.max_clients+4:conn.close();continue
                     conn.setblocking(False);clients[conn]={'pid':pid,'authenticated':False,'contexts':{},'pending':None};selector.register(conn,selectors.EVENT_READ);continue
                 client=clients[conn]
                 try:
@@ -220,9 +255,16 @@ def serve(directory,library,profile='offline'):
                         request=json.loads(packet)
                         if not client['authenticated']:
                             if fds or type(request) is not dict or type(request.get('token')) is not str or not hmac.compare_digest(request['token'],token):drop(conn);continue
-                            client['authenticated']=True;response={'ok':True,'value':{'abi':ABI_VERSION,'peer_pid':client['pid'],'combined_execution':True,'memory_batch':True,'native_dyld_metadata':worker.cpu.native_dyld_metadata_available,'native_selector':worker.cpu.native_selector_available,'native_clock':worker.cpu.native_clock_available}}
+                            role=request.get('role','guest')
+                            if set(request)-{'token','role'} or role not in ('guest','debugger') or (role=='debugger' and debugger is None):drop(conn);continue
+                            if role=='guest' and sum(c.get('role')=='guest' for c in clients.values())>=worker.max_clients:drop(conn);continue
+                            if role=='debugger' and sum(c.get('role')=='debugger' for c in clients.values())>=4:drop(conn);continue
+                            client['role']=role
+                            if debugger and role=='guest':debugger.member(client['pid'])
+                            client['authenticated']=True;response={'ok':True,'value':{'abi':ABI_VERSION,'peer_pid':client['pid'],'combined_execution':True,'memory_batch':True,'native_dyld_metadata':worker.cpu.native_dyld_metadata_available,'native_selector':worker.cpu.native_selector_available,'native_mutable_image':worker.cpu.native_mutable_image_available,'native_clock':worker.cpu.native_clock_available,'debugger_clock':debugger.clock.descriptor() if debugger else None}}
                         else:
                             try:response={'ok':True,'value':worker.dispatch(client,request,fds)}
+                            except DebugPaused:response={'ok':False,'paused':True,'not_executed':True,'holder':debugger.holder}
                             except (ValueError,RuntimeError,TypeError,KeyError) as error:response={'ok':False,'error':str(error)}
                     finally:
                         for fd in fds:os.close(fd)
@@ -236,9 +278,10 @@ def serve(directory,library,profile='offline'):
                 except (OSError,ValueError,TypeError):
                     if conn in clients:drop(conn)
     finally:
+        if debugger is not None:debugger.close()
         for conn in list(clients):drop(conn)
         selector.close();listener.close();worker.cpu.close()
         if bound and endpoint.exists():endpoint.unlink() # Only this worker's newly-created socket.
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('--directory',required=True);parser.add_argument('--library',required=True);parser.add_argument('--profile',choices=PROFILES,default='offline');args=parser.parse_args();serve(args.directory,args.library,args.profile)
+    parser=argparse.ArgumentParser();parser.add_argument('--directory',required=True);parser.add_argument('--library',required=True);parser.add_argument('--profile',choices=PROFILES,default='offline');parser.add_argument('--debugger',action='store_true');args=parser.parse_args();serve(args.directory,args.library,args.profile,args.debugger)

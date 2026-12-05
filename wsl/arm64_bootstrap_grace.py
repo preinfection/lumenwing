@@ -1,4 +1,5 @@
 """Explicit, bounded CoreSimulator bootstrap grace. All native replies stay required."""
+import guest_clock as guest_time
 import json,math,os,time,uuid
 from pathlib import Path
 
@@ -20,7 +21,7 @@ class BootstrapGrace:
         if not self.seconds or self.applied:return
         kernel=self.timers.kernel
         if Path(kernel.main_path or '').name!='com.apple.CoreSimulator.CoreSimulatorService':return
-        now=time.monotonic_ns()
+        now=guest_time.monotonic_ns()
         if now<self.next_scan:return
         self.next_scan=now+100_000_000
         candidates=[note for note in self.timers.knotes if note.ident==IDENT and note.filter==-7 and not note.period and note.deadline>now]

@@ -222,6 +222,12 @@ class CacheBridge(HostBridge):
                 paths=self.alloc(struct.pack(f'<{len(images)}Q',*(self.image_path(i) for i in images)))
                 calls.append(Invocation(function,(len(images),headers,paths),label=f'{name} ({len(images)} images)'))
         return calls
+    def sync_native_mutable_scope(self):
+        update=getattr(self,'native_mutable_scope',None)
+        if update is None:return
+        scopes=self.__dict__.get('objc_mutable_batches',{})
+        active=next(((block,len(scope['images'])) for block,scope in reversed(scopes.items()) if scope['writable']), (0,0))
+        update(*active)
     def objc_mapped_call(self,images):
         from arm64_callbacks import Invocation
         if self.objc_mapped is None or not images: return None
@@ -233,7 +239,9 @@ class CacheBridge(HostBridge):
         def begin():self.__dict__.setdefault('objc_mutable_batches',{})[block]=scope
         def complete():
             self.objc_mutable_batches.pop(block)
-            if scope['writable']:self.pager.data_const_writer(-1)
+            try:
+                if scope['writable']:self.pager.data_const_writer(-1)
+            finally:self.sync_native_mutable_scope()
         return Invocation(self.objc_mapped,(len(images),infos,block),label=f'objc map_images ({len(images)} images)',begin=begin,complete=complete)
     def objc_init_call(self,image):
         from arm64_callbacks import Invocation
@@ -956,6 +964,8 @@ class CacheBridge(HostBridge):
             if scope is None or index>=len(scope['images']):raise ValueError('ObjC mutable-image request outside its notification')
             if hasattr(scope['images'][index],'cache') and not scope['writable']:
                 self.pager.data_const_writer(1);scope['writable']=True
+            # Compiled repeats are allowed only after this actual grant.
+            self.sync_native_mutable_scope()
             self.mutable_requests.append(index)
             if len(self.mutable_requests)>4096:del self.mutable_requests[:2048]
             return 0 # Block ABI: x0 is the block, x1 the image index.

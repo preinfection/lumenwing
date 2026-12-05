@@ -39,7 +39,6 @@ class FileBacking:
         if protection&4:raise ValueError('Shared regular-file executable mappings are not implemented')
         if protection&2:
             if not self.writable:raise ValueError('Shared regular-file backing is not writable')
-            if offset+size>self.file_prefix:raise ValueError('Writable shared-file guest-page tail beyond host EOF needs implementation')
     def pieces(self,offset,size):
         self.bounds(offset,size);end=offset+size;out=[]
         if offset<self.file_prefix:
@@ -68,10 +67,19 @@ class FileBacking:
         self.check_protection(offset,size,2)
         for first in range(offset,offset+size,1024*1024):self.write(first,bytes(min(1024*1024,offset+size-first)))
     def notify(self,offset,size):
-        self.bounds(offset,size);seen=set()
+        self.bounds(offset,size)
+        if not size:return
+        seen=set()
         for machine in list(self._users):
             if machine.context is None or machine.client.owner_pid!=os.getpid() or id(machine.client) in seen:continue
-            machine.client.call(dict(op='notify_file',context=machine.context,offset=self.file_offset+offset,size=size),fd=self.fd);seen.add(id(machine.client))
+            # The reservation is a real shared-file prefix plus a sealed,
+            # shared zero tail. Notify each actual backing with its own offset
+            # so tail writes keep aliases/JIT views coherent without extending
+            # or notifying bytes past the underlying file's host-page extent.
+            for piece in self.pieces(offset,size):
+                operation='notify_file' if piece['op']=='map_shared_file' else 'notify_backing'
+                machine.client.call(dict(op=operation,context=machine.context,offset=piece['offset'],size=piece['size']),fd=piece['fd'])
+            seen.add(id(machine.client))
     def close(self):
         address=getattr(self,'address',None)
         if address is not None:libc.munmap(address,self.size);self.address=None

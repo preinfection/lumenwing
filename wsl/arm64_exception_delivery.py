@@ -4,6 +4,7 @@ XNU mach_exc.defs (2408), thread_act.defs (3613/3614), task.defs (3458).
 Only local current-thread BAD_ACCESS/SOFTWARE registrations are admitted.
 Guard exceptions, foreign handlers and unsupported behaviors remain refused.
 """
+import guest_clock as guest_time
 import os,struct,time
 from unicorn import UcError,UC_HOOK_MEM_UNMAPPED,UC_ERR_READ_UNMAPPED,UC_ERR_WRITE_UNMAPPED,UC_ERR_FETCH_UNMAPPED,UC_MEM_READ_UNMAPPED,UC_MEM_WRITE_UNMAPPED,UC_MEM_FETCH_UNMAPPED,arm64_const as regs
 
@@ -136,7 +137,7 @@ class ExceptionDelivery:
         event=dict(kind='exception',exception=kind,thread=thread.ident,pc=hex(pc),codes=list(codes),handler=hex(handler),reply=hex(reply))
         k.record(event);k.active_event=event
         def expired(waiter):raise ValueError('Native exception handler did not reply within the supported wait bound') from original
-        k.block(pc-4,dict(on='mach exception',reply=hex(reply)),time.monotonic_ns()+30_000_000_000,expired)
+        k.block(pc-4,dict(on='mach exception',reply=hex(reply)),guest_time.monotonic_ns()+30_000_000_000,expired)
 
 def attach(kernel):
     if os.environ.get('LUMENWING_NATIVE_EXCEPTION_PORTS')!='1':return

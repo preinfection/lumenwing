@@ -1,4 +1,5 @@
 """Darwin select/select_nocancel over actual guest files, pipes and sockets."""
+import guest_clock as guest_time
 from arm64_host_wait import select_fds as _macrun_host_select
 import select,struct,time
 from unicorn import UcError
@@ -22,7 +23,7 @@ def call(kernel,args,pc,event):
             if seconds<0 or not 0<=microseconds<1_000_000:return kernel.bsd_return(pc,event,0,22)
             timeout=seconds*1_000_000_000+microseconds*1000
     except (ValueError,UcError):return kernel.bsd_return(pc,event,0,14)
-    deadline=time.monotonic_ns()+timeout if timeout is not None else None
+    deadline=guest_time.monotonic_ns()+timeout if timeout is not None else None
     event.update(nfds=nfds,timeoutNs=timeout,requestedDescriptors=sets)
 
     def readiness():
@@ -65,7 +66,7 @@ def call(kernel,args,pc,event):
     if any(ready) or timeout==0:
         value,error=finish(ready);return kernel.bsd_return(pc,event,value,error)
     def poll(thread):
-        ready,error=readiness();now=time.monotonic_ns()
+        ready,error=readiness();now=guest_time.monotonic_ns()
         if error or any(ready) or deadline is not None and now>=deadline:
             value=0
             if not error:value,error=finish(ready)
@@ -73,5 +74,5 @@ def call(kernel,args,pc,event):
             kernel.wake(thread,error or value,bool(error));return
         thread.deadline=min(now+POLL_NS,deadline) if deadline is not None else now+POLL_NS
     kernel.active_event=event
-    first=time.monotonic_ns()+POLL_NS
+    first=guest_time.monotonic_ns()+POLL_NS
     kernel.block(pc,dict(on='select',nfds=nfds),min(first,deadline) if deadline is not None else first,poll)

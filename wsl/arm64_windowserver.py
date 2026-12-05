@@ -1,3 +1,4 @@
+import guest_clock as guest_time
 """WindowServer stand-in, serving requests made by unmodified Apple clients.
 
 No window is displayed until a client creates one and supplies its real pixels.
@@ -126,7 +127,7 @@ class WindowServer:
             if visible==(context in told):continue
             owner=next((n for n,c in self.connections.items() if window['endpoint'] in c['endpoints']),None)
             if owner is None:continue
-            token=time.monotonic_ns()
+            token=guest_time.monotonic_ns()
             if self.post_connection_notification(owner,1319 if visible else 1318,struct.pack('<IIQ',context,0,token)):
                 if visible:told.add(context);tokens[context]=token
                 else:told.discard(context);tokens.pop(context,None)
@@ -144,7 +145,7 @@ class WindowServer:
         buffer=connection.setdefault('datagrams',bytearray())
         was_empty=not buffer
         buffer.extend(struct.pack('<II',datagram_type,len(payload))+bytes(payload))
-        now=_time.monotonic_ns()  # the guest's Mach clock is this host clock (timebase 1/1)
+        now=guest_time.monotonic_ns()  # the guest's Mach clock is this host clock (timebase 1/1)
         last=connection.get('ping_sent_ns')
         if not was_empty and last is not None and now-last<10_000_000_000:return
         from arm64_ipc import Message
@@ -209,7 +210,7 @@ class WindowServer:
         down=event_type in (1,3,25,6,7,27) # Dragged types count as down: inferred, since a button is held through a drag.
         # 60 is read from the same record slot as 0 (+138, ldrsh in the encoder), so it carries the event number too.
         mouse={0:self.event_number,60:self.event_number,1:click_state,2:255 if down else 0,3:button,91:window,92:window}
-        payload=self.encode_event_record(event_type,(origin[0]+x,origin[1]+y),(x,y),_time.monotonic_ns(),flags,window,owner,mouse)
+        payload=self.encode_event_record(event_type,(origin[0]+x,origin[1]+y),(x,y),guest_time.monotonic_ns(),flags,window,owner,mouse)
         self.queue_datagram(owner,0,payload)
         self.kernel.record(dict(kind='input',action='mouse',type=event_type,window=window,x=x,y=y,button=button,event_number=self.event_number))
         return self.event_number
@@ -239,7 +240,7 @@ class WindowServer:
         if event_type not in self.KEY_EVENT_TYPES:raise ValueError(f'Key event type {event_type} is not a key type')
         if window not in self.windows:raise ValueError(f'Key event for unknown window {window}')
         import time as _time
-        self.queue_datagram(owner,0,self.encode_key_record(event_type,_time.monotonic_ns(),flags,window,owner,keycode,chars))
+        self.queue_datagram(owner,0,self.encode_key_record(event_type,guest_time.monotonic_ns(),flags,window,owner,keycode,chars))
         self.kernel.record(dict(kind='input',action='key',type=event_type,window=window,keycode=keycode,chars=chars))
     SCROLL_WHEEL_EVENT_TYPE=22
     @staticmethod
@@ -279,7 +280,7 @@ class WindowServer:
         if origin is None:raise ValueError(f'Scroll event for window {window} with no known position')
         fields=self.scroll_fields(delta,unit)
         import time as _time
-        payload=self.encode_scroll_record(_time.monotonic_ns(),flags,window,owner,(origin[0]+x,origin[1]+y),(x,y),fields)
+        payload=self.encode_scroll_record(guest_time.monotonic_ns(),flags,window,owner,(origin[0]+x,origin[1]+y),(x,y),fields)
         self.queue_datagram(owner,0,payload)
         self.kernel.record(dict(kind='input',action='scroll',window=window,x=x,y=y,delta=delta,unit=unit))
     @staticmethod
@@ -552,7 +553,7 @@ class WindowServer:
             if changed and owner is None and len(self.connections)==1:owner=next(iter(self.connections))
             if changed and owner is not None:
                 import time as _time
-                self.queue_datagram(owner,0,self.encode_process_event(20,_time.monotonic_ns()))
+                self.queue_datagram(owner,0,self.encode_process_event(20,guest_time.monotonic_ns()))
                 self.kernel.record(dict(kind='input',action='activated',psn=[high,low]))
             return dict(id=30678,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<i',0),descriptors=[])
         if message['id']==30139:

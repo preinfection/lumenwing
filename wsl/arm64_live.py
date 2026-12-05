@@ -1,4 +1,12 @@
-"""Live development runs: at a retry-safe stop, pause, let the kernel's own Python be fixed, and carry on, instead of repeating many minutes of startup.
+"""With LUMENWING_DEBUGGER=1, the shared worker freezes guest execution and the
+run's guest clocks at a stop. Other guest host processes are debugger-stopped;
+the failing caller retains its Python stack for a real host-handler repair.
+Host guards and external wall-clock limits continue. A completed safe call
+releases its pause at the next CPU entry, after the reply has been committed.
+An unhandled precise CPU fault retains its PC and is retried without skipping
+the instruction. No success result or memory contents are fabricated.
+
+Legacy live development runs: at a retry-safe stop, pause, let the kernel's own Python be fixed, and carry on, instead of repeating many minutes of startup.
 
 Set LUMENWING_LIVE_DIR. At a stop the run writes <dir>/stop.json and waits for <dir>/go, then patches changed modules and retries the call.
 Only this kernel's Python changes. Apple's code and the guest's state are never touched. A trace from such a run says so in liveReloads, and a
@@ -102,6 +110,7 @@ def refresh():
 RANKS={'dyld_cache':0,'arm64_mach':1,'arm64_bridge':1,'arm64_threads':2,'arm64_ipc':3,'arm64_launchd':4,'arm64_xpc_peer':5} # Parents before those computing from them.
 class LiveSession:
     def __init__(self,folder,snapshot,result,kernel=None):
+        self.debug_pause=None
         self.owner_pid=os.getpid()
         self.folder=folder;self.snapshot=snapshot;self.result=result;self.hashes=source_hashes();self.stops=0;self.kernel=kernel
         os.makedirs(folder,exist_ok=True);self.checkpointing=bool(os.environ.get('LUMENWING_CHECKPOINT'))
@@ -123,7 +132,14 @@ class LiveSession:
         self.scope_to_current_process()
         if self.checkpointing:self.periodic_checkpoint()  # LUMENWING_CHECKPOINT read once: this wraps every retry-safe kernel call
         while True:
-            try:return call()
+            try:
+                value=call()
+                # Finish writing/enqueuing the real reply before the next guest CPU entry.
+                # The client releases the pause only at execute_state().
+                if self.debug_pause is not None:
+                    self.kernel.machine.client.debug_resume_generation=self.debug_pause
+                    self.debug_pause=None
+                return value
             except Exception as error:
                 if 'measurement limit' in str(error) or str(error).startswith('Run time budget ended'):raise # A limit or a signal from outside, never a stop to pause at.
                 if type(error).__name__=='ExecRequest':raise # Not a stop: a forked child leaving for its new image. Measured on r61: paused here, it wrote stop.json into its parent's live folder.
@@ -171,9 +187,18 @@ class LiveSession:
         with open(os.path.join(self.folder,'restored.json'),'w') as stream:json.dump(dict(pid=os.getpid(),stop=self.stops,atUTC=time.strftime('%H:%M:%SZ',time.gmtime())),stream)
     def pause(self,error):
         self.scope_to_current_process()
+        if os.environ.get('LUMENWING_DEBUGGER')=='1':
+            client=getattr(getattr(self.kernel,'machine',None),'client',None)
+            if client is None or getattr(client,'debug_clock',None) is None:
+                raise RuntimeError('Whole-system debugger requires a clock-aware shared CPU') from error
+            paused=client.op('debug_pause',reason=f'{type(error).__name__}: {error}')
+            self.debug_pause=paused['generation']
+            client.debug_resume_generation=None
         if self.kernel is not None and hasattr(self.kernel,'flush_stderr'):self.kernel.flush_stderr(True)
         self.stops+=1;report=dict(stop=self.stops,hostPid=self.owner_pid,error=str(error)[:4000],kind=type(error).__name__,
             hostFrames=[f'{frame.name}:{frame.lineno}' for frame in traceback.extract_tb(error.__traceback__)[-6:]])
+        report['debuggerPauseGeneration']=self.debug_pause
+        report['retryBoundary']='Existing handler call; committed side effects are retained, not rolled back'
         report.update(self.snapshot())
         temporary=os.path.join(self.folder,'stop.tmp')
         with open(temporary,'w') as stream:json.dump(report,stream,default=lambda value:value.hex() if isinstance(value,(bytes,bytearray)) else str(value))

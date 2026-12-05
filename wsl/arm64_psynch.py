@@ -1,3 +1,4 @@
+import guest_clock as guest_time
 """psynch: the kernel half of libpthread's contended mutexes and condition variables.
 
 A port of Darling's copy of Apple's libpthread kern/kern_synch.c (_psynch_mutexwait, _psynch_mutexdrop,
@@ -625,7 +626,7 @@ class Psynch:
         import time
         deadline = None
         if sec or nsec & 0x3fffffff:
-            deadline = time.monotonic_ns() + sec * 1000000000 + (nsec & 0x3fffffff)
+            deadline = guest_time.monotonic_ns() + sec * 1000000000 + (nsec & 0x3fffffff)
 
         def resume(kwe, error):  # psynch_cvcontinue
             if error:

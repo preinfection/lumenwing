@@ -3,6 +3,7 @@
 These observations supply the decoded phase/period reply. The separate,
 default-off shared-page experiment implements only its fixed-rate fields.
 """
+import guest_clock as guest_time
 import json
 import atexit
 import hmac
@@ -33,9 +34,9 @@ def observed_timing(sample):
     # Convert the callback observation through the two hosts' real Unix clock.
     # This is approximate phase correlation, not a scan-out timestamp. Reject
     # stale, future or clock-stepped observations instead of extrapolating them.
-    before=time.monotonic_ns()
-    wall=time.time_ns()
-    after=time.monotonic_ns()
+    before=guest_time.monotonic_ns()
+    wall=time.time_ns() # Validate host observation freshness in the host clock domain.
+    after=guest_time.monotonic_ns()
     age=wall-sample['sample_unix_ns']
     if age<0 or age>250_000_000:
         return None
@@ -110,7 +111,7 @@ def poll_refresh_page(kernel,force=False):
     server=getattr(getattr(kernel,'launchd',None),'windowserver',None)
     name=getattr(server,'refresh_timing_memory',None)
     if name is None:return
-    now=time.monotonic_ns()
+    now=guest_time.monotonic_ns()
     if not force and now<getattr(server,'host_refresh_poll_at',0):return
     server.host_refresh_poll_at=now+4_000_000
     descriptor=os.environ.get('LUMENWING_HOST_VBLANK_DESCRIPTOR_BASE')

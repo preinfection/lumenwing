@@ -7,7 +7,8 @@ def configure(process,environment):
     if os.environ.get('LUMENWING_SIM_HELPERS_DURING_BOOT')!='1' or process is None:return None
     if not process.spawn_children or process.child_report is not None:return None
     if Path(process.kernel.main_path or '').name!='simctl' and os.environ.get('LUMENWING_NATIVE_ASYNC_BOOT','0')=='0':return None
-    if os.environ.get('LUMENWING_LIVE_RELOAD')!='0' or os.environ.get('LUMENWING_ALLOW_STATE_QUERY')!='0':raise ValueError('Early simulator helpers require disabled source reload and executable queries')
+    from guest_debugger import allows_handler_reload
+    if (os.environ.get('LUMENWING_LIVE_RELOAD')!='0' and not allows_handler_reload(process.kernel)) or os.environ.get('LUMENWING_ALLOW_STATE_QUERY')!='0':raise ValueError('Early simulator helpers require disabled source reload and executable queries')
     config=json.loads(os.environ['LUMENWING_SIM_HELPERS']);device=str(uuid.UUID(config['device'])).upper()
     kinds=config['kinds']
     if config['device']!=device or not isinstance(kinds,list) or len(kinds)!=len(set(kinds)) or not set(kinds)<=set(('frame','hid')):raise ValueError('Simulator helper configuration is invalid')
