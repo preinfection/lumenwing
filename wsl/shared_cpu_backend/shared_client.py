@@ -9,6 +9,12 @@ def _after_fork():
     for client in list(_clients):client.socket.close()
 os.register_at_fork(after_in_child=_after_fork)
 
+def _start_ticks(pid):
+    try:
+        row=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+        return None if row[0] in ('Z','X') else int(row[19])
+    except (OSError,IndexError,ValueError):return None
+
 class SharedClient:
     def __init__(self,directory,timeout=10,debugger=False):
         directory=Path(directory);self.owner_pid=os.getpid();self.socket=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);self.socket.settimeout(timeout);self.lock=threading.Lock()
@@ -16,6 +22,7 @@ class SharedClient:
             self.socket.connect(str(directory/'cpu.sock'))
             pid,uid,gid=struct.unpack('3i',self.socket.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
             if uid!=os.getuid():raise RuntimeError('CPU worker UID mismatch')
+            self.peer_pid=pid;self.peer_start=_start_ticks(pid)
             result=self.call(dict(token=(directory/'token').read_text().strip(),**({'role':'debugger'} if debugger else {})))
             if result.get('abi')!=ABI_VERSION or result.get('peer_pid')!=os.getpid():raise RuntimeError('CPU worker handshake mismatch')
             self.combined_execution=result.get('combined_execution',False)
@@ -48,7 +55,7 @@ class SharedClient:
             with self.lock:
                 sent=self.socket.send(packet) if fd is None else self.socket.sendmsg([packet],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))])
                 if sent!=len(packet):raise RuntimeError('Incomplete CPU request')
-                reply_packet,ancillary,flags,_=self.socket.recvmsg(65536)
+                reply_packet,ancillary,flags=self._receive_reply()
                 if not reply_packet or flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC):raise RuntimeError('CPU worker disconnected or malformed response')
                 response=json.loads(reply_packet)
                 if type(response) is not dict or type(response.get('ok')) is not bool:raise RuntimeError('Invalid CPU response')
@@ -61,6 +68,22 @@ class SharedClient:
             clock=getattr(self,'debug_clock',None)
             if clock is None:raise RuntimeError('Worker paused without a negotiated clock')
             clock.wait()
+    def _receive_reply(self):
+        # One worker serves every guest process, so a reply can legitimately take
+        # longer than the socket timeout under load. Giving up after the request
+        # was sent leaves the late reply queued; the next call would then read it
+        # as its own answer. Keep waiting while the same worker process is alive.
+        # A worker that is alive but never answers must not hold every guest forever: give up after
+        # LUMENWING_WORKER_REPLY_SECONDS (default 900, far above any measured reply under swap).
+        import time
+        limit=time.monotonic()+float(os.environ.get('LUMENWING_WORKER_REPLY_SECONDS','900'))
+        while True:
+            try:
+                reply_packet,ancillary,flags,_=self.socket.recvmsg(65536)
+                return reply_packet,ancillary,flags
+            except socket.timeout:
+                if _start_ticks(self.peer_pid)!=self.peer_start:raise RuntimeError('CPU worker exited while a request was in flight')
+                if time.monotonic()>limit:raise RuntimeError('CPU worker alive but gave no reply within LUMENWING_WORKER_REPLY_SECONDS')
     def op(self,op,context=None,**kwargs):return self.call(dict(op=op,**({'context':context} if context is not None else {}),**kwargs))
     def execute_state(self,context,state,budget=100000,*,single_step=False):
         context=unsigned(context)

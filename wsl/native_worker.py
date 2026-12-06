@@ -65,6 +65,7 @@ class Worker:
             if op=='debug_pause' and set(request)=={'op','reason'}:
                 return d.pause(client['pid'] if client.get('role')!='debugger' else 0,request['reason'])
             if op=='debug_resume' and set(request)<={'op','generation'}:
+                if not d.clock.paused:return d.status() # already released by the CLI or a disconnect
                 if client.get('role')!='debugger' and client['pid']!=d.holder:raise ValueError('Pause belongs to another client')
                 return d.resume(request.get('generation'))
             if op=='debug_snapshot' and set(request)<={'op','cursor'}:

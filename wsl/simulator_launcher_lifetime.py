@@ -31,12 +31,17 @@ def normal_shutdown(child,root_start,boot_id,home,run,poll_seconds=.25):
     if members:
         # A debugger stop must not prevent the existing normal SIGTERM cleanup.
         # Derive the worker from this pinned root, not from ambient shell state.
-        raw=Path(f"/proc/{members[0]['pid']}/environ").read_bytes().split(b'\0')
-        env=dict(entry.split(b'=',1) for entry in raw if b'=' in entry)
+        # Nothing here may skip the SIGTERM below: a member that has just exited, or a worker that died before
+        # any pause, leaves no stops to release.
         orphaned=[]
-        if env.get(b'LUMENWING_DEBUGGER')==b'1':
-            from guest_debugger import prepare_shutdown
-            orphaned=prepare_shutdown(os.fsdecode(env[b'LUMENWING_SHARED_CPU_DIR']),members)
+        try:
+            raw=Path(f"/proc/{members[0]['pid']}/environ").read_bytes().split(b'\0')
+            env=dict(entry.split(b'=',1) for entry in raw if b'=' in entry)
+            if env.get(b'LUMENWING_DEBUGGER')==b'1':
+                from guest_debugger import prepare_shutdown
+                orphaned=prepare_shutdown(os.fsdecode(env[b'LUMENWING_SHARED_CPU_DIR']),members)
+        except Exception as error:
+            print(json.dumps(dict(kind='debugger-shutdown-skipped',error=f'{type(error).__name__}: {error}')),flush=True)
         try:os.killpg(child.pid,signal.SIGTERM)
         except ProcessLookupError:pass
         for pin in orphaned:

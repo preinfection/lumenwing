@@ -65,6 +65,7 @@ class Worker:
             if op=='debug_pause' and set(request)=={'op','reason'}:
                 return d.pause(client['pid'] if client.get('role')!='debugger' else 0,request['reason'])
             if op=='debug_resume' and set(request)<={'op','generation'}:
+                if not d.clock.paused:return d.status() # already released by the CLI or a disconnect
                 if client.get('role')!='debugger' and client['pid']!=d.holder:raise ValueError('Pause belongs to another client')
                 return d.resume(request.get('generation'))
             if op=='debug_snapshot' and set(request)<={'op','cursor'}:
@@ -224,6 +225,10 @@ def serve(directory,library,profile='offline',debugger_enabled=False):
     worker=Worker(library,profile,debugger);selector=selectors.DefaultSelector();clients={};worker.clients=clients;bound=False
     def drop(conn):
         client=clients.pop(conn);selector.unregister(conn);conn.close();worker.release(client)
+        # A pause held by a guest that has gone can never be released by it.
+        # Resume rather than leave the whole guest system stopped for good.
+        if debugger is not None and debugger.clock.paused and debugger.holder==client['pid'] and client.get('role')!='debugger':
+            debugger.resume()
     try:
         listener.bind(str(endpoint));bound=True;os.chmod(endpoint,0o600);listener.listen(worker.max_clients);listener.setblocking(False);selector.register(listener,selectors.EVENT_READ)
         own_stat=Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()

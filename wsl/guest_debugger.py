@@ -22,7 +22,9 @@ class Debugger:
                     stopped=[dict(pid=p,start_ticks=v[1]) for p,v in self.stopped.items()],clock=self.clock.descriptor())
     def receipt(self):
         target=self.directory/'debugger-status.json';temp=target.with_suffix('.tmp')
-        temp.write_text(json.dumps(self.status(),indent=2));os.replace(temp,target)
+        try:temp.write_text(json.dumps(self.status(),indent=2));os.replace(temp,target)
+        except OSError as error:
+            import sys;print(f'debugger status receipt not written: {error}',file=sys.stderr,flush=True)
     def cohort(self):
         rows={}
         for path in Path('/proc').iterdir():
@@ -39,7 +41,9 @@ class Debugger:
         return {p:rows[p] for p in found if p!=os.getpid()}
     def pause(self,holder,reason):
         if self.clock.paused:
-            if holder!=self.holder:raise ValueError('Another debugger already holds this pause')
+            # Another guest failing meanwhile parks like every other call made during a pause: the worker answers
+            # 'paused, not executed', its client waits on the clock and resends, and it takes the next pause.
+            if holder!=self.holder:raise DebugPaused()
             return self.status()
         self.holder=holder;self.reason=str(reason)[:4000];self.generation+=1;self.clock.pause()
         try:
@@ -76,6 +80,8 @@ class Debugger:
         except BaseException:
             self.resume();raise
     def resume(self,generation=None):
+        # Already released (the CLI resumed first, or the holder disconnected): nothing to do, and the holder must not fail for it.
+        if not self.clock.paused and not self.stopped:return self.status()
         if generation is not None and generation!=self.generation:raise ValueError('Stale debugger pause generation')
         self.clock.resume()
         for pid,(fd,start) in list(self.stopped.items()):
@@ -127,7 +133,8 @@ def prepare_shutdown(directory,members):
         try:control(directory,'resume');return []
         except (OSError,RuntimeError):
             if alive():raise
-    status=json.loads((directory/'debugger-status.json').read_text())
+    try:status=json.loads((directory/'debugger-status.json').read_text())
+    except FileNotFoundError:return [] # never paused: no stops to release
     if status['clock']!=clock:raise PermissionError('Orphaned debugger identity changed')
     pins={row['pid']:row['start'] for row in members}
     return [row for row in status['stopped'] if pins.get(row['pid'])==row['start_ticks']]

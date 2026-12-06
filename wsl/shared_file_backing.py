@@ -39,6 +39,9 @@ class FileBacking:
         if protection&4:raise ValueError('Shared regular-file executable mappings are not implemented')
         if protection&2:
             if not self.writable:raise ValueError('Shared regular-file backing is not writable')
+            # Bytes past EOF live in a private zero tail: writes there would never reach the file or its other
+            # mappings, so refuse as before rather than silently diverge.
+            if offset+size>self.file_prefix:raise ValueError('Writable shared regular-file mapping past end of file is not implemented')
     def pieces(self,offset,size):
         self.bounds(offset,size);end=offset+size;out=[]
         if offset<self.file_prefix:

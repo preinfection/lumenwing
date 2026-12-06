@@ -73,12 +73,17 @@ class SharedClient:
         # longer than the socket timeout under load. Giving up after the request
         # was sent leaves the late reply queued; the next call would then read it
         # as its own answer. Keep waiting while the same worker process is alive.
+        # A worker that is alive but never answers must not hold every guest forever: give up after
+        # LUMENWING_WORKER_REPLY_SECONDS (default 900, far above any measured reply under swap).
+        import time
+        limit=time.monotonic()+float(os.environ.get('LUMENWING_WORKER_REPLY_SECONDS','900'))
         while True:
             try:
                 reply_packet,ancillary,flags,_=self.socket.recvmsg(65536)
                 return reply_packet,ancillary,flags
             except socket.timeout:
                 if _start_ticks(self.peer_pid)!=self.peer_start:raise RuntimeError('CPU worker exited while a request was in flight')
+                if time.monotonic()>limit:raise RuntimeError('CPU worker alive but gave no reply within LUMENWING_WORKER_REPLY_SECONDS')
     def op(self,op,context=None,**kwargs):return self.call(dict(op=op,**({'context':context} if context is not None else {}),**kwargs))
     def execute_state(self,context,state,budget=100000,*,single_step=False):
         context=unsigned(context)

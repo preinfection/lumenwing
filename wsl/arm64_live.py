@@ -133,13 +133,7 @@ class LiveSession:
         if self.checkpointing:self.periodic_checkpoint()  # LUMENWING_CHECKPOINT read once: this wraps every retry-safe kernel call
         while True:
             try:
-                value=call()
-                # Finish writing/enqueuing the real reply before the next guest CPU entry.
-                # The client releases the pause only at execute_state().
-                if self.debug_pause is not None:
-                    self.kernel.machine.client.debug_resume_generation=self.debug_pause
-                    self.debug_pause=None
-                return value
+                return call() # pause() has already released any debugger pause before this retry
             except Exception as error:
                 if 'measurement limit' in str(error) or str(error).startswith('Run time budget ended'):raise # A limit or a signal from outside, never a stop to pause at.
                 if type(error).__name__=='ExecRequest':raise # Not a stop: a forked child leaving for its new image. Measured on r61: paused here, it wrote stop.json into its parent's live folder.
@@ -189,11 +183,16 @@ class LiveSession:
         self.scope_to_current_process()
         if os.environ.get('LUMENWING_DEBUGGER')=='1':
             client=getattr(getattr(self.kernel,'machine',None),'client',None)
+            if client is not None and getattr(client,'owner_pid',os.getpid())!=os.getpid():
+                # A child that fails between fork and exec still holds its parent's client, closed at fork. Pause through
+                # a connection of its own (the worker knows it as this pid), so it can stop for repair like any process.
+                from shared_client import SharedClient
+                client=SharedClient(os.environ['LUMENWING_SHARED_CPU_DIR']);self.pause_client=client
             if client is None or getattr(client,'debug_clock',None) is None:
                 raise RuntimeError('Whole-system debugger requires a clock-aware shared CPU') from error
             paused=client.op('debug_pause',reason=f'{type(error).__name__}: {error}')
-            self.debug_pause=paused['generation']
-            client.debug_resume_generation=None
+            self.debug_pause=paused['generation'];self.debug_pause_client=client
+            if hasattr(client,'debug_resume_generation'):client.debug_resume_generation=None
         if self.kernel is not None and hasattr(self.kernel,'flush_stderr'):self.kernel.flush_stderr(True)
         self.stops+=1;report=dict(stop=self.stops,hostPid=self.owner_pid,error=str(error)[:4000],kind=type(error).__name__,
             hostFrames=[f'{frame.name}:{frame.lineno}' for frame in traceback.extract_tb(error.__traceback__)[-6:]])
@@ -232,3 +231,12 @@ class LiveSession:
         if self.kernel is not None and 'BSD_SYSCALLS' in vars(self.kernel):self.kernel.BSD_SYSCALLS=self.kernel.BSD_SYSCALLS|type(self.kernel).BSD_SYSCALLS
         self.result['liveReloads'].append(dict(stop=self.stops,error=str(error)[:600],changed={name:current[name] for name in changed},failed=failed))
         with open(os.path.join(self.folder,'reload.json'),'w') as stream:json.dump(self.result['liveReloads'][-1],stream)
+        # Release the whole-system pause before the handler is retried. A retried handler may wait on the guest clock
+        # (select or mach_msg with a timeout, a sleep), and a frozen clock only this guest could unfreeze never moves:
+        # the system hung until a manual resume. The retry now runs like any other call; failing again pauses again.
+        if self.debug_pause is not None:
+            client=self.debug_pause_client
+            try:client.op('debug_resume',generation=self.debug_pause)
+            finally:
+                self.debug_pause=None;self.debug_pause_client=None
+                if client is getattr(self,'pause_client',None):client.close();self.pause_client=None

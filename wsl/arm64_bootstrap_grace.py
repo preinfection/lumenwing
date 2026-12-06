@@ -46,10 +46,11 @@ class BootstrapGrace:
             if not matches:return
             if len(matches)!=1:raise ValueError('Ambiguous bootstrap submission; grace refused')
             self.submitted=matches[0]
-        age=time.time()-self.submitted
-        if not 0<=age<45:return
-        expected=now+round((45-age)*1_000_000_000)
-        matches=[note for note in candidates if abs(note.deadline-expected)<1_200_000_000]
+        # The journal stamps host wall time but timer deadlines are guest time, which stands still during a debugger
+        # pause; mixing them missed the timer after any pause. Host time only orders events (the submission came
+        # first); the native timer is chosen by its own guest-clock remaining time: armed for 45 s, so at most 45 s left.
+        if time.time()<self.submitted:return
+        matches=[note for note in candidates if 0<note.deadline-now<=46_200_000_000]
         if len(matches)>1:raise ValueError('Ambiguous bootstrap timer; grace refused')
         if not matches:return
         note=matches[0];self.selected=note;self.selected_queue=self.timers.knotes[note];self.original=note.deadline
