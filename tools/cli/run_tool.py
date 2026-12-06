@@ -61,7 +61,13 @@ def main():
     env['LUMENWING_GUEST_CWD']=a.cwd or '/private/var/root'
     if a.launch_services:env['LUMENWING_LAUNCH_SERVICES']=a.launch_services
     env['LUMENWING_VIEW_BUNDLES']=DEVELOPER.rsplit('/Contents/',1)[0] # Xcode.app, which DEVELOPER_DIR names: in view for every tool, as on a Mac
-    if a.sim_metal:env.update(LUMENWING_SIM_METAL=a.sim_metal,LP_NUM_THREADS=str(max(1,int(a.cores))),VK_DRIVER_FILES='/usr/share/vulkan/icd.d/lvp_icd.json')
+    if a.sim_metal:
+        # Default renderer: lavapipe (CPU). LUMENWING_VK_DRIVER_FILES picks another Vulkan driver, e.g. Mesa's Dozen (Vulkan on the
+        # host GPU through WSL's D3D12), with LUMENWING_VK_LIBRARY_PATH for its libraries (and /usr/lib/wsl/lib for libd3d12).
+        env.update(LUMENWING_SIM_METAL=a.sim_metal,LP_NUM_THREADS=str(max(1,int(a.cores))),
+                   VK_DRIVER_FILES=os.environ.get('LUMENWING_VK_DRIVER_FILES') or '/usr/share/vulkan/icd.d/lvp_icd.json')
+        if os.environ.get('LUMENWING_VK_LIBRARY_PATH'):
+            env['LD_LIBRARY_PATH']=':'.join(p for p in (os.environ['LUMENWING_VK_LIBRARY_PATH'],env.get('LD_LIBRARY_PATH','')) if p)
     command=[sys.executable,'-u',str(ROOT/'wsl/arm64-experiment.py'),str(tool),'--native-runtime','--host-bridge','--unsigned-pac',
         '--memory-mb','4096','--wall-seconds',str(a.seconds),'--timeout-us',str(a.seconds*1000000),
         '--shared-cache',str(a.assets/'runtime-assets/dyld-cache/dyld_shared_cache_arm64e'),'--trace',str(run/'trace.json')]
