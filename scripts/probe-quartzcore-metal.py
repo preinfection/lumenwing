@@ -243,6 +243,7 @@ def attach_metal_backend(kernel):
     kernel.BSD_SYSCALLS = kernel.BSD_SYSCALLS | {32752, 32753, 32754}
     original = kernel.bsd_trap
     mirrors = {}
+    borrowed_mirrors = set()  # no-copy buffers whose mirror is the guest's own memory
     batch_registers = os.environ.get("LUMENWING_METAL_BATCH_REGISTERS") == "1"
     if batch_registers:
         from arm64_register_batch import IntegerBatch
@@ -845,9 +846,27 @@ def attach_metal_backend(kernel):
                     stats[0]+=1;stats[1]+=encoder_cpu_elapsed;stats[2]=max(stats[2],encoder_cpu_elapsed)
             resources[result] = (handle, encoder_release)
         elif call == "_xm2v_buffer_new_no_copy_dealloc" and a == 1:
-            # Guest virtual addresses cannot be passed into Linux's Vulkan driver.
-            # A null result selects the upstream plugin's owned-buffer fallback.
-            pass
+            # Guest virtual addresses cannot be passed into Linux's Vulkan driver, so the GPU gets an owned buffer. A no-copy buffer
+            # names guest memory that keeps changing after it is made, and the guest memory becomes the buffer's mirror: every use
+            # copies the live bytes in (sync_buffer), and contents answers the guest's own pointer, as newBufferWithBytesNoCopy does.
+            # The old null answer chose the upstream plugin's owned-buffer fallback, which copies the memory once and remaps the pages:
+            # over a sub-range of memory shared with another process (as SimMetalHost wraps what backboardd writes each frame), the
+            # GPU never saw a later write (tools/simulator/metal_nocopy_subrange_check.m; measured 2026-12-06: every CoreAnimation draw
+            # read zeros and the simulator's framebuffers stayed black). LUMENWING_METAL_NO_COPY_MIRROR=0 restores the null answer.
+            if os.environ.get("LUMENWING_METAL_NO_COPY_MIRROR", "1") == "1" and b:
+                if not 0 < d <= 64 * 1024 * 1024:
+                    raise RuntimeError("Guest Metal no-copy buffer size out of range")
+                handle = buffer_new["buffer_new_page_aligned"](dev, d, e, bytes(m.mem_read(b, d)))
+                if not handle:
+                    raise RuntimeError(f"Host Metal buffer failed: {error()!r}")
+                result = 0x1000 + len(resources)
+                while result in resources:
+                    result += 1
+                resources[result] = (handle, buffer_release)
+                owner = kernel.allocations.containing(b)
+                mapped = kernel.hosts.get(owner[0]) if owner and b + d <= owner[0] + owner[1] else None
+                mirrors[result] = (b, d, mapped[0].address + mapped[1] + b - owner[0] if mapped else 0)
+                borrowed_mirrors.add(result)  # the guest owns this memory: releasing the buffer must not unmap it
         elif call in {"_xm2v_" + name for name in buffer_new} and a == 1:
             if not 0 < b <= 64 * 1024 * 1024:
                 raise RuntimeError("Guest Metal buffer size out of range")
@@ -860,7 +879,11 @@ def attach_metal_backend(kernel):
                 result += 1
             resources[result] = (handle, buffer_release)
         elif call == "_xm2v_buffer_release" and a in resources:
-            if a in mirrors:
+            if a in borrowed_mirrors:
+                # A no-copy buffer's mirror is the guest's own memory. Its deallocator is not run here: the memory stays mapped (a leak,
+                # not a wrong value) until the guest frees it itself.
+                borrowed_mirrors.discard(a);mirrors.pop(a, None)
+            elif a in mirrors:
                 address, length, mirror_pointer = mirrors.pop(a)
                 if native_setters is not None:
                     native_setters.unwatch_mirror(mirror_pointer)
