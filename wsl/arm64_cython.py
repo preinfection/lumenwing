@@ -20,7 +20,15 @@ class _CompiledFinder:
         return importlib.util.spec_from_file_location(name, location, loader=loader)
 
 
+def source_dir():
+    """The kernel's source folder (wsl/). A compiled module's __file__ is its .so in the build folder, so modules that open sibling
+    files (xcode-audit.py, arm64-experiment.py, native_trie/) ask here. Measured 2026-12-06: arm64_dyld compiled looked for
+    xcode-audit.py next to its .so and every run stopped at start."""
+    return os.environ.get('LUMENWING_SOURCE_DIR') or HERE
+
+
 def activate():
+    os.environ.setdefault('LUMENWING_SOURCE_DIR', HERE) # children (forks, spawned runners) inherit it
     if os.environ.get('LUMENWING_DEBUGGER')=='1':return False # Timers must use this run's shared clock.
     folder = os.environ.get('LUMENWING_CYTHON_DIR')
     if not folder or any(isinstance(f, _CompiledFinder) for f in sys.meta_path): return False

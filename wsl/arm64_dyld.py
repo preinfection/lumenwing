@@ -6,7 +6,7 @@ This is a probe loader, not a replacement for macOS dyld.
 """
 import importlib.util,mmap,os,struct
 from pathlib import Path
-spec=importlib.util.spec_from_file_location('arm64_audit',Path(__file__).with_name('xcode-audit.py'))
+spec=importlib.util.spec_from_file_location('arm64_audit',Path(__import__('os').environ.get('LUMENWING_SOURCE_DIR') or Path(__file__).parent)/'xcode-audit.py')
 audit=importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
 PAGE=4096; MAX_BYTES=256*1024*1024; UINT64_MASK=(1<<64)-1
 

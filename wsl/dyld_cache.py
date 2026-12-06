@@ -146,7 +146,7 @@ class _NativeTrie:
         cls.checked=True
         if os.environ.get('LUMENWING_NATIVE_TRIE')!='1':return None
         import ctypes
-        path=os.environ.get('LUMENWING_NATIVE_TRIE_LIB') or os.path.join(os.path.dirname(os.path.abspath(__file__)),'native_trie','target','release','liblumenwing_trie.so')
+        path=os.environ.get('LUMENWING_NATIVE_TRIE_LIB') or os.path.join(os.environ.get('LUMENWING_SOURCE_DIR') or os.path.dirname(os.path.abspath(__file__)),'native_trie','target','release','liblumenwing_trie.so')
         try:library=ctypes.CDLL(path)
         except OSError:return None
         library.lw_trie_abi.restype=ctypes.c_uint32

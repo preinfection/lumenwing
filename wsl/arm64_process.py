@@ -927,7 +927,7 @@ class NotifyService:
 def main():
     """Opt-in launcher: python arm64_process.py <arm64-experiment arguments>."""
     import importlib.util,pathlib,sys
-    path=pathlib.Path(__file__).with_name('arm64-experiment.py')
+    path=pathlib.Path(__import__('os').environ.get('LUMENWING_SOURCE_DIR') or pathlib.Path(__file__).parent)/'arm64-experiment.py'
     spec=importlib.util.spec_from_file_location('process_experiment_cli',path)
     runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
     if not getattr(runtime.run_image,'process_support_version',0):raise SystemExit('Process integration hooks are not installed')
@@ -947,6 +947,6 @@ if _live_proc is not None and getattr(_live_proc,'kernel',None) is not None:
 if __name__=='__main__':
     import sys
     # This file as a script is __main__, and arm64-experiment and arm64_service_launch import a second copy, with its own ExecRequest. Measured, r77: a service launched by launchd raised the imported class, the chain in __main__ did not know it, and the child ended at once. So the imported copy runs all of it.
-    sys.path.insert(0,__import__('os').path.dirname(__import__('os').path.abspath(__file__)))
+    sys.path.insert(0,__import__('os').environ.get('LUMENWING_SOURCE_DIR') or __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
     import arm64_process
     sys.exit(arm64_process.main())
