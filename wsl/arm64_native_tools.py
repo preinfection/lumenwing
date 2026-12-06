@@ -12,6 +12,11 @@ run's writable root. Descriptors 0-2 are the guest's: a real host pipe or file i
 is collected and reported like an emulated child's output. The exit status goes to the parent through the child report, as for any
 child task.
 
+Use with SWIFT_ENABLE_EXPLICIT_MODULES=NO (measured 2026-12-06): with explicit modules, Apple's in-process scanner writes Apple clang
+settings (CPU feature list, clang ABI-compat version, ...) into the PCM jobs only, so PCMs the native clang builds never match the
+compile jobs. Implicit modules let the native frontend build and cache them itself, consistently. Hello then builds with every
+Swift job native (0.4-0.75 s each).
+
 Kept out on purpose: Apple-only frontend options. If the native tool rejects an argument ("unknown argument"), the child falls back
 to Apple's binary under emulation (LUMENWING_NATIVE_TOOLS_FALLBACK=0 turns that off), and the fallback is recorded.
 
@@ -62,10 +67,22 @@ def strip_apple_only(args):
         out.append(arg)
     return out
 
+def strip_scanned_cpu(args):
+    """Explicit-module PCM jobs carry Apple clang's CPU/feature list from Apple's in-process scanner (-Xcc -target-cpu -Xcc apple-m1,
+    -Xcc -target-feature -Xcc +v8.5a ...); the compile jobs that load those PCMs carry none and take the native clang's defaults
+    (+v8.4a ...). Clang compares the two lists as text, so a PCM built with Apple's list fails to load ("configuration mismatch",
+    measured 2026-12-06). Dropping the list lets one native clang pick the same defaults in every job."""
+    out=[];i=0
+    while i<len(args):
+        if args[i]=='-Xcc' and i+3<len(args) and args[i+1] in ('-target-cpu','-target-feature') and args[i+2]=='-Xcc':i+=4;continue
+        out.append(args[i]);i+=1
+    return out
+
 def arguments(host_path,argv):
-    """argv for the native tool: Apple-only options dropped, and Apple's own resource directory (its SwiftShims and macOS
-    modules), as Apple's frontend would find next to itself; the native toolchain has no macOS resources."""
+    """argv for the native tool: Apple-only options dropped, the scanner's CPU list dropped from PCM jobs, and Apple's own
+    resource directory (its SwiftShims and macOS modules), as Apple's frontend would find next to itself."""
     args=strip_apple_only(argv[1:])
+    if '-emit-pcm' in args:args=strip_scanned_cpu(args)
     if os.path.basename(host_path)=='swift-frontend' and '-resource-dir' not in args:
         args+=['-resource-dir',host_path.split(TOOLCHAIN_SUFFIX)[0]+'/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift']
     return args
@@ -124,7 +141,8 @@ def run(process,request):
     if log:
         try:
             with open(log,'a') as stream:stream.write(json.dumps(dict(tool=os.path.basename(request.host_path),native=native,seconds=seconds,
-                exitCode=child.returncode,fallback=fallback,stderr=(err or b'')[-400:].decode('utf8','replace') if child.returncode else ''))+'\n')
+                exitCode=child.returncode,fallback=fallback,stderr=(err or b'')[-4000:].decode('utf8','replace') if child.returncode else '',
+                argv=list(request.argv[1:])))+'\n')
         except OSError:pass
     if fallback:return False # Apple's binary runs instead; nothing was written to the guest's streams yet
     result={}

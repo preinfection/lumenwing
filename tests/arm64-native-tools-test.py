@@ -40,4 +40,11 @@ class Routing(unittest.TestCase):
                                         '-Xcc','-fno-odr-hash-protocols','-Xcc','-DKEEP','-resource-dir','/r'])
         self.assertEqual(args,['-frontend','-Xcc','-DKEEP','-resource-dir','/r']) # the value of -ivfsstatcache goes with it
 
+    def test_pcm_jobs_lose_the_scanners_cpu_list_others_keep_theirs(self):
+        cpu=['-Xcc','-target-abi','-Xcc','darwinpcs','-Xcc','-target-cpu','-Xcc','apple-m1','-Xcc','-target-feature','-Xcc','+v8.5a']
+        args=native.arguments(FRONTEND,[FRONTEND,'-frontend','-emit-pcm',*cpu,'-resource-dir','/r'])
+        self.assertEqual(args,['-frontend','-emit-pcm','-Xcc','-target-abi','-Xcc','darwinpcs','-resource-dir','/r'])
+        args=native.arguments(FRONTEND,[FRONTEND,'-frontend','-c',*cpu,'-resource-dir','/r'])
+        self.assertEqual(args,['-frontend','-c',*cpu,'-resource-dir','/r'])
+
 if __name__=='__main__':unittest.main()
