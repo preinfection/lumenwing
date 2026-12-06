@@ -1,7 +1,7 @@
 """Write the LSP session that tools/cli/sourcekit-lsp.sh feeds real sourcekit-lsp: initialize, open sample.swift, ask for a completion
 after "names." and for diagnostics, wait for SourceKit, then shut down. Usage: make_lsp_script.py OUT.json GUEST_DIR SDK [WAIT_SECONDS]"""
 import json,sys
-out,folder,sdk=sys.argv[1:4];wait=float(sys.argv[4]) if len(sys.argv)>4 else 600
+out,folder,sdk=sys.argv[1:4];wait=float(sys.argv[4]) if len(sys.argv)>4 else 600;settle=float(sys.argv[5]) if len(sys.argv)>5 else 60
 uri=f'file://{folder}/sample.swift';text=open(sys.argv[0].rsplit('/',1)[0]+'/sample.swift').read()
 line=next(i for i,l in enumerate(text.splitlines()) if 'names.' in l);column=text.splitlines()[line].index('names.')+6
 def message(payload):
@@ -10,6 +10,7 @@ steps=[dict(send=message(dict(id=1,method='initialize',params=dict(processId=Non
           capabilities=dict(textDocument=dict(completion=dict(),publishDiagnostics=dict(),diagnostic=dict())))))),
        dict(send=message(dict(method='initialized',params={}))),
        dict(send=message(dict(method='textDocument/didOpen',params=dict(textDocument=dict(uri=uri,languageId='swift',version=1,text=text))))),
+       dict(wait=settle), # let sourcekit-lsp apply the build settings (it closes and reopens the document, cancelling requests in flight)
        dict(send=message(dict(id=2,method='textDocument/completion',params=dict(textDocument=dict(uri=uri),position=dict(line=line,character=column))))),
        dict(send=message(dict(id=3,method='textDocument/diagnostic',params=dict(textDocument=dict(uri=uri))))),
        dict(wait=wait),
