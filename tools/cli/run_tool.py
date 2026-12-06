@@ -25,6 +25,8 @@ def main():
     p.add_argument('--seconds',type=int,default=600)
     p.add_argument('--run-directory',type=pathlib.Path,default=pathlib.Path('/root/macrun-prof/cli'))
     p.add_argument('--sim-metal',help='JSON of the simulator Metal device (LUMENWING_SIM_METAL, as start_lumenwing_pp.py sets it); the tool must be named as a Metal host task')
+    p.add_argument('--launch-services',default='',help='comma-separated XPC service names that may be launched as real child tasks (LUMENWING_LAUNCH_SERVICES), e.g. the tool own embedded service')
+    p.add_argument('--stdin-script',type=pathlib.Path,help='JSON list of {"send": text} and {"wait": seconds} steps written, in order, to the tool standard input through a pipe; it is closed after the last step')
     p.add_argument('tool');p.add_argument('arguments',nargs=argparse.REMAINDER)
     a=p.parse_args()
     if a.arguments[:1]==['--']:a.arguments=a.arguments[1:]
@@ -52,7 +54,10 @@ def main():
         for name in ('tmp','var'):
             (home/'private'/name).mkdir(parents=True,exist_ok=True)
             if not (home/name).is_symlink():(home/name).symlink_to('private/'+name)
-    if a.cwd:env['LUMENWING_GUEST_CWD']=a.cwd
+    # A Mac process always has a working directory; without one getcwd fails (measured: dash, "getcwd() failed"). Default: the home folder.
+    env['LUMENWING_GUEST_CWD']=a.cwd or '/private/var/root'
+    if a.launch_services:env['LUMENWING_LAUNCH_SERVICES']=a.launch_services
+    env['LUMENWING_VIEW_BUNDLES']=DEVELOPER.rsplit('/Contents/',1)[0] # Xcode.app, which DEVELOPER_DIR names: in view for every tool, as on a Mac
     if a.sim_metal:env.update(LUMENWING_SIM_METAL=a.sim_metal,LP_NUM_THREADS=str(max(1,int(a.cores))),VK_DRIVER_FILES='/usr/share/vulkan/icd.d/lvp_icd.json')
     command=[sys.executable,'-u',str(ROOT/'wsl/arm64-experiment.py'),str(tool),'--native-runtime','--host-bridge','--unsigned-pac',
         '--memory-mb','4096','--wall-seconds',str(a.seconds),'--timeout-us',str(a.seconds*1000000),
@@ -65,8 +70,22 @@ def main():
     print(run,flush=True)
     try:
         with (run/'launch.log').open('w') as log:
-            child=subprocess.Popen(command,env=env,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,
+            if a.stdin_script:env['LUMENWING_GUEST_STDIN_FD']='0' # the host process's own stdin, the pipe below
+            child=subprocess.Popen(command,env=env,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.PIPE if a.stdin_script else subprocess.DEVNULL,
                                    start_new_session=True,preexec_fn=join)
+            if a.stdin_script:
+                import threading,time
+                steps=json.loads(a.stdin_script.read_text())
+                def feed():
+                    try:
+                        for step in steps:
+                            if 'wait' in step:time.sleep(float(step['wait']))
+                            else:child.stdin.write(step['send'].encode());child.stdin.flush();print(f"stdin: sent {len(step['send'])} bytes",flush=True)
+                    except (BrokenPipeError,ValueError):pass
+                    finally:
+                        try:child.stdin.close()
+                        except OSError:pass
+                threading.Thread(target=feed,daemon=True).start()
             # A gap in any process (the tool or a child it spawns, such as clang -cc1 or ld) writes stop.json and parks
             # for a live repair. A one-shot tool run has nobody to repair it: report the stop and end the run.
             status=None

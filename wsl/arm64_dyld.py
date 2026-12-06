@@ -398,7 +398,8 @@ class Loader:
         # containment bound is the OUTERMOST enclosing .app bundle.
         apps=[p for p in self.main.path.parents if p.suffix=='.app']
         bundle=apps[-1] if apps else self.main.path.parent
-        self.allowed_roots=(*(Path(base) for root in self.roots for base in view_bases(root)),bundle)
+        admitted=tuple(Path(b).resolve() for b in os.environ.get('LUMENWING_VIEW_BUNDLES','').split(':') if b) # the run's admitted bundles, as the file view has them
+        self.allowed_roots=(*(Path(base) for root in self.roots for base in view_bases(root)),bundle,*admitted)
         self.shared_cache=shared_cache; self.cached_images={}
         self.translation_cache=getattr(machine,'translation_cache',None)
         if self.translation_cache is not None:
@@ -438,7 +439,9 @@ class Loader:
                 for path in getattr(owner,'info',{}).get('rpaths',()):
                     expanded=audit.expand(path,owner.path,self.main.path)
                     if path.startswith('@'): candidates.append(Path(expanded)/name[len('@rpath/'):])
-                    else: candidates.extend(r/expanded.lstrip('/')/name[len('@rpath/'):] for r in self.roots)
+                    else: # under each root, then at its own absolute path, as an absolute install name is (below); the containment check still applies.
+                        # Measured need 2026-12-06: a program linked with -rpath <Xcode toolchain>/usr/lib, to load the real sourcekitd.framework.
+                        candidates.extend(r/expanded.lstrip('/')/name[len('@rpath/'):] for r in self.roots);candidates.append(Path(expanded)/name[len('@rpath/'):])
         elif name.startswith('/'):
             # In the view under each root, and at its own absolute path: the app bundle appears there, as the kernel's host_path shows it, so real
             # plugin loads by full path resolve. The containment check below keeps every other host path out.

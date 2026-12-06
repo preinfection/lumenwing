@@ -342,6 +342,28 @@ class SpawnTests(unittest.TestCase):
             try:result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
             finally:base.SYMBOLS.remove('_getrusage')
             self.assertEqual(result['exitCode'],42,result.get('stderr'))
+    def test_sigaltstack_is_kept_per_thread_and_longjmp_reset_succeeds(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=self.folder(name)
+            source=r'''typedef struct{void*sp;unsigned long size;int flags;}stk;
+            static char area[65536];
+            int main(void){
+                int (*alt)(const stk*,stk*)=(void*)N_sigaltstack;stk old={0},mine={area,sizeof area,0},tiny={area,100,0},bad={area,sizeof area,8};
+                int (*setjmp_)(int*)=(void*)N_setjmp;void (*longjmp_)(int*,int)=(void*)N_longjmp;static int jb[48];static volatile int jumped;
+                if(alt(0,&old)||old.flags!=4||old.sp||old.size)return 70;      /* none yet: SS_DISABLE */
+                if(alt(&tiny,0)!=-1||ERRNO!=12)return 71;                    /* below MINSIGSTKSZ: ENOMEM */
+                if(alt(&bad,0)!=-1||ERRNO!=22)return 72;                     /* unknown flag: EINVAL */
+                if(alt(&mine,&old)||old.flags!=4)return 73;
+                if(alt(0,&old)||old.sp!=area||old.size!=sizeof area||old.flags!=0)return 74;
+                if(setjmp_(jb)==0){jumped=1;longjmp_(jb,1);}                   /* real longjmp sends sigreturn(NULL, UC_RESET_ALT_STACK) */
+                if(!jumped||alt(0,&old)||old.flags!=0||old.sp!=area)return 75;
+                return 42;
+            }'''
+            symbols=['_sigaltstack','_setjmp','_longjmp']
+            base.SYMBOLS.extend(symbols)
+            try:result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            finally:del base.SYMBOLS[-len(symbols):]
+            self.assertEqual(result['exitCode'],42,result.get('stderr'))
     def test_a_file_action_on_a_closed_descriptor_returns_ebadf_with_no_child(self):
         with tempfile.TemporaryDirectory() as name:
             root=self.folder(name);compile_guest(root,'Child',"int main(){return 1;}")

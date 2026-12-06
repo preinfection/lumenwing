@@ -104,7 +104,10 @@ class ProcessSupport:
         No parent folder or arbitrary host path is admitted.
         """
         bundle=kernel.file_roots[1] if kernel.file_roots else None
-        bundles=getattr(self,'view_bundles',())
+        # LUMENWING_VIEW_BUNDLES (':'-separated): app bundles the run admits for every task, as a Mac shows /Applications/Xcode.app to any program.
+        # Set by tools/cli/run_tool.py to the Xcode that DEVELOPER_DIR names; measured need 2026-12-06: real xcrun ("missing DEVELOPER_DIR path").
+        bundles=getattr(self,'view_bundles',None)
+        if bundles is None:bundles=tuple(os.path.realpath(b) for b in os.environ.get('LUMENWING_VIEW_BUNDLES','').split(':') if b)
         if bundle is not None and str(bundle) not in bundles:bundles=(*bundles,str(bundle))
         self.view_bundles=bundles;kernel.inherited_bundles=bundles
         kernel.view_allowed=None
@@ -175,6 +178,12 @@ class ProcessSupport:
         self.world=TaskWorld(kernel);kernel.process_support=self
         if carried is not None:self.world.restore(carried) # exec in place: the links, the bootstrap port and the rights passed through to children
         # launchd starts a Mac app with /dev/null on 0. Real Foundation's standard input handle is -1 without it, and real NSTask then cannot build its file actions (measured). Only with child tasks on. 1 and 2 stay the captured streams.
+        # LUMENWING_GUEST_STDIN_FD: a host pipe the first task reads as its standard input (tools/cli/run_tool.py --stdin-script, for a tool driven
+        # over stdin such as sourcekit-lsp). Taken once, so tasks it starts get /dev/null as launchd gives them.
+        stdin_fd=os.environ.pop('LUMENWING_GUEST_STDIN_FD',None)
+        if 0 not in self.files and stdin_fd is not None:
+            from arm64_mach import HostPipeEnd
+            self.files[0]=dict(path='(pipe)',host=None,directory=False,position=0,handle=HostPipeEnd(os.dup(int(stdin_fd)),False),access=0,pipe=True)
         if 0 not in self.files:self.files[0]=dict(path='/dev/null',host=os.devnull,directory=False,position=0,handle=open(os.devnull,'rb'),access=0) # self.files: attach hands these to the kernel just after this.
         if self.parent_link is not None:
             # The bootstrap port is inherited, so a child's launchd is the same one as its parent's.

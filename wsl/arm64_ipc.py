@@ -1012,6 +1012,31 @@ class IPCKernel(ThreadedMachVM):
             args=read_x(self.machine,8);event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args],thread=self.current.ident)
             self.record(event)
             return call(self,args,pc,event)
+        if number==53: # sigaltstack(ss, oss), xnu kern_sig.c: per thread. stack_t (LP64, 24 bytes): ss_sp, ss_size, int ss_flags. First needed 2026-12-06: dash.
+            # A new stack: flags only SS_DISABLE (4), else EINVAL; enabled with ss_size < MINSIGSTKSZ (32768) is ENOMEM; changing it while on it (SS_ONSTACK) is EPERM,
+            # never the case here as no handler runs on an alternate stack. The old one: as last set, else {0, 0, SS_DISABLE}.
+            new,old=read_x(self.machine,2);thread=self.current
+            event=dict(kind='bsd',number=53,pc=hex(pc),new=hex(new),old=hex(old));self.record(event)
+            current=getattr(thread,'sigaltstack',(0,0,4))
+            if new:
+                try:sp,size,flags=struct.unpack('<QQi4x',bytes(self.read(new,24)))
+                except (ValueError,UcError):return self.bsd_return(pc,event,0,14)
+                if flags&~4:return self.bsd_return(pc,event,0,22)
+                if not flags&4 and size<32768:return self.bsd_return(pc,event,0,12)
+            if old:
+                if not self.writable_pointer(old,24):return self.bsd_return(pc,event,0,14)
+                self.machine.mem_write(old,struct.pack('<QQi4x',*current))
+            if new:thread.sigaltstack=(sp,size,flags) if not flags&4 else (0,0,4)
+            return self.bsd_return(pc,event,0,0)
+        if number==184: # sigreturn(uctx, infostyle, token), xnu bsd/dev/arm/unix_signal.c. Infostyles UC_SET_ALT_STACK (0x40000000) and UC_RESET_ALT_STACK
+            # (0x80000000) only set or clear the thread's SS_ONSTACK and return 0, before anything is read: real libsystem longjmp sends the reset
+            # (first needed 2026-12-06: dash). Any other form returns from a signal handler, and BSD signals are not delivered here: stop by name.
+            uctx,style=read_x(self.machine,2);style&=0xffffffff;thread=self.current
+            event=dict(kind='bsd',number=184,pc=hex(pc),uctx=hex(uctx),infostyle=hex(style));self.record(event)
+            if style not in (0x40000000,0x80000000):raise ValueError(f'sigreturn with infostyle {style:#x} (a return from a signal handler) is not implemented')
+            sp,size,flags=getattr(thread,'sigaltstack',(0,0,4))
+            thread.sigaltstack=(sp,size,flags|1 if style==0x40000000 else flags&~1)
+            return self.bsd_return(pc,event,0,0)
         if number==117: # getrusage(who, struct rusage *), xnu kern_resource.c. First needed 2026-12-05: real clang-stat-cache timing itself.
             # RUSAGE_SELF 0 / RUSAGE_CHILDREN -1, else EINVAL. The values are this task's host process's (and its reaped children's): the real CPU time
             # it spent, which includes the emulator's own work. Layout (Darwin sys/resource.h, LP64, 144 bytes): ru_utime, ru_stime (timeval:
