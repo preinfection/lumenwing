@@ -483,7 +483,7 @@ class ProcessSupport:
             k._port(name);port=k.ports[name];port['transit_refs']=port.get('transit_refs',0)+1;port['send_transit']=port.get('send_transit',0)+1
             link.exported.setdefault(name,[0,0])[0]+=1
         from owned_child_cleanup import capture_owned_child
-        self.children[pid]=dict(pipe=reader,data=b'',path=request.guest_path,host_identity=capture_owned_child(pid))
+        self.children[pid]=dict(pipe=reader,data=b'',path=request.guest_path,host_identity=capture_owned_child(pid),request=request)
         for link_up in self.world.links:
             if link_up.label=='parent':link_up.send('forked',os.getpid())
         from arm64_codesign import TaskPaths;k.other_task_paths=getattr(k,'other_task_paths',None) or TaskPaths();k.other_task_paths[pid]=request.guest_path
@@ -555,6 +555,7 @@ class ProcessSupport:
             if report is None or not os.WIFEXITED(host):raise ValueError(f"Child {pid} ({child['path']}) ended without a result, host status {host:#x}")
             if report.get('error'):raise ValueError(f"Child {pid} ({child['path']}) stopped: {report['error']}")
             self.finished_children.append(dict(pid=pid,path=child['path'],exitCode=os.WEXITSTATUS(host),stdout=report.get('stdout',''),stderr=report.get('stderr','')))
+            import arm64_native_tools;arm64_native_tools.after_child(self.kernel,child,os.WEXITSTATUS(host)) # LUMENWING_TOOL_CACHE: keep a fresh SDK stat cache
             if status:self.kernel.machine.mem_write(status,struct.pack('<i',os.WEXITSTATUS(host)<<8))
             return pid
         return None

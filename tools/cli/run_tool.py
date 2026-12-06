@@ -49,7 +49,7 @@ def main():
         LUMENWING_GUEST_ARGS=shlex.join(a.arguments),LUMENWING_GUEST_ENV=' '.join(guest_env))
     for name in ('LUMENWING_SIM_METAL_TRACE','LUMENWING_SIM_METAL_RECORD','LUMENWING_SURFACE_PIXEL_LOG','LUMENWING_DYNARMIC_STATS',
                  'LUMENWING_NATIVE_TOOLS','LUMENWING_NATIVE_SWIFT','LUMENWING_NATIVE_TOOLS_LOG','LUMENWING_NATIVE_TOOLS_FALLBACK',
-                 'LUMENWING_NATIVE_TRIE','LUMENWING_NATIVE_TRIE_LIB'): # opt-in diagnostics and switches pass through
+                 'LUMENWING_NATIVE_TRIE','LUMENWING_NATIVE_TRIE_LIB','LUMENWING_TOOL_CACHE','LUMENWING_TOOL_CACHE_DIR'): # opt-in diagnostics and switches pass through
         if os.environ.get(name):env[name]=os.environ[name]
     if any(home.iterdir()):
         env['LUMENWING_WRITABLE_ROOT_SHARED']='1' # a prepared home (sources to build) is reused, as run.py does

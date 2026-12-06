@@ -36,6 +36,66 @@ MS_REC,MS_PRIVATE,MS_BIND=0x4000,0x40000,0x1000
 
 def enabled():return os.environ.get('LUMENWING_NATIVE_TOOLS')=='1'
 
+# --- SDK stat cache reuse (LUMENWING_TOOL_CACHE=1) -------------------------------------------------------------------------------
+# xcodebuild runs `clang-stat-cache <SDK> -o <DerivedData>/SDKStatCaches.noindex/<name>.sdkstatcache` (15 MB for the 27.2 macOS SDK):
+# 49 s emulated in a Hello build, every build with fresh DerivedData. Measured 2026-12-06: with the output already present the tool
+# itself only prints "Failed to create FS event stream. Considering the cache up-to-date." (no FSEvents here) and leaves it
+# byte-identical, after 16.6 s of start-up. So: an existing output -> exit 0 at once (the tool's own verdict); a missing one -> a stored
+# copy for this exact SDK (keyed by its path, mtime and SDKSettings) is copied in; none stored -> Apple's tool runs and its result is
+# stored when it exits 0 (after_child, in the parent).
+def tool_cache_enabled():return os.environ.get('LUMENWING_TOOL_CACHE')=='1'
+
+def tool_cache_dir():
+    return os.environ.get('LUMENWING_TOOL_CACHE_DIR') or os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'),'lumenwing','tool-cache')
+
+def stat_cache_job(kernel,request):
+    """(host SDK, guest output, host output, store path) for a clang-stat-cache spawn of the form xcodebuild uses, else None."""
+    if not request.host_path.endswith(TOOLCHAIN_SUFFIX+'clang-stat-cache'):return None
+    args=list(request.argv[1:])
+    if '-o' in args:
+        i=args.index('-o')
+        if i+1>=len(args):return None
+        output=args[i+1];rest=args[:i]+args[i+2:]
+    else:output,rest=(args[1],args[:1]) if len(args)==2 else (None,args)
+    if output is None or len(rest)!=1 or rest[0].startswith('-'):return None
+    sdk=kernel.host_path(rest[0]);host_output=kernel.writable_host(output)
+    if sdk is None or host_output is None or not os.path.isdir(sdk):return None
+    import hashlib
+    identity=[os.path.realpath(sdk),os.stat(sdk).st_mtime_ns]
+    for name in ('SDKSettings.json','SDKSettings.plist'):
+        try:info=os.stat(os.path.join(sdk,name));identity+=[name,info.st_size,info.st_mtime_ns]
+        except OSError:pass
+    key=hashlib.sha256(repr(identity).encode()).hexdigest()[:32]
+    return sdk,output,host_output,os.path.join(tool_cache_dir(),'sdkstatcache-'+key)
+
+def reuse_stat_cache(process,request):
+    """In a forked spawn child: answer a clang-stat-cache run from what is already there; False when Apple's tool must run."""
+    job=stat_cache_job(process.kernel,request)
+    if job is None:return False
+    _,_,host_output,store=job
+    if not os.path.isfile(host_output):
+        if not os.path.isfile(store):return False
+        import shutil
+        os.makedirs(os.path.dirname(host_output),exist_ok=True)
+        shutil.copyfile(store,host_output+'.lumenwing-tmp');os.replace(host_output+'.lumenwing-tmp',host_output)
+    log=os.environ.get('LUMENWING_NATIVE_TOOLS_LOG')
+    if log:
+        try:
+            with open(log,'a') as stream:stream.write(json.dumps(dict(tool='clang-stat-cache',reused=True,output=job[1]))+'\n')
+        except OSError:pass
+    process.report_and_exit(0)
+
+def after_child(kernel,child,status):
+    """In the parent, when a child has been reaped: store a fresh SDK stat cache Apple's tool just wrote (exit status 0)."""
+    if not tool_cache_enabled() or status!=0 or not child.get('request'):return
+    try:
+        job=stat_cache_job(kernel,child['request'])
+        if job is None or os.path.isfile(job[3]) or not os.path.isfile(job[2]):return
+        import shutil
+        os.makedirs(os.path.dirname(job[3]),exist_ok=True)
+        shutil.copyfile(job[2],job[3]+f'.{os.getpid()}');os.replace(job[3]+f'.{os.getpid()}',job[3])
+    except OSError:pass # a cache that cannot be written only means the next build scans again
+
 def native_for(host_path):
     """The native executable standing in for this Apple tool, or None."""
     if TOOLCHAIN_SUFFIX not in host_path:return None
@@ -122,6 +182,7 @@ def stdio(kernel):
 def run(process,request):
     """In a forked spawn child: run the native tool for request and exit through the child report. Returns False (and changes
     nothing) when this spawn is not routed; returns False after a recorded fallback, so the caller execs Apple's binary."""
+    if tool_cache_enabled():reuse_stat_cache(process,request) # exits this child when the stat cache can be reused
     if not enabled():return False
     native=native_for(request.host_path)
     if native is None:return False
