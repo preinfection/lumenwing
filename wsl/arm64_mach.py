@@ -621,6 +621,9 @@ class MachVM:
         table['kern.maxproc']=((1,6),struct.pack('<i',8000))
         table['kern.maxprocperuid']=((1,30),struct.pack('<i',5333))
         table['kern.maxfiles']=((1,7),struct.pack('<i',245760))        # KERN_MAXFILES; also this kernel's own generous choice
+        # KERN_ARGMAX 8: ARG_MAX of sys/syslimits.h, 1024*1024 on macOS. Asked 2026-12-05 by real clang 21 before it spawns ld, to decide
+        # whether the link line needs a response file. Nothing here enforces it.
+        table['kern.argmax']=((1,8),struct.pack('<i',1024*1024))
         table['kern.maxfilesperproc']=((1,29),struct.pack('<i',self._max_files_per_process)) # KERN_MAXFILESPERPROC
         # kern.num_files, open files system-wide: name only, so a dynamic OID of this kernel's own. The files this process has open, the only
         # ones this kernel sees; counted at each call.
@@ -1805,7 +1808,9 @@ class MachVM:
         # page cache; the mapping still exposes the file's actual bytes.
         # Linux may cache its backing file independently.
         if flags&0x400:event['noGuestPageCache']=True
-        if flags&~(0x1000|0x10|0x2|0x1|0x40000|0x4000|0x2000|0x400|0x200|0x800):
+        # MAP_NORESERVE 0x40: no swap reservation. xnu accepts it and has no reservation to skip, so it changes nothing.
+        # Measured asker 2026-12-05: real clang 21 -cc1 mapping its source file (LLVM MemoryBuffer, flags 0x46042).
+        if flags&~(0x1000|0x10|0x2|0x1|0x40000|0x4000|0x2000|0x400|0x200|0x800|0x40):
             raise ValueError(f'mmap flags {flags:#x} are not implemented')
         # MAP_JIT uses anonymous private backing. Follow kern_mman.c's
         # invalid-combination checks before allocating anything. This runtime

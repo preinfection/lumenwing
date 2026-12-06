@@ -631,7 +631,11 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         runner.run(execution_entry,sentinel,result,instructions,timeout_us)
         # A spawned child's main returned: as a Mac's start code does, call real libSystem exit(), which flushes stdio and runs atexit. Without it, a real tool's printf output is lost (measured, real xcode-select). Only a spawned child, so other runs end as before.
         process=kernel.__dict__.get('process_support')
-        if process is not None and process.child_report is not None and result['exitCode'] is None and machine.reg_read(UC_ARM64_REG_PC)==sentinel and cache is not None:
+        # LUMENWING_EXIT_THROUGH_LIBSYSTEM=1 does the same for the top-level program: a one-shot command-line tool (tools/cli/run_tool.py) whose
+        # buffered stdout was otherwise lost (measured 2026-12-05: a clang-built hello's puts printed nothing). Off by default so a
+        # simulator boot client, whose host services outlive its main, ends exactly as before.
+        through_libsystem=process is not None and process.child_report is not None or os.environ.get('LUMENWING_EXIT_THROUGH_LIBSYSTEM')=='1'
+        if through_libsystem and result['exitCode'] is None and machine.reg_read(UC_ARM64_REG_PC)==sentinel and cache is not None:
             machine.reg_write(UC_ARM64_REG_LR,sentinel)
             runner.run(cache.lookup('/usr/lib/libSystem.B.dylib','_exit'),sentinel,result,instructions,timeout_us) # x0 still holds main's return value.
         if result['exitCode'] is None:

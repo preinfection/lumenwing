@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Run one macOS command-line tool (clang, swift-frontend, ld, xcodebuild...) under Lumenwing.
+
+Usage (WSL, root): run_tool.py [--cores 1] [--seconds 600] [--home DIR] [--cwd DIR] -- /path/to/tool args...
+
+Each run gets its own folder in --run-directory (launch.log = the tool's output, trace.json) and,
+unless --home is given, a fresh empty writable root. Runs in its own cgroup capped at --cores CPUs,
+so it can sit beside a simulator boot. Exit status = the tool's.
+"""
+import argparse,json,os,pathlib,shlex,subprocess,sys,tempfile,uuid
+
+ROOT=pathlib.Path(__file__).resolve().parents[2]
+DEVELOPER='/root/macrun-apps/Xcode27_2/Xcode.app/Contents/Developer'
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--assets',type=pathlib.Path,default=pathlib.Path('/root/macrun-tools'))
+    p.add_argument('--runtime',type=pathlib.Path,default=pathlib.Path('/root/macrun-tools/first-launch-27.2-lean'))
+    p.add_argument('--backend-directory',type=pathlib.Path)
+    p.add_argument('--home',type=pathlib.Path)
+    p.add_argument('--cwd',help='guest working directory')
+    p.add_argument('--env',action='append',default=[],help='extra guest NAME=value')
+    p.add_argument('--cores',type=float,default=1)
+    p.add_argument('--memory-gb',type=float,default=4)
+    p.add_argument('--seconds',type=int,default=600)
+    p.add_argument('--run-directory',type=pathlib.Path,default=pathlib.Path('/root/macrun-prof/cli'))
+    p.add_argument('tool');p.add_argument('arguments',nargs=argparse.REMAINDER)
+    a=p.parse_args()
+    if a.arguments[:1]==['--']:a.arguments=a.arguments[1:]
+    tool=pathlib.Path(a.tool)
+    if not tool.is_file():p.error(f'tool not found: {tool}')
+    a.run_directory.mkdir(parents=True,exist_ok=True)
+    run=pathlib.Path(tempfile.mkdtemp(prefix=tool.name+'-',dir=a.run_directory));(run/'live').mkdir()
+    home=(a.home or run/'home').resolve();home.mkdir(parents=True,exist_ok=True)
+    guest_env=['DEVELOPER_DIR='+DEVELOPER,'HOME=/var/root','TMPDIR=/tmp/',*a.env]
+    env={k:v for k,v in os.environ.items() if not k.startswith(('MACRUN_','LUMENWING_'))}
+    env.update(PYTHONPATH=str(a.assets/'arm64-deps'),PYTHONDONTWRITEBYTECODE='1',
+        LIBUNICORN_PATH=str(a.backend_directory or a.assets/'dynarmic-unicorn'),
+        LUMENWING_FAST_MEMORY='1',LUMENWING_CACHE_MAP_WHOLE='1',LUMENWING_FAST_REGISTERS='1',LUMENWING_NATIVE_THREAD_CONTEXT='1',
+        LUMENWING_TCG_DYLD='1',LUMENWING_NATIVE_SELECTOR='1',LUMENWING_NATIVE_PAC_INTERRUPT='1',LUMENWING_NATIVE_CLOCK='1',
+        LUMENWING_PAC_LIBRARY=str(a.assets/'unicorn-fast/libmacrun_pac_service.so'),LUMENWING_NATIVE_TLV=str(a.assets/'unicorn-fast/libmacrun_tlv_v1.so'),
+        LUMENWING_CYTHON_DIR='',LUMENWING_WARM_FRAMEWORKS='0',LUMENWING_START_SLOTS='2',LUMENWING_FRESH_CODE='0',
+        LUMENWING_SPAWN_CHILDREN='1',LUMENWING_CODESIGN='1',LUMENWING_FILE_EXTENSIONS='1',LUMENWING_EXIT_THROUGH_LIBSYSTEM='1',
+        LUMENWING_WRITABLE_ROOT=str(home),LUMENWING_PROC_REGISTRY=str(run/'procs'),
+        LUMENWING_LIVE_DIR=str(run/'live'),LUMENWING_CHILD_WATCH=str(run/'live'),LUMENWING_LAUNCHD_LOG=str(run/'launchd.jsonl'),
+        LUMENWING_GUEST_ARGS=shlex.join(a.arguments),LUMENWING_GUEST_ENV=' '.join(guest_env))
+    if any(home.iterdir()):
+        env['LUMENWING_WRITABLE_ROOT_SHARED']='1' # a prepared home (sources to build) is reused, as run.py does
+        # A fresh home gets a Mac's /tmp and /var links from arm64-experiment; a prepared one must have them too, or a file one process
+        # writes to /tmp (writes always map /tmp to /private/tmp) is invisible to the next one's reads. Measured: ld could not open clang's /tmp/*.o.
+        for name in ('tmp','var'):
+            (home/'private'/name).mkdir(parents=True,exist_ok=True)
+            if not (home/name).is_symlink():(home/name).symlink_to('private/'+name)
+    if a.cwd:env['LUMENWING_GUEST_CWD']=a.cwd
+    command=[sys.executable,'-u',str(ROOT/'wsl/arm64-experiment.py'),str(tool),'--native-runtime','--host-bridge','--unsigned-pac',
+        '--memory-mb','4096','--wall-seconds',str(a.seconds),'--timeout-us',str(a.seconds*1000000),
+        '--shared-cache',str(a.assets/'runtime-assets/dyld-cache/dyld_shared_cache_arm64e'),'--trace',str(run/'trace.json')]
+    for root in (a.runtime,a.assets/'xcode-system-resources-27.2',a.assets/'os-files-27.2'):
+        command+=['--library-root',str(root)]
+    group=pathlib.Path('/sys/fs/cgroup')/('lumenwing-cli-'+uuid.uuid4().hex[:8]);group.mkdir()
+    (group/'cpu.max').write_text(f'{int(a.cores*100000)} 100000');(group/'memory.max').write_text(str(int(a.memory_gb*(1<<30))))
+    def join():(group/'cgroup.procs').write_text(str(os.getpid()))
+    print(run,flush=True)
+    try:
+        with (run/'launch.log').open('w') as log:
+            child=subprocess.Popen(command,env=env,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,
+                                   start_new_session=True,preexec_fn=join)
+            # A gap in any process (the tool or a child it spawns, such as clang -cc1 or ld) writes stop.json and parks
+            # for a live repair. A one-shot tool run has nobody to repair it: report the stop and end the run.
+            status=None
+            while status is None:
+                try:status=child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    stops=sorted((run/'live').rglob('stop.json'))
+                    if stops:
+                        for stop in stops:
+                            try:error=json.loads(stop.read_text()).get('error')
+                            except (OSError,ValueError):error='(unreadable)'
+                            print(f'STOP {stop.parent.relative_to(run)}: {error}',flush=True)
+                        status=125
+    finally:
+        try:(group/'cgroup.kill').write_text('1')
+        except OSError:pass
+    (run/'exit').write_text(str(status))
+    return status
+
+if __name__=='__main__':raise SystemExit(main())
