@@ -1200,10 +1200,12 @@ class MachVM:
             if not flags&0x200 and not os.path.exists(host):event.update(returnValue=2);self.bsd_finish(pc,2,True);return
             descriptor,error=self.open_writable('/posix-shm/'+name,host,flags&~0x400 if os.path.exists(host) and not flags&0x400 else flags,args[2]&0o7777)
             event.update(returnValue=error or descriptor);self.bsd_finish(pc,error if error else descriptor,bool(error));return
-        if number==54: # ioctl: only the terminal query behind isatty.
+        if number==54: # ioctl: only terminal queries. FIODTYPE, TIOCGETA (isatty), TIOCGWINSZ (terminal size; real derq asks it of stdin).
             descriptor,request=args[0]&0xffffffff,args[1]&0xffffffff
-            if request not in (0x4004667a,0x40487413):raise ValueError(f'ioctl request {request:#x} on descriptor {descriptor} is not implemented') # FIODTYPE, TIOCGETA
-            error=25 if descriptor in (1,2) else 9 # Captured streams are not terminals: ENOTTY, else EBADF.
+            if request not in (0x4004667a,0x40487413,0x40087468):raise ValueError(f'ioctl request {request:#x} on descriptor {descriptor} is not implemented')
+            # No descriptor here is a terminal: the standard streams (captured, a pipe or /dev/null) and open files answer ENOTTY, as xnu's
+            # non-tty ioctl does; a closed descriptor is EBADF.
+            error=25 if descriptor in (0,1,2) or descriptor in getattr(self,'files',{}) else 9
             event.update(returnValue=error);self.bsd_finish(pc,error,True);return
         if number==33 and not args[0]: # access(NULL, mode): xnu copyinstr fails, EFAULT. Measured 2026-11-30 from the iOS 27.2 simulator's libSystem initializer.
             return self.bsd_return(pc,event,0,14)
