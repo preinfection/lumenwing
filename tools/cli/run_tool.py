@@ -47,7 +47,7 @@ def main():
         LUMENWING_WRITABLE_ROOT=str(home),LUMENWING_PROC_REGISTRY=str(run/'procs'),
         LUMENWING_LIVE_DIR=str(run/'live'),LUMENWING_CHILD_WATCH=str(run/'live'),LUMENWING_LAUNCHD_LOG=str(run/'launchd.jsonl'),
         LUMENWING_GUEST_ARGS=shlex.join(a.arguments),LUMENWING_GUEST_ENV=' '.join(guest_env))
-    for name in ('LUMENWING_SIM_METAL_TRACE','LUMENWING_SIM_METAL_RECORD','LUMENWING_SURFACE_PIXEL_LOG'): # opt-in diagnostics pass through
+    for name in ('LUMENWING_SIM_METAL_TRACE','LUMENWING_SIM_METAL_RECORD','LUMENWING_SURFACE_PIXEL_LOG','LUMENWING_DYNARMIC_STATS'): # opt-in diagnostics pass through
         if os.environ.get(name):env[name]=os.environ[name]
     if any(home.iterdir()):
         env['LUMENWING_WRITABLE_ROOT_SHARED']='1' # a prepared home (sources to build) is reused, as run.py does

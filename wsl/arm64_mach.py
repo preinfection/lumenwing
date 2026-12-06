@@ -393,12 +393,10 @@ class MachVM:
         manifest=(Path(host) if host else cache.path).parent.parent/'BuildManifest.plist'
         if manifest.is_file():
             if str(manifest) not in _BUILDS: # 9% of an iOS process's start when parsed each time; forked tasks inherit it
-                if os.environ.get('LUMENWING_COMPACT_BUILD_MANIFEST')=='1':
-                    from arm64_build_manifest import product_build_version
-                    with manifest.open('rb') as file:_BUILDS[str(manifest)]=product_build_version(file)
-                else:
-                    import plistlib
-                    with manifest.open('rb') as file:_BUILDS[str(manifest)]=plistlib.load(file).get('ProductBuildVersion')
+                # Measured 2026-12-06: the 27.2 manifest is 31 MB and takes 2.5 s to parse, in every spawned tool of a build. The answer
+                # is kept on disk, keyed by the file's identity (size, mtime, inode), so each later process reads it at once.
+                from arm64_build_manifest import cached_product_build_version
+                _BUILDS[str(manifest)]=cached_product_build_version(manifest,os.environ.get('LUMENWING_COMPACT_BUILD_MANIFEST')=='1')
             self.os_build=_BUILDS[str(manifest)]
         # libsyscall/mach/mach_init.c uses these public ABI globals. Core
         # provider libraries are bridged, so establish the virtual kernel's
