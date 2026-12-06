@@ -767,6 +767,9 @@ class MachVM:
     def writable_host(self,path,depth=0):
         """The host path of a guest path inside the opt-in writable home (LUMENWING_WRITABLE_ROOT), else None. /var and /tmp are links on a Mac, so they count; .. cannot climb out."""
         root=self.__dict__.get('writable_root')
+        # A relative path names a file in the working directory, as host_path resolves it. Measured 2026-12-06: real ld's access("hello", W_OK)
+        # on its existing output answered EROFS, so a second link over the same output failed ("ld: can't write output file").
+        if root is not None and not path.startswith('/') and self.working_directory:path=os.path.join(self.working_directory,path)
         if root is None or not path.startswith('/'):return None
         guest=os.path.normpath('/'+path.lstrip('/'))
         if guest=='/var' or guest.startswith('/var/') or guest=='/tmp' or guest.startswith('/tmp/'):guest='/private'+guest
@@ -2280,7 +2283,8 @@ class MachVM:
                 path,error=self.at_path(args[0]&0xffffffff,path)
                 if error:return 0,error
             event.update(path=path)
-            if not path.startswith('/'):raise ValueError(f'BSD call {number} on relative path {path!r} is not implemented')
+            if not path.startswith('/') and self.working_directory:path=os.path.normpath(os.path.join(self.working_directory,path)) # relative: from the working directory, as xnu's namei (measured: real ld unlinking its old output)
+            if not path.startswith('/'):raise ValueError(f'BSD call {number} on relative path {path!r} with no working directory is not implemented')
             # unlinkat: AT_REMOVEDIR 0x80 removes a directory, xnu sys/fcntl.h; 0x800 AT_SYMLINK_NOFOLLOW_ANY is ELOOP for a symlink anywhere, as faccessat and fstatat here. Measured asker: real libsystem_sandbox, under real lsd's real startup.
             if number==472 and args[2]&0xffffffff&~0x880:raise ValueError(f'unlinkat flags {args[2]&0xffffffff:#x} are not implemented: {path}')
             if number==472 and args[2]&0x800 and self.symlink_in_path(path,False):return 0,62

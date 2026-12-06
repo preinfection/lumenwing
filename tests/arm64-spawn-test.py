@@ -364,6 +364,32 @@ class SpawnTests(unittest.TestCase):
             try:result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
             finally:del base.SYMBOLS[-len(symbols):]
             self.assertEqual(result['exitCode'],42,result.get('stderr'))
+    def test_relative_paths_in_the_writable_home_are_writable_and_removable(self):
+        # Measured 2026-12-06: a second link over the same output failed: real ld's access("hello", W_OK) answered EROFS, then
+        # unlink("hello") stopped (relative paths). Both now resolve from the working directory, as host_path does.
+        with tempfile.TemporaryDirectory() as name:
+            root=self.folder(name);home=pathlib.Path(name)/'home';work=home/'private/var/root/w';work.mkdir(parents=True)
+            (work/'out').write_bytes(b'old')
+            source=r'''int main(void){
+                int (*access_)(const char*,int)=(void*)N_access;int (*unlink_)(const char*)=(void*)N_unlink;int (*chdir_)(const char*)=(void*)N_chdir;
+                if(chdir_("/private/var/root/w"))return 70;
+                if(access_("out",2)!=0)return 71;          /* W_OK on an existing writable file: not EROFS */
+                if(unlink_("out")!=0)return 72;            /* a relative unlink in the working directory */
+                if(access_("out",0)!=-1||ERRNO!=2)return 73;
+                return 42;
+            }'''
+            symbols=['_access','_unlink','_chdir']
+            base.SYMBOLS.extend(symbols)
+            saved={k:os.environ.get(k) for k in ('LUMENWING_WRITABLE_ROOT','LUMENWING_WRITABLE_ROOT_SHARED')}
+            os.environ.update(LUMENWING_WRITABLE_ROOT=str(home),LUMENWING_WRITABLE_ROOT_SHARED='1') # a prepared home, as run_tool uses
+            try:result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            finally:
+                del base.SYMBOLS[-len(symbols):]
+                for k,v in saved.items():
+                    if v is None:os.environ.pop(k,None)
+                    else:os.environ[k]=v
+            self.assertEqual(result['exitCode'],42,result.get('stderr'))
+            self.assertFalse((work/'out').exists())
     def test_a_file_action_on_a_closed_descriptor_returns_ebadf_with_no_child(self):
         with tempfile.TemporaryDirectory() as name:
             root=self.folder(name);compile_guest(root,'Child',"int main(){return 1;}")
