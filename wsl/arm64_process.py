@@ -471,6 +471,9 @@ class ProcessSupport:
             self.other_task_paths={parent:k.main_path} # The parent's path, kept for the new image's kernel.
             if self.file_extensions is not None:self.file_extensions=self.file_extensions.fork()
             keep_parent_shared()
+            # LUMENWING_NATIVE_TOOLS=1: an Xcode compiler runs as its native Linux build and this child exits through its report;
+            # otherwise (or after a recorded fallback) the requested image is built here as usual.
+            import arm64_native_tools;arm64_native_tools.run(self,request)
             raise request
         os.close(writer);os.set_blocking(reader,False);theirs.close()
         link=self.world.add(ours,f'child {pid}')
