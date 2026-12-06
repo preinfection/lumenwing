@@ -4,7 +4,7 @@ Single-plane CPU buffers only. Metadata offsets come from the real client's
 getters and its 3176-byte create/lookup result, copied into client+112. Unsupported
 selectors/layouts stop with evidence; creating a surface never publishes a frame.
 """
-import ctypes,json,os,pathlib,struct,zlib
+import ctypes,json,os,pathlib,struct,time,zlib
 from dataclasses import dataclass
 from arm64_mach import HostRegion
 from unicorn import UC_HOOK_MEM_WRITE
@@ -93,6 +93,16 @@ class Surface:
     locks:int=0
     generation:int=0
     has_writes:bool=False
+
+def log_pixels(surface,path):
+    """Diagnostic, opt-in (LUMENWING_SURFACE_PIXEL_LOG=file): at each unlock of a screen-sized surface, one JSON line with its CRC and how many
+    pixels have any colour (B, G or R not zero; alpha ignored, so opaque black counts as black). Shows where a frame's pixels go missing."""
+    if surface.width*surface.height<100000 or surface.bytes_per_element!=4:return
+    data=ctypes.string_at(surface.region.address,surface.stride*surface.height)
+    colour=sum(1 for b,g,r in zip(data[0::4*97],data[1::4*97],data[2::4*97]) if b or g or r)*97 # every 97th pixel, scaled
+    line=json.dumps(dict(at=round(time.time(),3),pid=os.getpid(),surface=surface.id,seed=surface.seed,size=[surface.width,surface.height],
+                         crc=zlib.crc32(data),colouredPixels=colour))
+    with open(path,'a') as out:out.write(line+'\n')
 
 def touched(surface):
     """Whether the guest has written pixels. With a write hook, the hook keeps has_writes. In fast memory mode there is none: compare the bytes with the last look."""
@@ -277,6 +287,7 @@ class Manager:
             ctypes.memmove(surface.control.address+12,struct.pack('<I',surface.seed),4)
         if seed_pointer:self.kernel.machine.mem_write(seed_pointer,struct.pack('<I',surface.seed))
         self.kernel.record(dict(kind='iosurface',action='lock' if index==2 else 'unlock',id=ident,seed=surface.seed,guestWrites=touched(surface)))
+        if index==3 and os.environ.get('LUMENWING_SURFACE_PIXEL_LOG'):log_pixels(surface,os.environ['LUMENWING_SURFACE_PIXEL_LOG'])
         if index==3 and ident in self.publications:
             settings=self.publications[ident]
             self.publish(ident,window_id=settings['window_id'],frame_dir=settings['directory'],source=settings['source'])

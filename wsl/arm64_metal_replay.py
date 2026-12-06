@@ -29,7 +29,8 @@ ALLOWED.update({'render_encoder_draw_primitives','render_encoder_draw_indexed_pr
 
 
 class Replay:
-    def __init__(self,folder,native,loader,cache,save_readbacks=None):
+    def __init__(self,folder,native,loader,cache,save_readbacks=None,allow_incomplete=False):
+        self.allow_incomplete=allow_incomplete # a recording cut off by its task's end (a simulator boot stopped by signal) has no closing record
         self.root=Path(folder);self.native=native;self.loader=loader;self.cache=str(cache)
         self.handles={};self.kinds={};self.functions={};self.blobs=OrderedDict();self.total=0
         self.seen={};self.cached_bytes=0
@@ -115,10 +116,17 @@ class Replay:
     def run(self):
         path=self.root/'calls.jsonl'
         if path.stat().st_size>64*1024*1024:raise ValueError('Recorded Metal metadata exceeds 64 MiB')
-        rows=[json.loads(line) for line in path.read_text().splitlines()]
+        lines=path.read_text().splitlines();rows=[]
+        for index,line in enumerate(lines):
+            try:rows.append(json.loads(line))
+            except ValueError:
+                if self.allow_incomplete and index==len(lines)-1:break # a last line cut mid-write
+                raise
+        complete=bool(rows) and rows[-1].get('completed') is True
         if (not rows or rows[0].get('format')!='macrun-metal-calls' or rows[0].get('version')!=1
-                or rows[0].get('pointer_bits')!=64 or rows[-1].get('completed') is not True):
+                or rows[0].get('pointer_bits')!=64 or not (complete or self.allow_incomplete)):
             raise ValueError('Metal recording is unsupported or incomplete')
+        if not complete:rows.append(dict(completed=False)) # replay every recorded call; the loop below stops before the last row
         started=time.perf_counter_ns();previous_readback=started
         for row in rows[1:-1]:
             if 'buffer_write' in row:
@@ -140,6 +148,10 @@ class Replay:
                 values=(c.c_double*4)();available=bool(timing(args[0],values))
                 self.gpu_times.append(dict(readbacks_seen=len(self.readbacks),available=available,
                     gpu_duration_ms=(values[1]-values[0])*1000 if available and values[1]>=values[0]>0 else None))
+            if name=='command_buffer_wait_until_completed':
+                # A simulator task's bridge polls (arm64_metal_wait) and records the guest's own timeout, which may be 1 ms;
+                # replay waits as long as a frame can take instead (measured 2026-12-06: replay timed out at the recorded 1).
+                args[1]=max(int(args[1] or 0),60000)
             before=time.perf_counter_ns();answer=fn(*args);after=time.perf_counter_ns()
             count,elapsed=self.times.get(name,(0,0));self.times[name]=(count+1,elapsed+after-before);self.calls+=1
             if name.endswith('_release') or name in ENCODER_ENDS:

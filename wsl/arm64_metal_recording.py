@@ -54,7 +54,8 @@ class Recording:
     def __init__(self,folder,native):
         self.root=Path(folder);self.root.mkdir(parents=True,exist_ok=False)
         (self.root/'blobs').mkdir()
-        self.log=(self.root/'calls.jsonl').open('w',encoding='utf8')
+        # Line-buffered: a simulator task ends by signal or exit without closing this, and a buffered log was found empty (2026-12-06).
+        self.log=(self.root/'calls.jsonl').open('w',encoding='utf8',buffering=1)
         self.native=native;self.functions={};self.handles={};self.kinds={}
         self.dependencies={};self.buffers={};self.snapshots={};self.next_handle=1
         self.retained=0;self.records=0;self.closed=False

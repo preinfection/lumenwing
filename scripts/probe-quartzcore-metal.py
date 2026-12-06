@@ -567,6 +567,11 @@ def attach_metal_backend(kernel):
                 raise RuntimeError(f"{call}: {error()!r}")
             if not mapped:
                 m.mem_write(b, bytes(data))
+            if args.trace_calls:
+                # What the GPU produced and where it went: a frame of zeros is a transparent render, not a lost copy.
+                got = bytes(data) if not mapped else c.string_at(target, size)
+                print("HOST_METAL_READBACK", dict(destination=hex(b), size=size, row=d, mapped=bool(mapped), region=dimensions[:6],
+                      nonzero_bytes=size - got.count(0), alpha_nonzero=sum(1 for x in got[3::4] if x)), flush=True)
         elif call == "_xm2v_command_buffer_status":
             result = signature(call[6:], c.c_uint32, ptr)(resource(a, "command_buffer"))
         elif call == "_xm2v_command_buffer_error":

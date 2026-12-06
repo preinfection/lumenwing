@@ -46,8 +46,12 @@ def load_component(config):
     options = argparse.Namespace(
         repo=repo, scout=Path(config['scout']), out=work/'bridge',
         bridge_library=None if remote else Path(config['backend']),
-        width=1, height=1, trace_calls=False, split_render_begin=False,
-        native_window=False, record_metal_calls=None, metal_remote_descriptor=Path(remote) if remote else None,
+        # LUMENWING_SIM_METAL_TRACE=1: print every bridged Metal call (HOST_METAL / SHADER lines) of the simulator's Metal host tasks.
+        width=1, height=1, trace_calls=os.environ.get('LUMENWING_SIM_METAL_TRACE')=='1', split_render_begin=False,
+        # LUMENWING_SIM_METAL_RECORD=<folder>: record each Metal host task's exact bridge calls and payloads into <folder>/metal-<pid>,
+        # for offline replay with scripts/replay-metal-calls.py (private: they hold the guest's shaders and pixels).
+        native_window=False, metal_remote_descriptor=Path(remote) if remote else None,
+        record_metal_calls=(Path(os.environ['LUMENWING_SIM_METAL_RECORD'])/f'metal-{os.getpid()}') if os.environ.get('LUMENWING_SIM_METAL_RECORD') else None,
         inline_metal_calls=False,
     )
     entry = repo/'scripts'/'probe-quartzcore-metal.py'
