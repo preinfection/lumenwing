@@ -8,7 +8,9 @@
 #include <bit>
 #include <bitset>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -413,7 +415,11 @@ struct Runtime::Impl final : Dynarmic::A64::UserCallbacks {
         if(active && active->native_clock && !stepping && immediate==0x80U &&
                 (jit->GetRegister(16)==0xfffffffdULL || jit->GetRegister(16)==0xfffffffcULL)){
             const auto now=guest_clock.now();
-            if(active->clock_deadline && now<active->clock_deadline){jit->SetRegister(0,now);return;}
+            if(active->clock_deadline && now<active->clock_deadline){
+                // Mach ticks as guest_clock.py gives them: Apple silicon's 24 MHz (ns*3/125) unless LUMENWING_NS_MACH_TICKS=1.
+                static const bool ns_ticks=[]{const char* v=std::getenv("LUMENWING_NS_MACH_TICKS");return v && std::string_view(v)=="1";}();
+                jit->SetRegister(0,ns_ticks?now:now/125*3+now%125*3/125);return;
+            }
             active->clock_resume_pending=true;
         }
         halt(StopReason::supervisor_call,0,immediate);

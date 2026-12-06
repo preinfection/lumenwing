@@ -862,7 +862,7 @@ int main(void){
     unsigned long second=absolute();
     if(!first||second<=first)return 90;
     if(continuous()<second)return 91;
-    if(timebase(info)||info[0]!=1||info[1]!=1)return 92;
+    if(timebase(info)||info[0]!=125||info[1]!=3)return 92; /* Apple silicon: a 24 MHz counter */
     return 42;
 }''',['_mach_absolute_time','_mach_continuous_time','_mach_timebase_info'])
         self.assertEqual(result['exitCode'],42)

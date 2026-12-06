@@ -1573,7 +1573,7 @@ class MachVM:
                     event.update(returnValue=14);self.bsd_finish(pc,14,True);return
             if timeval:self.machine.mem_write(timeval,struct.pack('<qi4x',now//1000000000,(now//1000)%1000000))
             if zone:self.machine.mem_write(zone,bytes(8)) # UTC with no daylight rule.
-            if absolute:self.machine.mem_write(absolute,struct.pack('<Q',guest_time.monotonic_ns()))
+            if absolute:self.machine.mem_write(absolute,struct.pack('<Q',guest_time.mach_ticks()))
             event.update(returnValue=0);self.bsd_finish(pc,0);return
         if number==165: # quotactl(path, cmd, id, addr), number from memory of syscalls.master. Measured asker: r75, after real Next on the new project form, on the way to the real in-process save panel. This kernel keeps no disk quotas on any volume: ENOTSUP, as for a volume without them.
             event.update(returnValue=45);self.bsd_finish(pc,45,True);return
@@ -2705,9 +2705,10 @@ class MachVM:
             offset+=length
         return bytes(16)
     def time_trap(self,number,pc,poll=True):
-        """arm64 machine-dependent clock traps: real host monotonic time, in one-nanosecond ticks."""
-        value=guest_time.monotonic_ns();self.record(dict(kind='machdep',number=number,pc=hex(pc),returnValue=value))
-        self.machine.reg_write(regs.UC_ARM64_REG_X0,value);self.machine.reg_write(regs.UC_ARM64_REG_PC,pc+4)
+        """arm64 machine-dependent clock traps: real host monotonic time, in mach ticks (guest_clock: 24 MHz, as on Apple silicon)."""
+        value=guest_time.monotonic_ns();ticks=guest_time.ticks_from_ns(value)
+        self.record(dict(kind='machdep',number=number,pc=hex(pc),returnValue=ticks))
+        self.machine.reg_write(regs.UC_ARM64_REG_X0,ticks);self.machine.reg_write(regs.UC_ARM64_REG_PC,pc+4)
         if not poll:return
         self.poll_host_events(value)
     def poll_child_watch(self):
@@ -3450,8 +3451,8 @@ class MachVM:
         elif number==-18:value=self.port_deallocate(args[0]&0xffffffff,args[1]&0xffffffff)
         elif number==-19:value=self.port_mod_refs(args[0]&0xffffffff,args[1]&0xffffffff,args[2]&0xffffffff,args[3]&0xffffffff)
         elif number==-26:value=self.new_port('guest',receive=True,send=False) # mach_reply_port
-        elif number==-89: # mach_timebase_info: the clock traps tick in nanoseconds, so 1/1.
-            if self.writable_pointer(args[0],8):self.machine.mem_write(args[0],struct.pack('<II',1,1));value=0
+        elif number==-89: # mach_timebase_info: an Apple silicon Mac's 24 MHz counter, 125/3 (guest_clock.TIMEBASE).
+            if self.writable_pointer(args[0],8):self.machine.mem_write(args[0],struct.pack('<II',*guest_time.TIMEBASE));value=0
             else:value=1 # KERN_INVALID_ADDRESS
         elif number==-24:value=self.port_construct(args[0]&0xffffffff,args[1],args[2],args[3])
         elif number==-47:value=self.mach_msg2(args,event)

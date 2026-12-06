@@ -52,7 +52,8 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(len(page),144)
         self.assertEqual(page[136],1)
         self.assertEqual(struct.unpack_from('<Q',page,16)[0],123456789)
-        self.assertEqual(struct.unpack_from('<QQ',page,24),(16666667,123456789))
+        # The raw Mach fields are 24 MHz mach ticks (guest_clock): ns*3//125.
+        self.assertEqual(struct.unpack_from('<QQ',page,24),(16666667*3//125,123456789*3//125))
         self.assertEqual(struct.unpack_from('<Q',page,8)[0],16666667)
         self.assertEqual(timing.fixed_rate_page(None),bytes(144))
     def test_live_page_is_invalidated_when_hardware_source_stops(self):

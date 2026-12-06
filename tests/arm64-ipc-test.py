@@ -423,9 +423,9 @@ int main(void) {
         """A real kernel just sleeps: an idle app is not an error, however long until its next timer."""
         r=guest(r'''int main(){u32 timer=((u32(*)(void))N_mk_timer_create)();struct msg m={0};
         u64 start=((u64(*)(void))N_mach_absolute_time)();
-        if(!timer||((int(*)(u32,u64))N_mk_timer_arm)(timer,start+61000000000UL))return 90;
+        if(!timer||((int(*)(u32,u64))N_mk_timer_arm)(timer,start+1464000000UL))return 90; /* 61 s of 24 MHz mach ticks */
         if(recv(timer,&m,0,0))return 91;
-        return ((u64(*)(void))N_mach_absolute_time)()-start>=61000000000UL?42:92;}''',timeout_us=120000000)
+        return ((u64(*)(void))N_mach_absolute_time)()-start>=1464000000UL?42:92;}''',timeout_us=120000000)
         self.assertEqual(r['exitCode'],42,r.get('error'))
     def test_an_idle_wait_past_the_run_budget_stops_by_name(self):
         with self.assertRaisesRegex(runtime.ExecutionBlocked,'Run time budget ended'):

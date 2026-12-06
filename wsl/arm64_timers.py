@@ -18,7 +18,7 @@ def _record_boot_timer(kernel, action, note, queue, now):
         pass
 
 class Timers:
-    def __init__(self,kernel):self.kernel=kernel;self.armed={};self.names=set();self.knotes={}
+    def __init__(self,kernel):self.kernel=kernel;self.armed={};self.armed_ticks={};self.names=set();self.knotes={}
     def call(self,number,args):
         k=self.kernel
         if number==-91:
@@ -28,9 +28,10 @@ class Timers:
         if not port.get('receive'):return 17
         if name not in self.names:return 4
         if number==-92:
-            self.armed.pop(name,None);self.names.remove(name);k.remove_port(name,port);return 0
-        if number==-93:self.armed[name]=args[1];return 0
-        deadline=self.armed.pop(name,0)
+            self.armed.pop(name,None);self.armed_ticks.pop(name,None);self.names.remove(name);k.remove_port(name,port);return 0
+        if number==-93: # the guest's deadline is in mach ticks: kept in ns for expiry, with the exact ticks for mk_timer_cancel
+            self.armed[name]=guest_time.ns_from_ticks(args[1]);self.armed_ticks[name]=args[1];return 0
+        self.armed.pop(name,None);deadline=self.armed_ticks.pop(name,0)
         if args[1]:
             if not k.writable_pointer(args[1],8):return 5
             k.machine.mem_write(args[1],struct.pack('<Q',deadline))
@@ -43,7 +44,7 @@ class Timers:
         now=guest_time.monotonic_ns();k=self.kernel
         for name,deadline in list(self.armed.items()):
             if deadline>now:continue
-            del self.armed[name]
+            del self.armed[name];self.armed_ticks.pop(name,None)
             port=k.ports.get(name)
             if port is None or not port.get('receive'):continue
             # XNU mk_timer_expire sends once for each armed expiration,

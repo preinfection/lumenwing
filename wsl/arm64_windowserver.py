@@ -127,7 +127,7 @@ class WindowServer:
             if visible==(context in told):continue
             owner=next((n for n,c in self.connections.items() if window['endpoint'] in c['endpoints']),None)
             if owner is None:continue
-            token=guest_time.monotonic_ns()
+            token=guest_time.mach_ticks()
             if self.post_connection_notification(owner,1319 if visible else 1318,struct.pack('<IIQ',context,0,token)):
                 if visible:told.add(context);tokens[context]=token
                 else:told.discard(context);tokens.pop(context,None)
@@ -145,7 +145,7 @@ class WindowServer:
         buffer=connection.setdefault('datagrams',bytearray())
         was_empty=not buffer
         buffer.extend(struct.pack('<II',datagram_type,len(payload))+bytes(payload))
-        now=guest_time.monotonic_ns()  # the guest's Mach clock is this host clock (timebase 1/1)
+        now=guest_time.monotonic_ns()  # host ns: only this server compares it
         last=connection.get('ping_sent_ns')
         if not was_empty and last is not None and now-last<10_000_000_000:return
         from arm64_ipc import Message
@@ -210,7 +210,7 @@ class WindowServer:
         down=event_type in (1,3,25,6,7,27) # Dragged types count as down: inferred, since a button is held through a drag.
         # 60 is read from the same record slot as 0 (+138, ldrsh in the encoder), so it carries the event number too.
         mouse={0:self.event_number,60:self.event_number,1:click_state,2:255 if down else 0,3:button,91:window,92:window}
-        payload=self.encode_event_record(event_type,(origin[0]+x,origin[1]+y),(x,y),guest_time.monotonic_ns(),flags,window,owner,mouse)
+        payload=self.encode_event_record(event_type,(origin[0]+x,origin[1]+y),(x,y),guest_time.mach_ticks(),flags,window,owner,mouse)
         self.queue_datagram(owner,0,payload)
         self.kernel.record(dict(kind='input',action='mouse',type=event_type,window=window,x=x,y=y,button=button,event_number=self.event_number))
         return self.event_number
@@ -240,7 +240,7 @@ class WindowServer:
         if event_type not in self.KEY_EVENT_TYPES:raise ValueError(f'Key event type {event_type} is not a key type')
         if window not in self.windows:raise ValueError(f'Key event for unknown window {window}')
         import time as _time
-        self.queue_datagram(owner,0,self.encode_key_record(event_type,guest_time.monotonic_ns(),flags,window,owner,keycode,chars))
+        self.queue_datagram(owner,0,self.encode_key_record(event_type,guest_time.mach_ticks(),flags,window,owner,keycode,chars))
         self.kernel.record(dict(kind='input',action='key',type=event_type,window=window,keycode=keycode,chars=chars))
     SCROLL_WHEEL_EVENT_TYPE=22
     @staticmethod
@@ -280,7 +280,7 @@ class WindowServer:
         if origin is None:raise ValueError(f'Scroll event for window {window} with no known position')
         fields=self.scroll_fields(delta,unit)
         import time as _time
-        payload=self.encode_scroll_record(guest_time.monotonic_ns(),flags,window,owner,(origin[0]+x,origin[1]+y),(x,y),fields)
+        payload=self.encode_scroll_record(guest_time.mach_ticks(),flags,window,owner,(origin[0]+x,origin[1]+y),(x,y),fields)
         self.queue_datagram(owner,0,payload)
         self.kernel.record(dict(kind='input',action='scroll',window=window,x=x,y=y,delta=delta,unit=unit))
     @staticmethod
@@ -578,9 +578,10 @@ class WindowServer:
             return None
         if message['id']==32063:
             # SLSGetWindowServerTimebase. Real _XGetWindowServerTimebase 0x182b2acec: header-only request, calls mach_timebase_info, reply 32163, 44 bytes: NDR, RetCode 0, numer, denom.
-            # Real convert_time 0x182763f9c asks it to convert an event's time, so a real event reaches this. This kernel's clock ticks in nanoseconds (trap -89 answers 1/1), and server and client share it.
+            # Real convert_time 0x182763f9c asks it to convert an event's time, so a real event reaches this. Server and client share this kernel's
+            # clock, so the answer is trap -89's: guest_clock.TIMEBASE (125/3, a 24 MHz counter as on Apple silicon).
             if message['body'] or message['descriptors']:raise ValueError('Malformed WindowServer timebase request')
-            return dict(id=32163,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iII',0,1,1),descriptors=[])
+            return dict(id=32163,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iII',0,*guest_time.TIMEBASE),descriptors=[])
         if message['id']==29010:
             if message['body'] or message['descriptors']:raise ValueError('Malformed WindowServer server-port request')
             if not hasattr(self,'session_port'):self.session_port=self.new_service(self.handle)
@@ -1346,7 +1347,7 @@ class WindowServer:
             # requires reply33123 simple52B: NDR, rc, two u64 out values. Server
             # stub0x182b22de4 writes them at reply+36/+44. Wrapper0x18283fb14
             # converts both Mach times via0x1826f5824; its second value becomes
-            # the nominal refresh interval. Our Mach timebase is1ns/tick.
+            # the nominal refresh interval. Mach time here: guest_clock ticks.
             # INFERRED field semantics: first = software-clock phase (epoch0),
             # second = nominal period from this server's advertised mode. These
             # are virtual timing choices, not measured hardware vblank samples.
@@ -1364,9 +1365,10 @@ class WindowServer:
                 if observed is not None:
                     phase,period=observed['phase'],observed['period']
                     self.kernel.record(dict(kind='display',action='observed-dxgi-timing-fallback',display=ident,**observed))
-                    return dict(id=33123,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iQQ',0,phase,period),descriptors=[])
+                    return dict(id=33123,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iQQ',0,guest_time.ticks_from_ns(phase),guest_time.ticks_from_ns(period)),descriptors=[])
             self.kernel.record(dict(kind='display',action='nominal-timing-fallback',display=ident,phase=phase,period=period,hardwareSample=False))
-            return dict(id=33123,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iQQ',0,phase,period),descriptors=[])
+            # Both values are Mach times (the client converts them with the timebase): ticks of guest_clock's 24 MHz counter.
+            return dict(id=33123,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iQQ',0,guest_time.ticks_from_ns(phase),guest_time.ticks_from_ns(period)),descriptors=[])
         if message['id']==33027:
             # SLSCopyDisplayInfoDictionary, native wrapper0x182834988 and
             # MIG stub0x182b21afc..cd8. Request NDR+u32 display ID; reply

@@ -92,7 +92,7 @@ int main(void) {
     int failed=0;unsigned long long start=((unsigned long long(*)(void))N_mach_absolute_time)();
     long done=sys(32750,0,25,0,0,0,0,&failed);
     unsigned long long elapsed=((unsigned long long(*)(void))N_mach_absolute_time)()-start;
-    return !failed && done==0 && elapsed>=20000000 && elapsed<2000000000 ? 42:90;
+    return !failed && done==0 && elapsed>=480000 && elapsed<48000000 ? 42:90; /* 20 ms .. 2 s in 24 MHz mach ticks */
 }''')
         self.assertEqual(result['exitCode'], 42, result.get('error'))
         self.assertEqual(self.status(self.command), 0)

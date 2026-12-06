@@ -110,11 +110,11 @@ class Handlers(unittest.TestCase):
     def test_33023_fallback_wire_layout_matches_the_advertised_software_refresh(self):
         body=bytes.fromhex('000000000100000001000000')
         reply=self.server.handle(request(33023,body))
-        self.assertEqual(reply,dict(id=33123,body=NDR+struct.pack('<iQQ',0,0,16666667),descriptors=[]))
+        self.assertEqual(reply,dict(id=33123,body=NDR+struct.pack('<iQQ',0,0,16666667*3//125),descriptors=[]))
         self.assertEqual(24+len(reply['body']),52)
         self.server.DISPLAY=dict(self.server.DISPLAY,refresh=120.0)
         reply=self.server.handle(request(33023,body))
-        self.assertEqual(struct.unpack_from('<QQ',reply['body'],12),(0,8333333))
+        self.assertEqual(struct.unpack_from('<QQ',reply['body'],12),(0,8333333*3//125)) # 120 Hz period, in 24 MHz mach ticks
         with self.assertRaisesRegex(ValueError,'unknown display'):
             self.server.handle(request(33023,NDR+struct.pack('<I',2)))
         with self.assertRaisesRegex(ValueError,'Malformed'):
@@ -128,11 +128,11 @@ class Handlers(unittest.TestCase):
         with patch.dict(os.environ,{'LUMENWING_HOST_VBLANK_FILE':'observation.json'}):
             with patch('arm64_display_timing.host_timing',return_value=sample):
                 reply=self.server.handle(request(33023,body))
-                self.assertEqual(reply,dict(id=33123,body=NDR+struct.pack('<iQQ',0,123456789,16661300),descriptors=[]))
+                self.assertEqual(reply,dict(id=33123,body=NDR+struct.pack('<iQQ',0,123456789*3//125,16661300*3//125),descriptors=[]))
                 self.assertEqual(self.kernel.records[-1]['action'],'observed-dxgi-timing-fallback')
             with patch('arm64_display_timing.host_timing',return_value=None):
                 reply=self.server.handle(request(33023,body))
-                self.assertEqual(struct.unpack_from('<QQ',reply['body'],12),(0,16666667))
+                self.assertEqual(struct.unpack_from('<QQ',reply['body'],12),(0,16666667*3//125)) # Mach times: 24 MHz ticks
 
     def test_30117_empty_event_queue_uses_real_server_error_without_invented_event_bytes(self):
         self.connect()
@@ -1039,7 +1039,7 @@ class UpdateTokens(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'cursor request'): server.handle(request(30129, NDR))
     def test_32063_answers_the_timebase_the_guest_itself_reads(self):
         reply = WindowServer(Kernel()).handle(request(32063))
-        self.assertEqual((reply['id'], reply['body'], reply['descriptors']), (32163, NDR + struct.pack('<iII', 0, 1, 1), []))
+        self.assertEqual((reply['id'], reply['body'], reply['descriptors']), (32163, NDR + struct.pack('<iII', 0, 125, 3), []))
         self.assertEqual(len(reply['body']) + 24, 44)
         with self.assertRaisesRegex(ValueError, 'Malformed WindowServer timebase'): WindowServer(Kernel()).handle(request(32063, bytes(4)))
     def test_30382_keeps_the_spinning_state_and_sends_no_reply(self):

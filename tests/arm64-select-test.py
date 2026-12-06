@@ -26,7 +26,7 @@ int main(){
  if(sys(407,ends[1]+1,0,(long)&out,0,(long)&zero,0,&failed)!=1||failed||out!=(1U<<ends[1]))return 95;
  bits[0]=1U<<ends[0];struct tv pause={0,2000};u64 before=((u64(*)(void))N_mach_absolute_time)();
  if(SELECT(ends[0]+1,bits,0,0,&pause)||bits[0])return 96;
- if(((u64(*)(void))N_mach_absolute_time)()-before<2000000)return 97;
+ if(((u64(*)(void))N_mach_absolute_time)()-before<48000)return 97; /* 2 ms of 24 MHz mach ticks */
  if(CLOSE(ends[1]))return 98;bits[0]=1U<<ends[0];
  if(SELECT(ends[0]+1,bits,0,0,&zero)!=1||READ(ends[0],&ch,1))return 99;
  if(CLOSE(ends[0]))return 100;bits[0]=1U<<ends[0];

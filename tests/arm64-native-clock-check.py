@@ -1,4 +1,4 @@
-"""Check optional C clock dispatch against host monotonic time and fallback routing."""
+"""Check optional C clock dispatch against host monotonic time (as 24 MHz mach ticks) and fallback routing."""
 import json
 import sys
 import time
@@ -15,7 +15,7 @@ uc.mem_write(0x1000,b''.join(w.to_bytes(4,'little') for w in (0xd4001001,0xf1000
 fallbacks=[]
 def fallback(machine,number,user):
     assert number==2
-    value=time.monotonic_ns()
+    value=time.monotonic_ns()*3//125  # mach ticks: 24 MHz, as the kernel trap answers (guest_clock)
     fallbacks.append(value)
     machine.reg_write(UC_ARM64_REG_X0,value)
 assert arm64_pac.install_native_interrupt(uc,fallback)
@@ -26,7 +26,7 @@ for trap in (0xfffffffd,0xfffffffc):
     start=time.monotonic_ns()
     uc.emu_start(0x1000,0x100c)
     end=time.monotonic_ns()
-    assert start<=uc.reg_read(UC_ARM64_REG_X0)<=end
+    assert start*3//125<=uc.reg_read(UC_ARM64_REG_X0)<=end*3//125  # 24 MHz mach ticks
     assert uc.reg_read(UC_ARM64_REG_X2)==0
 state=uc.native_pac_interrupt[0]
 assert state.clock_calls>0 and len(fallbacks)>0

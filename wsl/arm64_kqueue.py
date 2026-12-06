@@ -413,12 +413,13 @@ class KQueue:
         return 0
 
     def timer_params(self, kev):
-        """filt_timervalidate: (errno, deadline in mach time, period). Mach time is nanoseconds here (timebase 1/1), and
-        continuous time equals absolute time because this machine never sleeps. Leeway is allowed to be zero."""
+        """filt_timervalidate: (errno, deadline, period), both in host nanoseconds. NOTE_MACHTIME data is in guest mach ticks
+        (guest_clock: 24 MHz), converted here. Continuous time equals absolute time because this machine never sleeps. Leeway may be zero."""
         fflags, data = kev[5], kev[7]
         units = fflags & (NOTE_SECONDS | NOTE_USECONDS | NOTE_NSECONDS | NOTE_MACHTIME)
         if units & (units - 1): return EINVAL, 0, 0
         if data < 0: return ERANGE, 0, 0
+        if units == NOTE_MACHTIME: data = guest_time.ns_from_ticks(data)
         scale = {NOTE_SECONDS: 1000000000, NOTE_USECONDS: 1000, NOTE_NSECONDS: 1, NOTE_MACHTIME: 1, 0: 1000000}[units]
         now = guest_time.monotonic_ns()
         if fflags & NOTE_ABSOLUTE:  # calendar epoch, unless NOTE_MACHTIME says mach time; always one shot

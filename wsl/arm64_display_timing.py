@@ -94,13 +94,15 @@ def fixed_rate_page(observed):
     at 0x18283c9e0 reads +8; raw Mach refresh timing at 0x18283c574 reads
     period/phase at +24/+32. The scheduling reader at 0x18283c28c consumes
     +40/+48/+56/+72; values below reproduce its decoded 33023 fallback's
-    fixed-rate fields. Variable-refresh features remain zero. Mach ticks are ns.
+    fixed-rate fields. Variable-refresh features remain zero. +8/+16 are ns; the
+    others are Mach times, in guest_clock ticks (24 MHz).
     """
     data=bytearray(144)
     if observed is None:return bytes(data)
     phase,period=observed['phase'],observed['period']
-    for offset,value in ((8,period),(16,phase),(24,period),(32,phase),
-                         (40,period),(48,period),(56,phase),(72,phase)):
+    tick_phase,tick_period=guest_time.ticks_from_ns(phase),guest_time.ticks_from_ns(period) # Mach fields: guest_clock ticks
+    for offset,value in ((8,period),(16,phase),(24,tick_period),(32,tick_phase),
+                         (40,tick_period),(48,tick_period),(56,tick_phase),(72,tick_phase)):
         struct.pack_into('<Q',data,offset,value)
     data[136]=1
     return bytes(data)

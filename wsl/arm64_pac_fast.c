@@ -98,7 +98,11 @@ void macrun_pac_interrupt(void *engine, uint32_t number, void *opaque) {
             && !clock_gettime(CLOCK_MONOTONIC, &stamp)) {
             uint64_t now = (uint64_t)stamp.tv_sec * 1000000000u + stamp.tv_nsec;
             if (now < hook->clock_deadline) {
-                hook->error = hook->write_reg(engine, hook->registers[0], &now);
+                /* Mach ticks as guest_clock.py gives them: Apple silicon's 24 MHz (ns * 3 / 125) unless LUMENWING_NS_MACH_TICKS=1. */
+                static int ns_ticks = -1;
+                if (ns_ticks < 0) { const char *v = getenv("LUMENWING_NS_MACH_TICKS"); ns_ticks = v && v[0] == '1' && !v[1]; }
+                uint64_t ticks = ns_ticks ? now : now / 125u * 3u + now % 125u * 3u / 125u;
+                hook->error = hook->write_reg(engine, hook->registers[0], &ticks);
                 if (!hook->error) { hook->clock_calls++; return; }
             }
             /* Force the existing kernel/poll/scheduler path at least every

@@ -119,7 +119,7 @@ int main(void){
     volatile int seen=0; void *thread=0;
     if(CREATE(&thread,0,work,(void*)&seen))return 90;
     u64 start=((u64(*)(void))N_mach_absolute_time)();
-    while(!seen) if(((u64(*)(void))N_mach_absolute_time)()-start>10000000000ul) return 91;
+    while(!seen) if(((u64(*)(void))N_mach_absolute_time)()-start>240000000ul) return 91; /* 10 s of 24 MHz mach ticks */
     return 42;
 }''', THREADS + ['_mach_absolute_time'])
         self.assertEqual(result['exitCode'], 42)
@@ -138,7 +138,7 @@ int main(void){
     MUTEX_INIT(mutex,0); ((int(*)(void*,void*))N_pthread_cond_init)(cond,0);
     if(CREATE(&thread,0,work,(void*)&seen))return 90;
     u64 start=((u64(*)(void))N_mach_absolute_time)();
-    while(!seen) if(((u64(*)(void))N_mach_absolute_time)()-start>10000000000ul) return 91;
+    while(!seen) if(((u64(*)(void))N_mach_absolute_time)()-start>240000000ul) return 91; /* 10 s of 24 MHz mach ticks */
     return 42;
 }''', MUTEX + ['_pthread_cond_init', '_pthread_cond_timedwait_relative_np', '_mach_absolute_time'])
         self.assertEqual(result['exitCode'], 42)
@@ -162,12 +162,12 @@ int main(void){
     MUTEX_INIT(mutex,0);((int(*)(void*,void*))N_pthread_cond_init)(cond,0);
     if(CREATE(&thread,0,work,&s))return 90;
     u64 start=((u64(*)(void))N_mach_absolute_time)();
-    while(!s.seen)if(((u64(*)(void))N_mach_absolute_time)()-start>10000000000ul)return 91;
+    while(!s.seen)if(((u64(*)(void))N_mach_absolute_time)()-start>240000000ul)return 91; /* 10 s of 24 MHz mach ticks */
     if(JOIN(thread,0))return 92;
     char text[32];int n=31;text[n--]='\n';u64 value=s.elapsed;
     do{text[n--]='0'+value%10;value/=10;}while(value);
     ((long(*)(int,const void*,u64))N_write)(1,text+n+1,31-n);
-    return s.armed && s.elapsed>=50000000 && s.elapsed<150000000 ? 42 : 93;
+    return s.armed && s.elapsed>=1200000 && s.elapsed<3600000 ? 42 : 93; /* 50..150 ms in 24 MHz ticks */
 }''', MUTEX + ['_pthread_cond_init','_pthread_cond_timedwait_relative_np','_mach_absolute_time','_write'])
         self.assertEqual(result['exitCode'],42,(result['stdout'],result.get('guestThreads')))
         self.assertGreaterEqual(result['guestThreads']['deadlinePreemptions'],1)
@@ -307,7 +307,7 @@ int main(void){
     int r=((int(*)(void*,void*,struct timespec_*))N_pthread_cond_timedwait_relative_np)(cond,mutex,&wait);
     u64 after=((u64(*)(void))N_mach_absolute_time)();
     if(r!=60)return 90;                          /* ETIMEDOUT */
-    if(after-before<50000000)return 91;          /* the clock ticks in ns: the full interval passed */
+    if(after-before<1200000)return 91;           /* 50 ms of 24 MHz mach ticks: the full interval passed */
     if(UNLOCK(mutex))return 92;                  /* the mutex was reacquired on return */
     return 42;
 }''', MUTEX + ['_pthread_cond_init', '_pthread_cond_timedwait_relative_np', '_mach_absolute_time'])
@@ -839,7 +839,7 @@ int main(void){
     void *queue=((void*(*)(long,unsigned long))N_dispatch_get_global_queue)(0,0);
     ((void(*)(u64,void*,void*,void(*)(void*)))N_dispatch_after_f)(((u64(*)(u64,long))N_dispatch_time)(0,300000000),queue,0,tick);
     if(((long(*)(void*,u64))N_dispatch_semaphore_wait)(sema,((u64(*)(u64,long))N_dispatch_time)(0,8000000000L)))return 90;
-    return fired-start>=300000000?42:91;           /* never early: the timebase here is 1/1 */
+    return fired-start>=7200000?42:91;             /* never early: 300 ms is 7200000 ticks at the 125/3 timebase */
 }""", symbols, timeout_s=60)
         self.assertEqual(result['exitCode'], 42)
         changes = [c for e in result['machTraps'] for c in e.get('changes') or []]

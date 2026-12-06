@@ -111,4 +111,12 @@ def sleep(seconds):
         clock.wait();remaining=end-monotonic()
         if remaining<=0:return
         host.sleep(min(.05,remaining))
+# Mach time as an Apple silicon Mac reports it: a 24 MHz counter, mach_timebase_info 125/3. Real Apple code relies on this rate without
+# asking: measured 2026-12-06, macOS 27.2's Swift concurrency runtime turns sleep deadlines into ticks at a fixed 125/3, so with 1-ns ticks
+# every Task.sleep (and sourcekit-lsp's request timeouts built on it) ended at once. LUMENWING_NS_MACH_TICKS=1 restores the old 1/1 ticks.
+NS_TICKS=os.environ.get('LUMENWING_NS_MACH_TICKS')=='1'
+TIMEBASE=(1,1) if NS_TICKS else (125,3)
+def ticks_from_ns(ns):return ns if NS_TICKS else ns*3//125
+def ns_from_ticks(ticks):return ticks if NS_TICKS else ticks*125//3
+def mach_ticks():return ticks_from_ns(monotonic_ns())
 def __getattr__(name):return getattr(host,name)
