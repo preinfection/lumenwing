@@ -18,4 +18,10 @@ steps=[dict(send=message(dict(id=1,method='initialize',params=dict(processId=Non
 json.dump(steps,open(out,'w'),indent=1)
 json.dump([dict(directory=folder,file=f'{folder}/sample.swift',arguments=[sdk.split('/Platforms/')[0]+'/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc',f'{folder}/sample.swift','-sdk',sdk,'-target','arm64-apple-macos15.0'])],
           open(out.rsplit('/',1)[0]+'/compile_commands.json','w'),indent=1) # beside the session: the folder sourcekit-lsp opens
+import os # sourcekit-lsp's own clocks (sourcekitd request 120 s, build settings 500 ms) are made for native speed: when they expire it
+# cancels sourcekitd's work ("Request Cancelled"/"Timed out"). User-level config: a workspace .sourcekit-lsp/ is only
+# applied after the client answers sourcekit-lsp's "Do you trust the authors" request. Optional 6th argument: the dev home's guest home.
+cfg=(sys.argv[6]+'/Library/Application Support/org.swift.sourcekit-lsp' if len(sys.argv)>6 else out.rsplit('/',1)[0]+'/.sourcekit-lsp')
+os.makedirs(cfg,exist_ok=True) # (on macOS the user-level file is ~/Library/Application Support/org.swift.sourcekit-lsp/config.json)
+json.dump(dict(sourcekitdRequestTimeout=wait,buildSettingsTimeout=int(wait*1000),semanticServiceRestartTimeout=wait),open(cfg+'/config.json','w'),indent=1)
 print('wrote',out)
