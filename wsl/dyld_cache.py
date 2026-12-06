@@ -131,6 +131,34 @@ def lookup8(key,level):
     c=(c+(int.from_bytes(tail[16:23],'little')<<8))&MASK
     return mix(a,b,c)[2]
 
+class _NativeTrie:
+    """wsl/native_trie (Rust, C ABI): the same walk as ExportTrie.walk_python, answer for answer and error for error. Opt-in with
+    LUMENWING_NATIVE_TRIE=1 (library: LUMENWING_NATIVE_TRIE_LIB, else native_trie/target/release/liblumenwing_trie.so); a missing or
+    wrong-version library leaves the Python walk in place. Measured need 2026-12-06: trie walks were ~7% of a whole Hello xcodebuild."""
+    ERRORS={-1:'Symbol name exceeds lookup budget',-2:'Cyclic/out-of-range export trie node',-3:'Export lookup exceeds traversal budget',
+            -4:'Export terminal exceeds bounds',-5:'Unknown export kind',-6:'Unexpected export terminal payload',-7:'Empty export edge',
+            -8:'Ambiguous export trie edges',-9:'Truncated fixup opcode',-10:'Oversized fixup integer',-11:'Unterminated binding symbol',
+            -12:'Invalid UTF-8 in export trie string',-13:'Invalid native trie arguments'}
+    library=None;checked=False
+    @classmethod
+    def load(cls):
+        if cls.checked:return cls.library
+        cls.checked=True
+        if os.environ.get('LUMENWING_NATIVE_TRIE')!='1':return None
+        import ctypes
+        path=os.environ.get('LUMENWING_NATIVE_TRIE_LIB') or os.path.join(os.path.dirname(os.path.abspath(__file__)),'native_trie','target','release','liblumenwing_trie.so')
+        try:library=ctypes.CDLL(path)
+        except OSError:return None
+        library.lw_trie_abi.restype=ctypes.c_uint32
+        if library.lw_trie_abi()!=1:return None
+        class Terminal(ctypes.Structure):
+            _fields_=[('flags',ctypes.c_uint64),('value',ctypes.c_uint64),('has_resolver',ctypes.c_uint8),('resolver',ctypes.c_uint64),
+                      ('reexport_ordinal',ctypes.c_uint64),('alias_offset',ctypes.c_uint64),('alias_length',ctypes.c_uint64)]
+        library.lw_trie_lookup.argtypes=[ctypes.c_char_p,ctypes.c_size_t,ctypes.c_char_p,ctypes.c_size_t,ctypes.POINTER(Terminal)]
+        library.lw_trie_lookup.restype=ctypes.c_int32
+        library.Terminal=Terminal;cls.library=library
+        return library
+
 class ExportTrie:
     """Look up one symbol without expanding a large C++/Swift export table."""
     def __init__(self,data,base): self.data=data; self.base=base; self.answers={}
@@ -142,6 +170,19 @@ class ExportTrie:
         record=self.answers[name]=self.walk(name)
         return record
     def walk(self,name):
+        library=_NativeTrie.load()
+        if library is None:return self.walk_python(name)
+        data=self.__dict__.get('native_bytes')
+        if data is None:data=self.native_bytes=bytes(self.data) # one copy per table (a memoryview otherwise), read in place by Rust
+        encoded=name.encode('utf8');out=library.Terminal()
+        code=library.lw_trie_lookup(data,len(data),encoded,len(encoded),out)
+        if code==0:return None
+        if code<0:raise ValueError(_NativeTrie.ERRORS.get(code,f'Native export trie error {code}')) # Python's walk raises ValueError (or its UnicodeDecodeError subclass) here too
+        if out.flags&8:
+            alias=data[out.alias_offset:out.alias_offset+out.alias_length].decode('utf8') if out.alias_length else ''
+            return dict(flags=out.flags,reexport=(out.reexport_ordinal,alias or name))
+        return dict(flags=out.flags,address=out.value if out.flags&3==2 else self.base+out.value,resolver=out.resolver if out.has_resolver else None)
+    def walk_python(self,name):
         from arm64_dyld import Cursor
 
         offset=0; consumed=0; seen=set()
