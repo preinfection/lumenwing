@@ -288,7 +288,7 @@ class MachVM:
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
     BSD_SYSCALLS=frozenset((93,407,78,430,431,12,37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
-    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,89,90,488,440,446,451,96,65,405,409,323,520}
+    BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,89,90,488,440,446,451,96,65,405,409,323,520,100,310} # 100 getpriority, 310 getsid: real swift-frontend (2026-12-05)
     # XNU publishes this test control only in development or debug builds.
     SYSCTL_ABSENT = SYSCTL_ABSENT | {'kern.memorystatus_vm_pressure_send'}
     # This stand-in has no AMFI kernel policy or developer-mode state.
@@ -979,6 +979,12 @@ class MachVM:
             event.update(which=which,role=priority,returnValue=error)
             self.bsd_finish(pc,error,True)
             return
+        if number==100 and ((args[0]&0xffffffff,args[1]&0xffffffff)==(3,0) or (args[0]&0xffffffff)==0 and (args[1]&0xffffffff) in (0,self.guest_pid)):
+            # getpriority, xnu bsd/kern/kern_resource.c. PRIO_DARWIN_THREAD (3) with who 0 asks whether the calling thread
+            # was put in the background: 0, nothing here ever does. PRIO_PROCESS (0) for this process: its nice value, 0,
+            # as nothing here calls setpriority on it. Measured asker 2026-12-05: real swift-frontend (LLVM thread priority).
+            event.update(which=args[0]&0xffffffff,who=args[1]&0xffffffff,returnValue=0)
+            self.bsd_finish(pc,0);return
         if (number == 323 and tuple(value & 0xffffffff for value in args[:4]) == (1, 10, 4, 3)
                 and (args[5] & 0xffffffff) in (0, self.guest_pid)):
             # process_policy: self, process scope, SET, resource-usage CPU.
@@ -1126,10 +1132,23 @@ class MachVM:
             # identity only: the host process keeps its own session, so another task's proc_info does not show it yet. First needed 2026-11-30: real xpcproxy_sim.
             pid,parent,group=self.guest_identity();error=1 if group==pid else 0
             if not error:
-                self.task_identity=(pid,parent,pid)
+                self.task_identity=(pid,parent,pid);self.guest_session=pid # getsid answers it
                 support=self.__dict__.get('process_support')
-                if support is not None:support.task_identity=self.task_identity # kept across exec
+                if support is not None:support.task_identity=self.task_identity;support.guest_session=pid # kept across exec
             event.update(returnValue=error or pid);self.bsd_finish(pc,error or pid,bool(error));return
+        if number==310: # getsid(pid), xnu kern_prot.c: the session of pid (0 = the caller), ESRCH for no such process.
+            # Guest pids are host pids, so the host answers for other tasks: real swift-frontend (LLVM LockFileManager) asks it of the pid
+            # recorded in a module-cache lock to learn whether the owner still runs; an owner that died must be ESRCH, or the lock is
+            # waited on forever. The caller's own session is the guest's, as setsid above keeps it. Measured asker 2026-12-05.
+            pid=args[0]&0xffffffff;own=self.guest_identity()[0]
+            if pid in (0,own):
+                support=self.__dict__.get('process_support')
+                value,error=(getattr(support,'guest_session',None) or self.__dict__.get('guest_session') or os.getsid(0)),0
+            else:
+                try:value,error=os.getsid(pid),0
+                except ProcessLookupError:value,error=0,3
+                except PermissionError:value,error=0,1
+            event.update(pid=pid,returnValue=error or value);self.bsd_finish(pc,error or value,bool(error));return
         identity={24:os.getuid,25:os.geteuid,39:lambda:self.guest_ppid,43:os.getegid,47:os.getgid}.get(number)
         if identity is not None: # The real identity of the process the guest runs in.
             event.update(returnValue=identity());self.bsd_finish(pc,identity());return

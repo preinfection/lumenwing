@@ -24,6 +24,7 @@ def main():
     p.add_argument('--memory-gb',type=float,default=4)
     p.add_argument('--seconds',type=int,default=600)
     p.add_argument('--run-directory',type=pathlib.Path,default=pathlib.Path('/root/macrun-prof/cli'))
+    p.add_argument('--sim-metal',help='JSON of the simulator Metal device (LUMENWING_SIM_METAL, as start_lumenwing_pp.py sets it); the tool must be named as a Metal host task')
     p.add_argument('tool');p.add_argument('arguments',nargs=argparse.REMAINDER)
     a=p.parse_args()
     if a.arguments[:1]==['--']:a.arguments=a.arguments[1:]
@@ -52,6 +53,7 @@ def main():
             (home/'private'/name).mkdir(parents=True,exist_ok=True)
             if not (home/name).is_symlink():(home/name).symlink_to('private/'+name)
     if a.cwd:env['LUMENWING_GUEST_CWD']=a.cwd
+    if a.sim_metal:env.update(LUMENWING_SIM_METAL=a.sim_metal,LP_NUM_THREADS=str(max(1,int(a.cores))),VK_DRIVER_FILES='/usr/share/vulkan/icd.d/lvp_icd.json')
     command=[sys.executable,'-u',str(ROOT/'wsl/arm64-experiment.py'),str(tool),'--native-runtime','--host-bridge','--unsigned-pac',
         '--memory-mb','4096','--wall-seconds',str(a.seconds),'--timeout-us',str(a.seconds*1000000),
         '--shared-cache',str(a.assets/'runtime-assets/dyld-cache/dyld_shared_cache_arm64e'),'--trace',str(run/'trace.json')]
@@ -81,6 +83,10 @@ def main():
     finally:
         try:(group/'cgroup.kill').write_text('1')
         except OSError:pass
+        import time
+        for _ in range(50): # the group empties a moment after the kill; remove it so runs do not pile up cgroups
+            try:group.rmdir();break
+            except OSError:time.sleep(.1)
     (run/'exit').write_text(str(status))
     return status
 
