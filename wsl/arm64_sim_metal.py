@@ -29,6 +29,7 @@ METAL_APIS = {
 METAL_HOST_TASKS = frozenset((
     'CoreSimulatorService', 'com.apple.CoreSimulator.CoreSimulatorService',
     'SimRenderServer', 'SimMetalHost', 'simctl', 'simdiskimaged', 'macrun-s59-metal-probe',
+    'metal_frame_bench',  # tools/simulator/frame-bench.sh: lavapipe vs Dozen
 ))
 
 
