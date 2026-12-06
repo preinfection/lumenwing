@@ -1012,6 +1012,26 @@ class IPCKernel(ThreadedMachVM):
             args=read_x(self.machine,8);event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args],thread=self.current.ident)
             self.record(event)
             return call(self,args,pc,event)
+        if number==117: # getrusage(who, struct rusage *), xnu kern_resource.c. First needed 2026-12-05: real clang-stat-cache timing itself.
+            # RUSAGE_SELF 0 / RUSAGE_CHILDREN -1, else EINVAL. The values are this task's host process's (and its reaped children's): the real CPU time
+            # it spent, which includes the emulator's own work. Layout (Darwin sys/resource.h, LP64, 144 bytes): ru_utime, ru_stime (timeval:
+            # i64 seconds, i32 microseconds, 4 pad), then 14 longs. ru_maxrss is bytes on Darwin, kilobytes on Linux.
+            import resource
+            who,buffer=read_x(self.machine,2);who=struct.unpack('<i',struct.pack('<I',who&0xffffffff))[0]
+            event=dict(kind='bsd',number=117,pc=hex(pc),who=who);self.record(event)
+            if who not in (0,-1):return self.bsd_return(pc,event,0,22)
+            if not self.writable_pointer(buffer,144):return self.bsd_return(pc,event,0,14)
+            usage=resource.getrusage(resource.RUSAGE_SELF if who==0 else resource.RUSAGE_CHILDREN)
+            def timeval(seconds):whole=int(seconds);return struct.pack('<qi4x',whole,int((seconds-whole)*1_000_000))
+            longs=(usage.ru_maxrss*1024,usage.ru_ixrss,usage.ru_idrss,usage.ru_isrss,usage.ru_minflt,usage.ru_majflt,usage.ru_nswap,usage.ru_inblock,
+                   usage.ru_oublock,usage.ru_msgsnd,usage.ru_msgrcv,usage.ru_nsignals,usage.ru_nvcsw,usage.ru_nivcsw)
+            self.machine.mem_write(buffer,timeval(usage.ru_utime)+timeval(usage.ru_stime)+struct.pack('<14q',*longs))
+            return self.bsd_return(pc,event,0,0)
+        if number in (230,417): # poll, poll_nocancel. First needed 2026-12-05: real SWBBuildService waiting on a build tool's output pipes.
+            from arm64_select import poll_call
+            args=read_x(self.machine,8);event=dict(kind='bsd',number=number,pc=hex(pc),arguments=[hex(v) for v in args],thread=self.current.ident)
+            self.record(event)
+            return poll_call(self,args,pc,event)
         if number==410: # __sigsuspend_nocancel(mask): waits for a signal. No signal is ever delivered in this guest, so the thread stays parked: how a real XPC service's main thread ends xpc_main, its work done on other threads.
             event=dict(kind='bsd',number=number,pc=hex(pc));self.record(event);self.active_event=event
             self.block(pc,dict(on='sigsuspend'))
@@ -1089,6 +1109,8 @@ class IPCKernel(ThreadedMachVM):
             event=dict(kind='bsd',number=191,pc=hex(pc),path=path,query=which);self.record(event)
             host=self.host_path(path)
             if host is None:return self.bsd_return(pc,event,0,2)
+            if which in (11,12): # _PC_CASE_SENSITIVE, _PC_CASE_PRESERVING (Darwin unistd.h): 1, as this view's volume capabilities say (VOL_CAP_FMT_CASE_SENSITIVE|CASE_PRESERVING, arm64_mach fgetattrlist). First asked 2026-12-05 by real clang-stat-cache of the SDK.
+                return self.bsd_return(pc,event,1,0)
             query={4:'PC_NAME_MAX',18:'PC_FILESIZEBITS'}.get(which)
             if query is None:raise ValueError(f'pathconf query{which} is not implemented: {path}')
             return self.bsd_return(pc,event,os.pathconf(host,query),0)

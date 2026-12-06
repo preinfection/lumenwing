@@ -134,6 +134,25 @@ class GuestPipe:
     def __init__(self):
         self.data=bytearray();self.writers=1;self.readers=1
     def end(self,writer):return GuestPipeEnd(self,writer)
+def followed_links_exceed(path,limit):
+    """Whether resolving this host path follows more than limit symbolic links, counted as a kernel's lookup does (each link, nested ones too)."""
+    import stat as _stat
+    pending=[part for part in reversed(path.split('/')) if part];current='/';count=0
+    while pending:
+        name=pending.pop()
+        if name=='.':continue
+        if name=='..':current=os.path.dirname(current) or '/';continue
+        following=os.path.join(current,name)
+        try:mode=os.lstat(following).st_mode
+        except OSError:return False # a missing part is the caller's ENOENT, not a loop
+        if not _stat.S_ISLNK(mode):current=following;continue
+        count+=1
+        if count>limit:return True
+        target=os.readlink(following)
+        if target.startswith('/'):current='/'
+        pending.extend(part for part in reversed(target.split('/')) if part)
+    return False
+
 class GuestPipeEnd:
     def __init__(self,pipe,writer):
         self.pipe=pipe;self.writer=writer;self.closed=False
@@ -182,6 +201,7 @@ class HostPipeEnd:
         self.fd=fd;self.writer=writer;self.closed=False
         os.set_blocking(fd,False)
     def seek(self,position):return position
+    def fileno(self):return self.fd # For EVFILT_READ/WRITE (arm64_sockets.state) and fstat; measured need 2026-12-05: libdispatch read sources on xcodebuild's service pipes.
     def read(self,size):return os.read(self.fd,size) if size else b''
     def write(self,data):
         import select
@@ -287,7 +307,7 @@ class MachVM:
     TIME_TRAPS=frozenset((0xfffffffd,0xfffffffc)) # w16=-3 absolute, -4 continuous.
     SYSCTL_ABSENT=frozenset(('vfs.generic.apfs.rosp','hw.target','kern.osvariant_status','hw.ephemeral_storage','hw.willshutdown','hw.cpufrequency','hw.cpufrequency_max','hw.cpufrequency_min')) # cpufrequency and _max and _min: absent on real Apple Silicon Macs, from memory; the first two asked by real AppleSystemInfo, r70. willshutdown: xnu registers it from IOPMrootDomain (Darling xnu iokit/Kernel/IOPMrootDomain.cpp:1220); this kernel has no power management. HIServices 0x192755198 treats failure like 0.
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
-    BSD_SYSCALLS=frozenset((93,407,78,430,431,12,37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
+    BSD_SYSCALLS=frozenset((93,407,230,417,117,78,430,431,12,37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,89,90,488,440,446,451,96,65,405,409,323,520,100,310} # 100 getpriority, 310 getsid: real swift-frontend (2026-12-05)
     # XNU publishes this test control only in development or debug builds.
     SYSCTL_ABSENT = SYSCTL_ABSENT | {'kern.memorystatus_vm_pressure_send'}
@@ -334,7 +354,8 @@ class MachVM:
             current=directories.current_path()
             if current is not None:return current
         # What chdir set; else, in a simulator boot, / : every task there comes from a launchd, which runs its jobs in /. Otherwise unknown, and relative paths resolve to nothing.
-        return getattr(self.__dict__.get('process_support'),'working_directory','') or ('/' if os.environ.get('LUMENWING_SIM_PROCESSES')=='1' else '')
+        # LUMENWING_GUEST_CWD: the folder a one-shot tool run starts in (tools/cli/run_tool.py --cwd), as a shell's cwd would be; children inherit it, as across fork.
+        return getattr(self.__dict__.get('process_support'),'working_directory','') or os.environ.get('LUMENWING_GUEST_CWD','') or ('/' if os.environ.get('LUMENWING_SIM_PROCESSES')=='1' else '')
     @property
     def guest_pid(self):return self.guest_identity()[0]
     @property
@@ -860,6 +881,7 @@ class MachVM:
         file_roots is (roots, bundle): guest / is the ordered roots (first match wins), and the app
         bundle also appears at its own absolute path. Symlinks may not lead out of the view.
         """
+        self.lookup_error=0 # why the last lookup found nothing, when that is not ENOENT
         if self.main_path is not None and path in (self.main_path,os.path.dirname(self.main_path)):return os.path.realpath(path) # A process can always see its own executable, and the folder it is in.
         # r69: without the folder, real CFBundleGetMainBundle was NULL for a program outside the view, and real IOSurface then read through that NULL on its first connect. Measured: work/claude-2/bundle-probe.py.
         if not path.startswith('/') and self.working_directory:path=os.path.join(self.working_directory,path)
@@ -871,6 +893,9 @@ class MachVM:
             self.view_allowed=[base for root in roots for base in view_bases(root)]+[os.path.realpath(bundle) for bundle in self.view_bundles()]
         allowed=self.view_allowed
         for candidate in candidates:
+            # realpath counts no links, and a link to "." (real: Ruby.framework/Headers/ruby/ruby in the macOS SDK) resolves at any depth. xnu namei
+            # fails past MAXSYMLINKS (32) links in one lookup with ELOOP; only a path of more parts than that can reach it, so only such a path is counted.
+            if path.count('/')>32 and followed_links_exceed(candidate,32):self.lookup_error=62;return None
             real=os.path.realpath(candidate)
             if os.path.exists(real) and any(real==base or real.startswith(base+os.sep) for base in allowed):return real
         if self.bundle_child(path) is not None and os.path.isdir(path):return os.path.realpath(path)
@@ -934,7 +959,8 @@ class MachVM:
                 data.extend(chunk[:end])
                 return data.decode('utf8','replace')
             data.extend(chunk)
-        raise ValueError('Guest C string exceeds kernel budget')
+        raise ValueError(f'Guest C string exceeds kernel budget: {limit} bytes at {pointer:#x} with no NUL, '
+                         f'starting {bytes(data[:240])!r} ... ending {bytes(data[-120:])!r}')
     def writable_pointer(self,address,length=8):
         try:self.read(address,length)
         except (ValueError,UcError):return False
@@ -2498,7 +2524,7 @@ class MachVM:
             self.machine.mem_write(args[2],self.stat_bytes(os.lstat(link) if link is not None else os.stat(host)));return 0,0
         if number in (338,340,341,342): # stat64, lstat64, stat64_extended, lstat64_extended: xnu vfs_syscalls.c fstatat_internal.
             path=self.c_string(args[0]);event.update(path=path);link=self.link_at(path) if number in (340,342) else None;host=self.host_path(path)
-            if host is None and link is None:return 0,2
+            if host is None and link is None:return 0,self.__dict__.get('lookup_error') or 2 # ELOOP from host_path, else ENOENT
             if not self.writable_pointer(args[1],144):return 0,14
             if number in (341,342) and args[2] and not self.writable_pointer(args[3],8):return 0,14 # susize(xsecurity_size, 0)
             self.machine.mem_write(args[1],self.stat_bytes(os.lstat(link) if link is not None else os.stat(host)))
@@ -2573,9 +2599,13 @@ class MachVM:
                 target=max(3,minimum)
                 while target in self.files:target+=1
                 self.files[target]=entry;return target,0
-            if command==3:return self.files.get(descriptor,{}).get('access',0)|(8 if self.files.get(descriptor,{}).get('append') else 0),0 # F_GETFL
-            if command==4: # F_SETFL: O_NONBLOCK/O_APPEND.
-                if descriptor in self.files:self.files[descriptor]['append']=bool(args[2]&8)
+            if command==3: # F_GETFL: access mode | O_NONBLOCK (4) | O_APPEND (8), the open file's status flags.
+                entry=self.files.get(descriptor,{})
+                return entry.get('access',0)|(4 if entry.get('nonblocking') else 0)|(8 if entry.get('append') else 0),0
+            if command==4: # F_SETFL: O_NONBLOCK/O_APPEND, kept on the open file (shared by its dups, as xnu's fileglob is).
+                # O_NONBLOCK first mattered 2026-12-05: real SWBBuildService and xcodebuild read their pipes from a dispatch source until EAGAIN;
+                # a read that parked instead held the queue that should answer the request, and both sides waited forever.
+                if descriptor in self.files:self.files[descriptor].update(append=bool(args[2]&8),nonblocking=bool(args[2]&4))
                 return 0,0
             if command in (7,66,92,94,8,9,10,90,91,93): # F_GETLK/F_SETLK/F_SETLKW/F_OFD_* advisory byte-range locks, xnu kern_descrip.c (struct flock, 24 bytes).
                 entry=self.files.get(descriptor)

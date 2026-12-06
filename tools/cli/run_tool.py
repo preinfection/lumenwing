@@ -57,7 +57,7 @@ def main():
     command=[sys.executable,'-u',str(ROOT/'wsl/arm64-experiment.py'),str(tool),'--native-runtime','--host-bridge','--unsigned-pac',
         '--memory-mb','4096','--wall-seconds',str(a.seconds),'--timeout-us',str(a.seconds*1000000),
         '--shared-cache',str(a.assets/'runtime-assets/dyld-cache/dyld_shared_cache_arm64e'),'--trace',str(run/'trace.json')]
-    for root in (a.runtime,a.assets/'xcode-system-resources-27.2',a.assets/'os-files-27.2'):
+    for root in (a.runtime,a.assets/'xcode-system-resources-27.2',a.assets/'mobiledevice-27.2/root',a.assets/'os-files-27.2'):
         command+=['--library-root',str(root)]
     group=pathlib.Path('/sys/fs/cgroup')/('lumenwing-cli-'+uuid.uuid4().hex[:8]);group.mkdir()
     (group/'cpu.max').write_text(f'{int(a.cores*100000)} 100000');(group/'memory.max').write_text(str(int(a.memory_gb*(1<<30))))

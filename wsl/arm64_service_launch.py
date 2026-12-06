@@ -249,7 +249,9 @@ def launch(launchd,name,service):
             if policy not in ('memcpy','metal'):
                 raise ValueError(f'Invalid simulator framebuffer renderer policy: {policy!r}')
             argv+=('-FramebufferServerRendererPolicy',policy)
-    return start(launchd,name,guest,host,argv,service_environment(name,getattr(k,'guest_environment',None) or {}),info.get('XPCService',{}))
+    environment=service_environment(name,getattr(k,'guest_environment',None) or {})
+    environment.update(launchd.__dict__.get('pid_domain_environment') or {}) # What the client registered for its pid domain (routine 802).
+    return start(launchd,name,guest,host,argv,environment,info.get('XPCService',{}))
 
 
 def launch_xpc_instance(launchd, endpoint, instance):

@@ -160,6 +160,7 @@ class ProcessSupport:
             return len(data)
         got=attempt()
         if got is not None:return k.bsd_return(pc,event,got,0)
+        if entry.get('nonblocking'):return k.bsd_return(pc,event,0,35) # EAGAIN: xnu pipe_read with FNONBLOCK and nothing to read.
         def poll(thread):
             got=attempt();now=guest_time.monotonic_ns()
             if got is not None:return k.wake(thread,got,False)
@@ -206,6 +207,8 @@ class ProcessSupport:
             elif kind==4: # PSFA_FILEPORT_DUP2 uses a Mach port name in the descriptor field.
                 port_name, target = struct.unpack_from('<Ii', raw, at+4)
                 actions.append(('fileport_dup2', port_name, target))
+            elif kind==5: # PSFA_CHDIR, posix_spawn_file_actions_addchdir_np: path +8 (1024 bytes), the union after psfaa_filedes (xnu spawn_internal.h). First needed 2026-12-05: real xcodebuild.
+                actions.append(('chdir',raw[at+8:at+1032].split(bytes(1))[0].decode()))
             else:raise ValueError(f'posix_spawn file action kind {kind} is not implemented')
         return actions
     def port_actions(self,size,pointer):
@@ -249,6 +252,11 @@ class ProcessSupport:
                 if target in unchanged and k.files[target].get('guard'):return 1
                 open_now.add(target)
                 unchanged.discard(target)
+            elif action[0]=='chdir':
+                # xnu exec_handle_file_actions runs chdir_internal in the child; its error is posix_spawn's. Paths resolve as chdir(2)'s do.
+                host=k.host_path(action[1])
+                if host is None:return 2
+                if not os.path.isdir(host):return 20
             elif action[1] not in open_now:return 9
         return 0
     def open_action(self,action,check=False):
@@ -292,6 +300,9 @@ class ProcessSupport:
                 release(target)
                 files[target]=entry
                 keep.add(target)
+            elif action[0]=='chdir': # As chdir(2) here (arm64_mach number 12): kept for the task; relative to the working directory so far.
+                path=action[1];base=path if path.startswith('/') else os.path.join(k.working_directory,path)
+                self.working_directory=os.path.normpath(base)
             else:
                 self.cloexec.discard(action[1]);keep.add(action[1])
         if close_others: # POSIX_SPAWN_CLOEXEC_DEFAULT: only what the actions named survives. Captured streams 1 and 2 have no entry here and stay.

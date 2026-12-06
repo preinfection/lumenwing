@@ -76,3 +76,79 @@ def call(kernel,args,pc,event):
     kernel.active_event=event
     first=guest_time.monotonic_ns()+POLL_NS
     kernel.block(pc,dict(on='select',nfds=nfds),min(first,deadline) if deadline is not None else first,poll)
+
+
+# ----- poll / poll_nocancel (230 / 417) ------------------------------------------------------------------------------
+# Darwin sys/poll.h bits. xnu implements poll over kevent (bsd/kern/sys_generic.c poll_callback): readable sets the requested
+# POLLIN|POLLRDNORM; EOF sets POLLHUP and then any requested read bit (POLLIN|POLLRDNORM|POLLPRI|POLLRDBAND); writable sets the
+# requested POLLOUT|POLLWRNORM|POLLWRBAND unless hung up; a descriptor that is not open is POLLNVAL; fd < 0 is skipped.
+POLLIN,POLLPRI,POLLOUT,POLLRDNORM,POLLRDBAND,POLLWRBAND,POLLHUP,POLLNVAL=0x1,0x2,0x4,0x40,0x80,0x100,0x10,0x20
+READ_BITS=POLLIN|POLLRDNORM;EOF_READ_BITS=POLLIN|POLLRDNORM|POLLPRI|POLLRDBAND;WRITE_BITS=POLLOUT|POLLWRBAND
+
+
+def descriptor_state(kernel,fd):
+    """(readable, writable, hung up) of one guest descriptor, now; None if it is not open."""
+    from arm64_mach import GuestPipeEnd,HostPipeEnd,CapturedStream
+    entry=kernel.files.get(fd)
+    if entry is None:
+        if fd in (1,2):return False,True,False # the captured output streams have no entry here
+        return None
+    handle=entry.get('handle')
+    if entry.get('socket') or isinstance(handle,HostPipeEnd):
+        poller=select.poll();poller.register(handle.fileno(),select.POLLIN|select.POLLOUT)
+        bits=dict(poller.poll(0)).get(handle.fileno(),0)
+        hup=bool(bits&(select.POLLHUP|select.POLLERR))
+        if isinstance(handle,HostPipeEnd) and handle.writer:return False,bool(bits&select.POLLOUT) and not hup,hup
+        return bool(bits&select.POLLIN) or hup,bool(bits&select.POLLOUT) and not hup,hup
+    if isinstance(handle,GuestPipeEnd):
+        pipe=handle.pipe
+        if handle.writer:hup=not pipe.readers;return False,not hup and len(pipe.data)<pipe.LIMIT,hup
+        hup=not pipe.writers;return bool(pipe.data) or hup,False,hup
+    if isinstance(handle,CapturedStream):return False,len(handle.stream)<4*1024*1024,False
+    if entry.get('kqueue') or entry.get('eventonly'):raise ValueError(f'poll on this non-data descriptor is not implemented: {fd}')
+    return True,True,False # a vnode is always ready (xnu filt_vnread reports regular files ready); a read finds the bytes
+
+
+def poll_call(kernel,args,pc,event):
+    """poll(fds, nfds, timeout ms): an array of struct pollfd {int fd; short events; short revents}."""
+    pointer,nfds=args[0],args[1]&0xffffffff;timeout=struct.unpack('<i',struct.pack('<I',args[2]&0xffffffff))[0]
+    if nfds>kernel.descriptor_limit():return kernel.bsd_return(pc,event,0,22) # EINVAL past RLIMIT_NOFILE, as xnu poll_nocancel
+    size=nfds*8
+    try:
+        if size and not kernel.writable_pointer(pointer,size):return kernel.bsd_return(pc,event,0,14)
+        raw=bytes(kernel.read(pointer,size)) if size else b''
+    except (ValueError,UcError):return kernel.bsd_return(pc,event,0,14)
+    entries=[struct.unpack_from('<ihh',raw,8*i)[:2] for i in range(nfds)]
+    deadline=None if timeout<0 else guest_time.monotonic_ns()+timeout*1_000_000
+    event.update(nfds=nfds,timeoutMs=timeout,requested=[[fd,hex(events)] for fd,events in entries])
+
+    def results():
+        out=[]
+        for fd,events in entries:
+            if fd<0:out.append(0);continue
+            state=descriptor_state(kernel,fd)
+            if state is None:out.append(POLLNVAL);continue
+            readable,writable,hup=state;events&=0xffff;revents=0
+            if hup:revents|=POLLHUP|(events&EOF_READ_BITS)
+            elif readable:revents|=events&READ_BITS
+            if writable and not hup:revents|=events&(WRITE_BITS|POLLOUT)
+            out.append(revents)
+        return out
+
+    def finish(out):
+        data=bytearray(raw)
+        for i,revents in enumerate(out):struct.pack_into('<h',data,8*i+6,struct.unpack('<h',struct.pack('<H',revents))[0])
+        if size:kernel.machine.mem_write(pointer,bytes(data))
+        return sum(1 for revents in out if revents)
+
+    out=results()
+    if any(out) or timeout==0:
+        value=finish(out);event.update(returnValue=value);return kernel.bsd_return(pc,event,value,0)
+    def wait(thread):
+        out=results();now=guest_time.monotonic_ns()
+        if any(out) or deadline is not None and now>=deadline:
+            value=finish(out);event.update(returnValue=value);kernel.wake(thread,value,False);return
+        thread.deadline=min(now+POLL_NS,deadline) if deadline is not None else now+POLL_NS
+    kernel.active_event=event
+    first=guest_time.monotonic_ns()+POLL_NS
+    kernel.block(pc,dict(on='poll',nfds=nfds),min(first,deadline) if deadline is not None else first,wait)

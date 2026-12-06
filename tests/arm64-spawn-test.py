@@ -273,6 +273,75 @@ class SpawnTests(unittest.TestCase):
             return 11;}""".replace('CHILD',str(root/'Child'))
             result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
             self.assertEqual(result['exitCode'],11,(result.get('stderr'),result.get('childProcesses')))
+    def test_chdir_file_action_moves_only_the_child_and_a_missing_folder_fails_the_spawn(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=self.folder(name);(root/'sub').mkdir();(root/'sub'/'data').write_bytes(b'C')
+            compile_guest(root,'Child',r'''int main(void){char c=0;int fd=OPEN("data",0);return fd>=0&&READ(fd,&c,1)==1&&c=='C'?42:60;}''')
+            source=r'''int main(void){
+                int (*add)(void**,const char*)=(void*)N_posix_spawn_file_actions_addchdir_np;
+                void *bad=0,*good=0;char *argv[]={"child",0},*env[]={0};int pid=-1,status=-1;
+                if(FA_INIT(&bad)||add(&bad,"SUB/missing")||PSPAWN(&pid,"CHILD",&bad,0,argv,env)!=2||pid!=-1)return 71;
+                if(FA_INIT(&good)||add(&good,"SUB"))return 72;
+                if(PSPAWN(&pid,"CHILD",&good,0,argv,env)||WAIT(pid,&status,0)!=pid)return 73;
+                if(OPEN("data",0)>=0)return 75; /* the parent did not move */
+                return status==(42<<8)?42:74;
+            }'''.replace('SUB',str(root/'sub')).replace('CHILD',str(root/'Child'))
+            symbols=['_posix_spawn_file_actions_addchdir_np']
+            base.SYMBOLS.extend(symbols)
+            try:result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            finally:del base.SYMBOLS[-len(symbols):]
+            self.assertEqual(result['exitCode'],42,result.get('stderr'))
+    def test_a_nonblocking_pipe_read_returns_eagain_instead_of_waiting(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=self.folder(name)
+            source=r'''int main(void){
+                int (*fcntl_)(int,int,...)=(void*)N_fcntl;int p[2];char c=0;
+                if(PIPE(p))return 70;
+                if(fcntl_(p[0],3)&4)return 71;
+                if(fcntl_(p[0],4,fcntl_(p[0],3)|4)||!(fcntl_(p[0],3)&4))return 72;
+                if(READ(p[0],&c,1)!=-1||ERRNO!=35)return 73;
+                if(WRITE(p[1],"Z",1)!=1||READ(p[0],&c,1)!=1||c!='Z')return 74;
+                return 42;
+            }'''
+            base.SYMBOLS.append('_fcntl')
+            try:result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            finally:base.SYMBOLS.remove('_fcntl')
+            self.assertEqual(result['exitCode'],42,result.get('stderr'))
+    def test_poll_reports_data_then_hangup_on_a_pipe_and_nval_for_a_closed_descriptor(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=self.folder(name)
+            source=r'''struct pfd{int fd;short events,revents;};
+            int main(void){
+                int (*poll_)(struct pfd*,unsigned,int)=(void*)N_poll;int p[2];char c=0;
+                if(PIPE(p))return 70;
+                struct pfd f[3]={{p[0],1,0},{p[1],4,0},{60,1,0}};
+                if(poll_(f,3,0)!=2||f[0].revents!=0||f[1].revents!=4||f[2].revents!=0x20)return 71;
+                if(WRITE(p[1],"Z",1)!=1)return 72;
+                if(poll_(f,1,-1)!=1||f[0].revents!=1)return 73;
+                if(READ(p[0],&c,1)!=1||CLOSE(p[1]))return 74;
+                if(poll_(f,1,1000)!=1||f[0].revents!=(0x10|1))return 75;
+                return 42;
+            }'''
+            base.SYMBOLS.append('_poll')
+            try:result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            finally:base.SYMBOLS.remove('_poll')
+            self.assertEqual(result['exitCode'],42,result.get('stderr'))
+    def test_getrusage_reports_real_cpu_time_and_rejects_an_unknown_target(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=self.folder(name)
+            source=r'''struct tv{long s;int us;int pad;};struct ru{struct tv u,s;long l[14];};
+            int main(void){
+                int (*getrusage_)(int,struct ru*)=(void*)N_getrusage;struct ru r;
+                if(getrusage_(5,&r)!=-1||ERRNO!=22)return 70;
+                if(getrusage_(0,&r))return 71;
+                if(r.u.us<0||r.u.us>=1000000||r.u.s+r.s.s<0||r.u.s*1000000+r.u.us+r.s.s*1000000+r.s.us<=0)return 72;
+                if(r.l[0]<1024*1024)return 73; /* ru_maxrss in bytes: at least a megabyte */
+                return getrusage_(-1,&r)?74:42;
+            }'''
+            base.SYMBOLS.append('_getrusage')
+            try:result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            finally:base.SYMBOLS.remove('_getrusage')
+            self.assertEqual(result['exitCode'],42,result.get('stderr'))
     def test_a_file_action_on_a_closed_descriptor_returns_ebadf_with_no_child(self):
         with tempfile.TemporaryDirectory() as name:
             root=self.folder(name);compile_guest(root,'Child',"int main(){return 1;}")

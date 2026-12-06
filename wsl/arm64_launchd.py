@@ -360,8 +360,11 @@ class Launchd:
             # is the test app, which work/claude-3/appkit/client.py builds with only Info.plist and its executable (no XPCServices).
             pid=struct.unpack('<8I',self.caller())[5]
             # origin is absent for a program in no bundle: measured from real libxpc, {handle, environment, paths, type}.
-            if set(request)-{'origin'}!={'type','handle','paths','environment'} or request['type']!=5 or request['handle']!=pid                or not isinstance(request['paths'],dict) or request['environment']:
+            # environment: empty from an app; measured 2026-12-05 from real xcodebuild (a tool in no bundle): {HOME, TMPDIR}, its own values.
+            # INFERENCE: launchd gives these to the XPC services of the caller's pid domain, so they share the tool's home and temp folder.
+            if set(request)-{'origin'}!={'type','handle','paths','environment'} or request['type']!=5 or request['handle']!=pid                or not isinstance(request['paths'],dict) or not isinstance(request['environment'],dict)                or not all(isinstance(k,str) and isinstance(v,str) for k,v in request['environment'].items()):
                 raise ValueError(f'xpc pid-domain bundle registration differs from the measured shape: {request}')
+            self.pid_domain_environment=dict(getattr(self,'pid_domain_environment',{}),**request['environment'])
             self.register_embedded_services(request['paths'],802)
             self.pid_domain_bundles=getattr(self,'pid_domain_bundles',{})
             self.pid_domain_bundles.update(dict.fromkeys(request['paths']))
