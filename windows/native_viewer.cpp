@@ -143,6 +143,23 @@ static void release_backing() {
     if(backing){SelectObject(backing,previous_bitmap);DeleteObject(bitmap);DeleteDC(backing);}
     backing=nullptr;bitmap=nullptr;previous_bitmap=nullptr;backing_w=backing_h=0;
 }
+static bool ensure_backing(HDC target,int width,int height) {
+    if(backing && backing_w>=width && backing_h>=height)return true;
+    width=std::max(backing_w,width);
+    height=std::max(backing_h,height);
+    release_backing();
+    HDC next=CreateCompatibleDC(target);
+    HBITMAP next_bitmap=next?CreateCompatibleBitmap(target,width,height):nullptr;
+    auto previous=next_bitmap?SelectObject(next,next_bitmap):nullptr;
+    if(!previous || previous==HGDI_ERROR){
+        if(next_bitmap)DeleteObject(next_bitmap);
+        if(next)DeleteDC(next);
+        return false;
+    }
+    backing=next;bitmap=next_bitmap;previous_bitmap=previous;
+    backing_w=width;backing_h=height;
+    return true;
+}
 static const WindowTile *tile_for(HWND hwnd) {
     for(const auto &tile:front.tiles) {
         auto view=native_windows.find(tile.id);
@@ -204,23 +221,31 @@ static void record_draw(HWND hwnd) {
     }
     title(hwnd);
 }
-static void paint_tile(HWND hwnd,HDC dc,const RECT &client) {
+static bool paint_tile(HWND hwnd,HDC dc,const RECT &client) {
     const auto *tile=tile_for(hwnd);
     int left,top,width,height;
-    SetDCBrushColor(dc,dark_chrome?RGB(31,31,31):RGB(232,232,232));
-    FillRect(dc,&client,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    if(!tile || !fit(hwnd,left,top,width,height))return;
+    if(!tile || !fit(hwnd,left,top,width,height))return false;
+    if(!ensure_backing(dc,client.right,client.bottom)){failed=true;return false;}
+    // Compose offscreen. Clearing a visible window can expose a gray frame
+    // to DWM just before its new contents are drawn.
+    SetDCBrushColor(backing,dark_chrome?RGB(31,31,31):RGB(232,232,232));
+    FillRect(backing,&client,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     BITMAPINFO info{};
     info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth=front.width;info.bmiHeader.biHeight=-front.height;
     info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
-    SetStretchBltMode(dc,COLORONCOLOR);
+    SetStretchBltMode(backing,COLORONCOLOR);
     // StretchDIBits' source rectangle counts y from the bottom of the DIB.
     const int source_y=front.height-tile->y-tile->height;
-    int result=StretchDIBits(dc,left,top,width,height,tile->x,source_y,tile->width,tile->height,
+    int result=StretchDIBits(backing,left,top,width,height,tile->x,source_y,tile->width,tile->height,
         front.bytes.data(),&info,DIB_RGB_COLORS,SRCCOPY);
-    if(result==int(GDI_ERROR))failed=true;
+    if(!result || result==int(GDI_ERROR) || !BitBlt(dc,0,0,client.right,client.bottom,backing,0,0,SRCCOPY)){
+        failed=true;
+        return false;
+    }
+    return true;
 }
+static bool presenting_tiles=false,painted_tile=false;
 static void paint(HWND hwnd) {
     PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT rect;GetClientRect(hwnd,&rect);
     // Retain the newest pending frame until an actual visible client can draw
@@ -228,8 +253,9 @@ static void paint(HWND hwnd) {
     if(IsIconic(hwnd) || !IsWindowVisible(hwnd) || rect.right<=0 || rect.bottom<=0){EndPaint(hwnd,&ps);return;}
     if(gpu_window){EndPaint(hwnd,&ps);return;}
     if(tiled_windows){
-        paint_tile(hwnd,dc,rect);EndPaint(hwnd,&ps);
-        if(tile_for(hwnd) && front.sequence!=shown_sequence && !failed)record_draw(hwnd);
+        const bool drawn=paint_tile(hwnd,dc,rect);EndPaint(hwnd,&ps);
+        if(presenting_tiles)painted_tile|=drawn;
+        else if(drawn && front.sequence!=shown_sequence && !failed)record_draw(hwnd);
         return;
     }
     bool next=false;
@@ -243,12 +269,7 @@ static void paint(HWND hwnd) {
     int left,top,width,height;
     if(fit(hwnd,left,top,width,height)) {
         int cw=rect.right,ch=rect.bottom;
-        if(cw!=backing_w || ch!=backing_h){
-            release_backing();backing=CreateCompatibleDC(dc);bitmap=CreateCompatibleBitmap(dc,cw,ch);
-            if(backing && bitmap){previous_bitmap=SelectObject(backing,bitmap);backing_w=cw;backing_h=ch;}
-            else failed=true;
-        }
-        if(backing && bitmap){
+        if(ensure_backing(dc,cw,ch)){
             FillRect(backing,&rect,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
             BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
             info.bmiHeader.biWidth=front.width;info.bmiHeader.biHeight=-front.height;
@@ -257,7 +278,7 @@ static void paint(HWND hwnd) {
             int result=StretchDIBits(backing,left,top,width,height,0,0,front.width,front.height,
                 front.bytes.data(),&info,DIB_RGB_COLORS,SRCCOPY);
             if(!result || result==int(GDI_ERROR) || !BitBlt(dc,0,0,cw,ch,backing,0,0,SRCCOPY))failed=true;
-        }
+        }else failed=true;
     }
     EndPaint(hwnd,&ps);
     if(next && !failed)record_draw(hwnd);
@@ -480,9 +501,18 @@ static void show_window_tiles(HWND primary) {
         }
         auto &view=it->second;
         size_native_window(view,tile,view.handle==primary?nullptr:primary);
-        if(!IsWindowVisible(view.handle))ShowWindow(view.handle,SW_SHOWNOACTIVATE);
-        InvalidateRect(view.handle,nullptr,FALSE);
     }
+    // Paint the whole set before allowing the frame's DWM flush. Waiting
+    // for a later WM_PAINT can expose an empty newly shown pop-up.
+    presenting_tiles=true;
+    painted_tile=false;
+    for(const auto &tile:front.tiles){
+        HWND hwnd=native_windows.at(tile.id).handle;
+        if(!IsWindowVisible(hwnd))ShowWindow(hwnd,SW_SHOWNOACTIVATE);
+        RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_NOERASE|RDW_UPDATENOW);
+    }
+    presenting_tiles=false;
+    if(painted_tile && front.sequence!=shown_sequence && !failed)record_draw(primary);
 }
 static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
     if(message==WM_PAINT){paint(hwnd);return 0;}
@@ -614,6 +644,7 @@ __declspec(dllexport) int macrun_viewer_start(int input,int test) {
     enable_input=input!=0;simulator_input=input==2;test_window=(test&1)!=0;gpu_window=(test&2)!=0;
     snapshots=(test&4)!=0 && !gpu_window;failed=false;
     tiled_windows=(test&8)!=0;dark_chrome=(test&16)!=0;
+    presenting_tiles=painted_tile=false;
     native_windows.clear();main_window_id=0;caption_fps=0;
     if(tiled_windows && (gpu_window || simulator_input))return 0;
     ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!ready)return 0;
