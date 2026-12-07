@@ -27,9 +27,11 @@ def png(path,width,height,bgra):
     chunk=lambda kind,data:struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
     Path(path).write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',width,height,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(bytes(out),3))+chunk(b'IEND',b''))
 
+display=(source/'capture/windows.json').exists() and json.loads((run/'processes.json').read_text()).get('display',True)
 def send(kind,x,y,**fields):
     commit=json.loads((source/'capture/1-commit.json').read_text());window=commit['window_mapping']
-    event=dict(event=kind,x=x,y=y,window=window['window'],source_token=commit['source_token'],source_epoch=commit['source_epoch'],at=time.time(),**fields)
+    # Display runs: X,Y are display points and the source hit-tests (window 0x7fffffff); otherwise Xcode's first window.
+    event=dict(event=kind,x=x,y=y,window=0x7fffffff if display else window['window'],source_token=commit['source_token'],source_epoch=commit['source_epoch'],at=time.time(),**fields)
     temporary=source/'input'/f'{time.time_ns()}.tmp'
     temporary.write_text(json.dumps(event));temporary.rename(temporary.with_suffix('.json'))
     time.sleep(.08)

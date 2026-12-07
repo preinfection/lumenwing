@@ -79,7 +79,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     if render_seed_mode not in (0,1,2):p.error('Render seed mode must be 0 (original), 1 (track completion), or 2 (observe)')
     if clear_target and prepare_driver is None:p.error('Native transparent target initialization requires the Metal companion')
     if not 1<=coalesce<=8:p.error('coalesced transaction bound must be 1–8')
-    if not 1<=args.context<=0xffffffff or args.window<1 or not 1<=args.width<=4096 or not 1<=args.height<=4096:p.error('context/window/dimensions out of bounds')
+    if not 0<=args.context<=0xffffffff or args.window<1 or not 1<=args.width<=4096 or not 1<=args.height<=4096:p.error('context/window/dimensions out of bounds')
     if args.source_pid<0 or args.max_commits<0 or args.idle_seconds<0 or args.wall_seconds<1:p.error('PID/count/idle/wall limit out of bounds')
     if args.source_pid and args.apply_future_commits_now:p.error('saved-commit clock rebasing cannot be used with a live source PID')
     if args.stream_frames and args.frames_dir is not None:p.error('--stream-frames and --frames-dir select different transports')
@@ -167,6 +167,10 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     defines+=f'#define APPLY_FUTURE_COMMITS_NOW {int(args.apply_future_commits_now)}\n'
     defines+=f'#define FRAMES_PER_COMMIT {args.frames_per_commit}\n#define BEHIND_ENABLED {int(behind is not None)}\n#define BEHIND_GREY {args.behind_grey if behind is not None else 0.0}\n#define DUMP_NATIVE_TREE {int(args.dump_native_tree)}\n'
     defines+=f'#define COALESCE_COMMITS {coalesce}\n'
+    # --context 0: the whole display. Every window's context gets its own native context, and one display context of real
+    # CALayerHost layers places them where the WindowServer's published layout (capture/windows.json) puts each window.
+    if args.context==0 and behind is not None:p.error('--context 0 (display) does not combine with --behind-grey')
+    defines+=f'#define DISPLAY_MODE {int(args.context==0)}\n'
     defines+=f'#define CLEAR_NATIVE_TARGET {int(clear_target)}\n'
     defines+=f'#define EVENT_SOURCE_WAIT {int(event_wait)}\n'
     defines+=f'#define NATIVE_DAMAGE_REGION {int(native_damage)}\n'
@@ -223,7 +227,8 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
             current=feed.inflight
             if current is None:raise ValueError('Native Windows frame has no applied source transaction')
             mapping=current.get('window_mapping') or {}
-            if (not args.source_pid or current.get('source_epoch')!=args.source_pid or
+            if args.context==0:mapping=dict(window=0x7fffffff)  # the display window id: input is hit-tested by the source (route_display_input)
+            if (not args.source_pid or current.get('source_epoch')!=args.source_pid) or args.context and (
                 mapping.get('context')!=args.context or mapping.get('ordered') is not True or mapping.get('width')!=args.width or mapping.get('height')!=args.height):
                 raise ValueError('Native Windows frame has no verified actual source window')
             return dict(source='guest',sequence=frame_sequence+1,presentation_sequence=current['sequence'],
@@ -264,6 +269,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                 except Exception as error:state['native_tree_error']=str(error)
             kernel.machine.hook_add(UC_HOOK_CODE,tree_hook,begin=stream_site,end=stream_site)
         open_checks=dict(due=0.0,stop=False,pause=None)
+        layout_state={}  # layout text -> serial (a layout seen again keeps its serial)
         def open_path(path,flags,event,*more):
             if path=='/codex-live/render-policy' and flags==0 and coalesce>1:
                 descriptor=kernel.lowest_descriptor()
@@ -271,6 +277,16 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                     handle=io.BytesIO(struct.pack('<I',int(feed.ready_successor()))),access=0)
                 event.update(path=path,flags=hex(flags))
                 return descriptor,0
+            if path=='/codex-live/layout.bin' and flags==0 and args.context==0:
+                # The display layout for the driver: magic 'LAYT', serial, count, then per window (bottom to top) source context, x, y, width, height.
+                try:layout=json.loads((args.source/'windows.json').read_text())['windows']
+                except (OSError,ValueError,KeyError):return 0,2
+                rows=[r for r in layout if r['width']>0 and r['height']>0][-64:]
+                text=json.dumps(rows);serial=layout_state.setdefault(text,len(layout_state)+1)
+                data=struct.pack('<III',0x5459414c,serial,len(rows))+b''.join(struct.pack('<IiiII',r['context'],int(r['x']),int(r['y']),int(r['width']),int(r['height'])) for r in rows)
+                descriptor=kernel.lowest_descriptor()
+                kernel.files[descriptor]=dict(path=path,host=None,directory=False,position=0,handle=io.BytesIO(data),access=0)
+                event.update(path=path,flags=hex(flags));return descriptor,0
             if path=='/codex-live/next.bin' and flags==0:
                 # The renderer opens this several times a frame. The operator stop file and the source's developer-pause
                 # state are host file checks; they are re-read at most every 50 ms (a stop still takes effect then).
@@ -410,7 +426,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                             log.write(json.dumps(dict(presentation_sequence=seq,source_commit=index,
                                 render_wall_ns=render_complete_ns-render_start_ns if render_start_ns else None,
                                 render_thread_cpu_ns=render_cpu_elapsed))+'\n')
-                    if not feed.inflight or seq!=feed.inflight['sequence'] or index!=feed.inflight['index'] or context!=args.context:raise ValueError('Native frame has no matching staged source commit')
+                    if not feed.inflight or seq!=feed.inflight['sequence'] or index!=feed.inflight['index'] or args.context and context!=args.context:raise ValueError('Native frame has no matching staged source commit')
                     if state['native_render_calls']<=last_render_calls:raise ValueError('Frame marker without a new actual native CARenderOGLRender entry')
                     last_render_calls=state['native_render_calls']
                     frame_size=args.width*args.height*4

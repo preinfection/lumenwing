@@ -4,7 +4,7 @@ import guest_clock as guest_time
 No window is displayed until a client creates one and supplies its real pixels.
 Unknown requests stop with their captured wire data instead of inventing replies.
 """
-import os,plistlib,struct,time
+import json,os,plistlib,struct,time
 from arm64_mach import HostRegion
 
 class ServerRegion(HostRegion):
@@ -377,6 +377,16 @@ class WindowServer:
         display and one desktop, with no other window covering it, an ordered-in window is visible at once.
         (The real routine also gates on window flag bit 11 at +2408, server state not modelled here.)"""
         target=self.windows[ident]
+        # The stacking list, bottom to top, as the order requests place each window: 'front' (or above window 0) on top, 'above'/'below'
+        # a named window next to it, below window 0 at the bottom. Levels are applied on top of this by publish_layout.
+        stack=self.__dict__.setdefault('stack',[])
+        if ident in stack:stack.remove(ident)
+        if ordered:
+            how_,relative=(order if isinstance(order,tuple) else ('above',0))
+            if relative in stack and relative!=ident:
+                at=stack.index(relative);stack.insert(at+1 if how_=='above' else at,ident)
+            elif how_=='below':stack.insert(0,ident)
+            else:stack.append(ident)
         if ordered:
             target['ordered']=True;target['order']=order
             self.desktop_members.add(ident)
@@ -389,7 +399,34 @@ class WindowServer:
             owner=next((n for n,c in self.connections.items() if target['endpoint'] in c['endpoints']),None)
             if owner is not None:self.post_connection_notification(owner,912 if ordered else 913,struct.pack('<I',ident))
             self.update_unobscured()
+        self.publish_layout()
+    def publish_layout(self):
+        """The screen as this server holds it, for a compositor: <LUMENWING_CA_CAPTURE_DIR>/windows.json, rewritten whenever it changes.
+        Every ordered window with a layer context, a shape and an origin, bottom to top: sorted by level (SetWindowLevel; menus and popups
+        sit above documents), then sublevel, then the stacking list. Coordinates are the display's, top-left origin, in points."""
+        folder=os.environ.get('LUMENWING_CA_CAPTURE_DIR')
+        if not folder:return
+        stack=self.__dict__.get('stack',[])
+        rows=[]
+        for position,ident in enumerate(stack):
+            window=self.windows.get(ident)
+            if not window or not window.get('ordered') or window.get('layer_context') is None or window.get('origin') is None:continue
+            bounds=self.region_bounds(window.get('regions',{}).get('SetWindowShape',b''))
+            if bounds is None:continue
+            rows.append(dict(window=ident,context=window['layer_context'],x=window['origin'][0],y=window['origin'][1],
+                             width=bounds[2],height=bounds[3],level=window.get('level',0),sublevel=window.get('sublevel',0),stack=position))
+        rows.sort(key=lambda row:(row['level'],row['sublevel'],row['stack']))
+        text=json.dumps(dict(version=1,display=dict(width=self.DISPLAY['width'],height=self.DISPLAY['height']),windows=rows))
+        if text==self.__dict__.get('_layout_text'):return
+        self._layout_text=text
+        path=os.path.join(folder,'windows.json');temporary=path+'.tmp'
+        os.makedirs(folder,exist_ok=True)
+        with open(temporary,'w') as f:f.write(text)
+        os.replace(temporary,path)
     def apply_transaction_operation(self,name,fields):
+        try:return self._apply_transaction_operation(name,fields)
+        finally:self.publish_layout() # origin, shape, level and order all change through transactions
+    def _apply_transaction_operation(self,name,fields):
         if name=='SetMenuBars':
             # Kept as sent, one per commit, and not drawn: a menu bar is the server's to draw, so these bytes are not pixels yet. Their layout is not read.
             self.menu_bars=dict(fields);self.kernel.record(dict(kind='window',action='set-menu-bars',option=fields['option'],flags=list(fields['flags']),size=len(fields['menu_bars']),data=fields['menu_bars'][:256].hex()));return
@@ -838,7 +875,7 @@ class WindowServer:
             ident,context=struct.unpack_from('<II',message['body'],8)
             if ident not in self.windows:raise ValueError(f'Layer context for unknown window {ident}')
             if context not in getattr(self,'layer_contexts',{}):raise ValueError(f'Window {ident} names unknown layer context {context}')
-            self.windows[ident]['layer_context']=context
+            self.windows[ident]['layer_context']=context;self.publish_layout()
             self.kernel.record(dict(kind='window',action='layer-context',id=ident,context=context))
             self.update_unobscured()
             return None
@@ -1285,9 +1322,12 @@ class WindowServer:
         if message['id']==30176:
             # "GetAppearanceTheme", _SLSGetAppearanceThemeLegacy (stub around SkyLight 0x182a257c0): empty request; reply
             # 30276 simple, 40 bytes: NDR, return code, u32 theme, which the function returns. AppKit (0x18b00afdc) reads
-            # theme==1 as dark. This server has no user appearance preference, so its theme is light: 0 (any value but 1).
+            # theme==1 as dark. The system appearance is the server's, as on a Mac (System Settings > Appearance sets it there):
+            # LUMENWING_APPEARANCE=Dark makes it dark, 1; otherwise light, 0. Measured 2026-12-06: AppleInterfaceStyle in the
+            # preferences (and as a launch argument) left Xcode light, since AppKit asks this server.
             if message['body'] or message['descriptors']:raise ValueError('Malformed WindowServer appearance-theme query')
-            return dict(id=30276,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iI',0,getattr(self,'appearance_theme',0)),descriptors=[])
+            theme=getattr(self,'appearance_theme',1 if os.environ.get('LUMENWING_APPEARANCE')=='Dark' else 0)
+            return dict(id=30276,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<iI',0,theme),descriptors=[])
         if message['id']==30456:
             # "GetDevices" (log tag at SkyLight 0x1826f3ac4): empty request; reply 30556 complex, 56 bytes, one OOL
             # descriptor whose size equals the trailing u32 after NDR (checks 0x1826f3afc..b48). The data goes through
@@ -1566,6 +1606,14 @@ class WindowServer:
             # SLSSetPressureConfigurationOverride, SkyLight, stub read to 0x1826f0834, r72's stop 15: one-way; one out-of-line bplist of behaviours, NDR, u64 at +8, u32 size at +16. This server sends no pressure events, so the override is kept and changes nothing.
             if len(message['body'])!=20 or len(message['descriptors'])!=1 or message['descriptors'][0].get('kind')!='ool':raise ValueError('Malformed WindowServer pressure-configuration request')
             self.pressure_override=bytes(message['descriptors'][0]['data'])
+            return None
+        if message['id']==30391:
+            # SLSActuateDeviceWithPattern(cid, device, pattern, flags), SkyLight 0x1826f05b8, read in full 2026-12-06: one-way (mach_msg send only, 56 bytes):
+            # NDR, u64 device at +8, u64 pattern at +16, u64 at +24. AppKit's -[NSTrackpadHapticFeedbackPerformer _performFeedbackPattern:] sends it for a
+            # trackpad haptic (device 0, pattern 15 when the pattern is below 3). This server has no Force Touch trackpad, so nothing actuates; kept for the trace.
+            if len(message['body'])!=32 or message['descriptors']:raise ValueError('Malformed WindowServer haptic actuation request')
+            device,pattern,flags=struct.unpack_from('<QQQ',message['body'],8)
+            self.kernel.record(dict(kind='window',action='haptic',device=device,pattern=pattern,flags=flags))
             return None
         if message['id']==30167:
             # SLSBlockWindowOrdering, SkyLight, read to 0x1828ae12c, r72's stop 16: NDR, u32 at +8; reply 30267, simple, 40 bytes: NDR, return code, u32 at +36; the function returns rc==0 && u32!=0. AppKit's caller 0x18a9b08c0 does not use the answer.

@@ -30,6 +30,7 @@ def main():
         time.sleep(.1)
     first=json.loads((source/'capture/1-commit.json').read_text())
     epoch=first['source_epoch'];token=first['source_token'];window=first['window_mapping']['window']
+    if os.environ.get('LUMENWING_DISPLAY_COMPOSITE')=='1':window=0x7fffffff # the whole display: the source hit-tests (arm64_window_input.route_display_input)
     if not source_alive(epoch):raise RuntimeError('Input relay requires the actual live Xcode producer')
     secret=secrets.token_bytes(32);host=local_stream_host(args.host);folder=source/'input'
     with socket.socket() as listener:

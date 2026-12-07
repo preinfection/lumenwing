@@ -11,6 +11,7 @@ from arm64_window_input_fast import is_inotify_available, poll_input_fast
 
 MOUSE_TYPES = {'left-down': 1, 'left-up': 2, 'right-down': 3, 'right-up': 4, 'mouse-moved': 5, 'left-dragged': 6}
 KEY_TYPES = {'key-down': 10, 'key-up': 11}  # kCGEventKeyDown, kCGEventKeyUp
+DISPLAY_WINDOW = 0x7fffffff  # input from a whole-display compositor (arm64_ca_companion --context 0): hit-tested by route_display_input
 # Windows virtual key -> Mac virtual key code. Mac values from the real SDK header (MacOSX27.2.sdk HIToolbox Events.h, kVK_*),
 # Windows values from the public Win32 VK_* constants. Letters and digits are kVK_ANSI_* (US layout positions).
 _LETTERS = dict(zip('ASDFHGZXCVBQWERYT', (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11)))
@@ -24,6 +25,32 @@ MAC_KEYCODES.update({0x0D: 0x24, 0x09: 0x30, 0x20: 0x31, 0x08: 0x33, 0x1B: 0x35,
 # A real Mac queues events while an app is busy. Here the guest polls only when it reaches the kernel, so a busy main thread or a stop can take minutes: at 10 s, real clicks on r72 were lost (19:10, 19:14). An old run's clicks are still refused by token and epoch.
 STALE_SECONDS = 300
 LOG_NAME = 'input-log.jsonl'  # Not *.json, so the mailbox never reads it as input.
+
+
+def route_display_input(server, click):
+    """Input from a whole-display compositor (window DISPLAY_WINDOW, display coordinates, top-left origin) to the window under it, in that window's
+    coordinates, as a WindowServer hit-tests: the topmost window in its published layout (level, then stacking) whose frame holds the
+    point. A press keeps its window until release (drags and menu tracking); keys go to the topmost window. No window there: left as DISPLAY_WINDOW and dropped as no such window."""
+    import json as _json
+    layout = _json.loads(server.__dict__.get('_layout_text') or '{"windows":[]}')['windows']
+    grab = server.__dict__.get('_display_grab')
+    x, y = click.get('x', 0), click.get('y', 0)
+    target = None
+    if click['event'] in KEY_TYPES:
+        target = layout[-1] if layout else None
+    elif grab is not None and click['event'] in ('left-dragged', 'left-up', 'right-up'):
+        target = next((row for row in layout if row['window'] == grab), None)
+    if target is None and click['event'] not in KEY_TYPES:
+        target = next((row for row in reversed(layout) if row['x'] <= x < row['x'] + row['width'] and row['y'] <= y < row['y'] + row['height']), None)
+    if target is None:
+        return
+    if click['event'] in ('left-down', 'right-down'):
+        server._display_grab = target['window']
+    elif click['event'] in ('left-up', 'right-up'):
+        server._display_grab = None
+    click['window'] = target['window']
+    if click['event'] not in KEY_TYPES:
+        click['x'], click['y'] = x - target['x'], y - target['y']
 
 
 def log_input(kernel, folder, **fields):
@@ -58,7 +85,12 @@ TRACED_METHODS = ('-[NSApplication(NSEventRouting) sendEvent:]', '-[NSWindow(NSE
                   '__ZN2CA7Display11DisplayLink14dispatch_itemsEyyy',
                   '-[_NSScrollingClipViewAnimation _advanceWithDisplayLink:]',
                   '-[NSScroller hitTest:]', '-[NSScroller testPart:]', '-[NSScroller mouseDown:]', '-[NSScroller trackKnob:]', '-[NSScroller trackPagingArea:]',
-                  '-[NSScrollerImp setExpanded:]', '-[NSScrollerImp mouseEnteredScroller]', '-[NSResponder mouseDown:]', '-[NSView mouseDown:]', '-[NSTextView mouseDown:]')
+                  '-[NSScrollerImp setExpanded:]', '-[NSScrollerImp mouseEnteredScroller]', '-[NSResponder mouseDown:]', '-[NSView mouseDown:]', '-[NSTextView mouseDown:]',
+                  # clicks on controls and in other windows (display compositor, 2026-12-06)
+                  '-[NSControl mouseDown:]', '-[NSButton mouseDown:]', '-[NSCell trackMouse:inRect:ofView:untilMouseUp:]',
+                  '-[NSWindow makeKeyWindow]', '-[NSWindow becomeKeyWindow]', '-[NSApplication(NSEventRouting) _handleMouseDown:]',
+                  '-[NSWindow(NSEventRouting) _handleMouseDownEvent:isDelayedEvent:]', '-[NSWindow acceptsMouseMovedEvents]',
+                  '-[NSApplication(NSEventRouting) nextEventMatchingMask:untilDate:inMode:dequeue:]')
 TRACE_LIMIT = 2000
 
 
@@ -259,6 +291,8 @@ def _deliver_paths(kernel, folder, names):
             log_input(kernel, folder, action='dropped input: source token mismatch or missing', window=click['window'], queued_at=queued_at)
             continue
         server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
+        if click.get('window') == DISPLAY_WINDOW and server is not None:
+            route_display_input(server, click)
         window = server.windows.get(click['window']) if server is not None else None
         if window is None:
             log_input(kernel, folder, action='dropped click: no such window yet', window=click['window'], queued_at=queued_at)

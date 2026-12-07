@@ -85,6 +85,7 @@ if appearance in ("Dark", "Light"):
         if not (home / name).is_symlink():
             (home / name).symlink_to("private/" + name)
     env["LUMENWING_WRITABLE_ROOT_SHARED"] = "1"
+    env["LUMENWING_APPEARANCE"] = appearance  # the WindowServer's system appearance (AppKit asks it: message 30176)
     # This kernel has no cfprefsd: without it CFPreferences only has the argument domain. Apple's own switch makes it read the plist files
     # directly (used for Xcode since r99, 2026-11-19, for Reduce Transparency), so the global AppleInterfaceStyle above is seen.
     env["LUMENWING_GUEST_ENV"] = (env.get("LUMENWING_GUEST_ENV", "") + " __CFPREFERENCES_AVOID_DAEMON=1").strip()

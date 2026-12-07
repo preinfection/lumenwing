@@ -12,10 +12,16 @@ while True:
     except (OSError,ValueError):pass
     time.sleep(.5)
 print('Attaching verified actual Xcode source to native Windows presenter',header['source_epoch'],flush=True)
+context,size='1',(mapping['width'],mapping['height'])
+if os.environ.get('LUMENWING_DISPLAY_COMPOSITE')=='1':
+    # The whole display (every Xcode window, menu and sheet where the WindowServer places it): arm64_ca_companion --context 0.
+    try:display=json.loads((source/'windows.json').read_text())['display']
+    except (OSError,ValueError,KeyError):display=dict(width=1280,height=800)
+    context,size='0',(display['width'],display['height'])
 command=['python3','-u',str(Path(__file__).resolve().parents[2]/'scripts/probe-quartzcore-metal.py'),
     '--scout',str(root/'metal-scout.aLdEY5'),'--bridge-library',os.environ['LUMENWING_RENDER_BRIDGE'],
     '--source',str(source),'--source-pid',str(header['source_epoch']),'--out',str(out),
-    '--width',str(mapping['width']),'--height',str(mapping['height']),'--changed-frames-only','--inline-metal-calls','--damage-only',
+    '--context',context,'--width',str(size[0]),'--height',str(size[1]),'--changed-frames-only','--inline-metal-calls','--damage-only',
     '--native-window','--metal-remote-descriptor',os.environ['LUMENWING_METAL_REMOTE_DESCRIPTOR'],'--wall-seconds',os.environ.get('LUMENWING_RENDER_SECONDS','180')]
 with (root/(out.name+'.log')).open('w') as log:result=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT)
 print('Native Windows direct renderer exit',result.returncode,flush=True)

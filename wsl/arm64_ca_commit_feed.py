@@ -7,6 +7,8 @@ MAX_BYTES=64*1024*1024
 class CommitFeed:
     def __init__(self,source,root,context,width,height,max_commits=0,idle_seconds=0,relocate_portals=False,expected_epoch=0,portal_evidence=None,*,memory_packets=False):
         self.source=Path(source).resolve();self.root=Path(root).resolve();self.context=context
+        # context 0: every window's context, in source order (a compositor of the whole display); otherwise only that one.
+        self.wanted=(lambda c:True) if context==0 else (lambda c:c==context)
         self.width=width;self.height=height;self.max_commits=max_commits;self.idle_seconds=idle_seconds
         self.relocate_portals=relocate_portals
         self.portal_evidence=portal_evidence
@@ -69,11 +71,11 @@ class CommitFeed:
             if manifest.get('version')!=1 or manifest.get('index')!=index or manifest.get('message') not in (40002,40003):raise ValueError(f'Invalid capture manifest{index}')
             if self.expected_epoch and format and format.get('source_epoch')==self.expected_epoch:
                 context=manifest.get('context')
-                if type(context) is int and 0<context<=0xffffffff and context!=self.context:
+                if type(context) is int and 0<context<=0xffffffff and not self.wanted(context):
                     # This live follower renders one context. Unrelated windows
                     # cannot stall its feed while their attachments are written.
                     return context,()
-            if manifest.get('capture_skipped') and manifest.get('context')!=self.context:
+            if manifest.get('capture_skipped') and not self.wanted(manifest.get('context')):
                 return manifest['context'],()  # lean capture: a context this companion does not render, kept only in order
             parts=manifest.get('parts',[])
             if not 1<=len(parts)<=128:raise ValueError(f'Invalid manifest descriptor count{index}')
@@ -140,7 +142,7 @@ class CommitFeed:
             for index in range(self.index,self.index+32):
                 record=self.descriptors(index)
                 if record is None:return False
-                if record[0]==self.context:return True
+                if self.wanted(record[0]):return True
                 self.manifests.pop(index,None)
             return False
         finally:self.wait_reason=reason
@@ -152,7 +154,7 @@ class CommitFeed:
                 if self.idle_seconds and time.monotonic()-self.last_change>=self.idle_seconds:self.finish('idle limit')
                 return
             context,parts=record;index=self.index;self.index+=1;self.last_change=time.monotonic()
-            if context!=self.context:
+            if not self.wanted(context):
                 self.manifests.pop(index,None) # Disk is the history; don't retain skipped menu metadata forever.
                 continue
             self.sequence+=1

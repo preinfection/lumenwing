@@ -15,6 +15,7 @@ folder where they were built in November. Runtime files go to ..\lumenwing-runs\
 param(
     [ValidatePattern('^[a-z0-9-]+$')][string]$Name=('xcode-'+(Get-Date -Format 'MMdd-HHmmss')),
     [switch]$Dark,
+    [switch]$FirstWindowOnly,
     [switch]$AcceptXcodeLicense,  # you accept Apple's Xcode licence: recorded as Xcode's Agree would, read from your Xcode (Agree itself needs an admin prompt Lumenwing does not offer yet)
     [switch]$GpuPresent,  # experimental swapchain presentation; 2026-12-06 its DLL pair answered "Device was not opened for GPU presentation"
     [ValidateRange(5,600)][int]$Minutes=60,
@@ -75,6 +76,8 @@ $flags=@(
 $wslArgs=@('-d','Ubuntu-24.04','-u','root','--','env')+$flags
 $wslArgs+=$(if($Dark){'LUMENWING_XCODE_APPEARANCE=Dark'}else{'LUMENWING_XCODE_APPEARANCE=Light'})
 if($AcceptXcodeLicense){$wslArgs+='LUMENWING_XCODE_ACCEPT_LICENSE=1'}
+# The whole 1280x800 display (every window, menu and sheet, composed by Apple's CALayerHost); -FirstWindowOnly shows Xcode's first window alone.
+if(-not $FirstWindowOnly){$wslArgs+='LUMENWING_DISPLAY_COMPOSITE=1'}
 # Xcode's first-launch components, installed from its own packages (tools/project/mkfirstlaunch.sh), when present
 & wsl -d Ubuntu-24.04 -u root -- test -d /root/macrun-tools/first-launch-27.2/Library
 if($LASTEXITCODE -eq 0){$wslArgs+='LUMENWING_XCODE_FIRST_LAUNCH=/root/macrun-tools/first-launch-27.2'}
@@ -83,6 +86,6 @@ $wslArgs+=@('python3','-u',"$repoL/tools/live/launch-labelled-live.py","xcode-$N
 $quoted=$wslArgs | ForEach-Object { if($_ -match '\s'){'"'+$_+'"'}else{$_} }
 $source=Start-Process wsl.exe -ArgumentList $quoted -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $run 'launch.stdout.txt') -RedirectStandardError (Join-Path $run 'launch.stderr.txt')
-@{server_pid=$serverPid;wsl_pid=$source.Id;run=$run;output="/root/macrun-prof/xcode-$Name";dark=$Dark.IsPresent;minutes=$Minutes} |
+@{server_pid=$serverPid;wsl_pid=$source.Id;run=$run;output="/root/macrun-prof/xcode-$Name";dark=$Dark.IsPresent;minutes=$Minutes;display=(-not $FirstWindowOnly)} |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'processes.json')
 "Started. Xcode's window appears in a few minutes (first launch is the slow part). Run folder: $run"

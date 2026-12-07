@@ -56,6 +56,18 @@ static int surface_port(unsigned char*record,u64 size,void*(*copy)(void*,const v
  u32 seed=0;if(lock(s,0,&seed))return 119;copy(base(s),record+24,f[5]);unlock(s,0,&seed);
  *port=mach_port(s);return *port?0:120;
 }
+#ifndef DISPLAY_MODE
+#define DISPLAY_MODE 0
+#endif
+#if DISPLAY_MODE
+#define DRAW_CONTEXT display_native
+/* The native context for one source window context: an existing one, the first (unassigned) slot, or a new native context with its own port. */
+#define FIND_CONTEXT(src,k) do{k=-1;for(int i_=0;i_<ncount;i_++)if(nsrc[i_]==(src)){k=i_;break;} \
+  if(k<0){if(ncount==1&&nsrc[0]==0)k=0;else{if(ncount>=64)return 128;void*c_=newctx(0);if(!c_)return 128;u32 p_=ctxport(c_);if(!p_||insert(*task,p_,p_,20))return 128; \
+   nctx[ncount]=c_;nport[ncount]=p_;k=ncount++;}nsrc[k]=(src);}}while(0)
+#else
+#define DRAW_CONTEXT ctx
+#endif
 int main(void){
  void *(*dlopen_)(const char*,int)=(void*)N_dlopen;sym=(void*)N_dlsym;
  void *lib=dlopen_("/usr/lib/libSystem.B.dylib",1),*qc=dlopen_("/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",1);if(!lib||!qc)return 90;
@@ -80,6 +92,30 @@ int main(void){
  if(!pixels||!storage||!stamp||!message)return 95;
  Rect bounds={0,0,WIDTH,HEIGHT};dest(renderer,pixels,WIDTH*4,32,0,0,0,0,WIDTH,HEIGHT);
  void *behind_native=0;
+#if DISPLAY_MODE
+ /* The whole display, composed as a WindowServer composes it: each source window context is applied to its own native context
+  * (commits keep their own context), and one local display context holds a real CALayerHost per ordered window, at the window's
+  * place in the server's published layout (/codex-live/layout.bin), bottom to top. Original Apple CALayerHost and CARenderOGLRender
+  * draw it; no pixels come from here. CA geometry is bottom-left, the layout top-left: y is converted. */
+ void*nctx[64];u32 nsrc[64],nport[64];int ncount=1;nctx[0]=ctx;nsrc[0]=0;nport[0]=port;u32 layout_serial=0;
+ void *d_objc=dlopen_("/usr/lib/libobjc.A.dylib",1);if(!d_objc)return 127;
+ void*(*d_sel)(const char*)=need(d_objc,"sel_registerName");void*(*d_cls)(const char*)=need(d_objc,"objc_getClass");void*d_send=need(d_objc,"objc_msgSend");
+ if(!d_sel||!d_cls||!d_send)return 127;
+ typedef struct {double x,y;} DPoint;
+ #define D0(o,n) ((void*(*)(void*,void*))d_send)(o,d_sel(n))
+ #define D1(o,n,a) ((void*(*)(void*,void*,void*))d_send)(o,d_sel(n),a)
+ #define DB(o,n,a) ((void(*)(void*,void*,int))d_send)(o,d_sel(n),a)
+ #define DU(o,n,a) ((void(*)(void*,void*,u32))d_send)(o,d_sel(n),a)
+ #define DR(o,n,a) ((void(*)(void*,void*,Rect))d_send)(o,d_sel(n),a)
+ #define DP(o,n,a) ((void(*)(void*,void*,DPoint))d_send)(o,d_sel(n),a)
+ if(!d_cls("CALayerHost"))return 127;
+ D0(d_cls("CATransaction"),"begin");DB(d_cls("CATransaction"),"setDisableActions:",1);
+ void*display=D0(d_cls("CALayer"),"layer");DR(display,"setBounds:",bounds);DP(display,"setPosition:",((DPoint){WIDTH/2.0,HEIGHT/2.0}));
+ void*display_context=D0(d_cls("CAContext"),"localContext");if(!display_context)return 127;D1(display_context,"setLayer:",display);
+ D0(d_cls("CATransaction"),"commit");D0(d_cls("CATransaction"),"flush");
+ void*display_native=D0(display_context,"renderContext");if(!display_native)return 127;
+ value("LIVE_DISPLAY_CONTEXT=",ctxid(display_native));
+#endif
 #if BEHIND_ENABLED
  /* A configured compositor backing, drawn by original Apple CALayer code on
   * its own real context. It is NOT an invented Xcode view or button. */
@@ -125,7 +161,34 @@ int main(void){
   if(h[2]<expected){close_(fd);wait_packet(packet_wait,sleep_);if(packet_wait<POLL_IDLE_US)packet_wait*=2;if(packet_wait>POLL_IDLE_US)packet_wait=POLL_IDLE_US;continue;}
   if(h[2]!=expected||h[5]!=WIDTH||h[6]!=HEIGHT||h[7]<1||h[7]>128){close_(fd);return 98;}
   packet_wait=POLL_PACKET_US;
+#if DISPLAY_MODE
+  {int k;FIND_CONTEXT(h[4],k);ctx=nctx[k];port=nport[k];}source_context=h[4];
+  {int lf=open_("/codex-live/layout.bin",0);
+   if(lf>=0){u32 lh[3];
+    if(read_(lf,lh,12)==12&&lh[0]==0x5459414c&&lh[2]<=64&&lh[1]!=layout_serial){
+     u32 e[5*64];long want=(long)lh[2]*20;
+     if(read_(lf,e,want)==want){
+      layout_serial=lh[1];
+      D0(d_cls("CATransaction"),"begin");DB(d_cls("CATransaction"),"setDisableActions:",1);
+      D1(display,"setSublayers:",(void*)0);
+      for(u32 i=0;i<lh[2];i++){
+       int k;FIND_CONTEXT(e[i*5],k);
+       void*host=D0(d_cls("CALayerHost"),"layer");DU(host,"setContextId:",ctxid(nctx[k]));
+       DR(host,"setBounds:",((Rect){0,0,(double)e[i*5+3],(double)e[i*5+4]}));
+       DP(host,"setAnchorPoint:",((DPoint){0,0}));
+       DP(host,"setPosition:",((DPoint){(double)(int)e[i*5+1],(double)HEIGHT-(double)(int)e[i*5+2]-(double)e[i*5+4]}));
+       D1(display,"addSublayer:",host);
+      }
+      D0(d_cls("CATransaction"),"commit");D0(d_cls("CATransaction"),"flush");
+      say("LIVE_LAYOUT=");number(lh[1]);say(",");number(lh[2]);say("\n");
+     }
+    }
+    close_(lf);
+   }
+  }
+#else
   if(source_context&&source_context!=h[4])return 99;source_context=h[4];
+#endif
   u64 addr[128],size[128];u32 kind[128];int inline_in_message=0;int content_update=0;
   for(u32 i=0;i<h[7];i++){
    u32 item[2];if(read_(fd,item,8)!=8||item[0]>5||!item[1]||item[1]>64*1024*1024)return 100;
@@ -218,21 +281,21 @@ int main(void){
    * COALESCE_COMMITS transactions and 16.67 ms of transaction application.
    * No sleep, fabricated frame, or source timestamp change is involved. */
   if(!group_count)group_started=now();group_count++;
-  if(root(ctx)&&group_count<COALESCE_COMMITS&&now()-group_started<0.016666667){
+  if(root(DRAW_CONTEXT)&&group_count<COALESCE_COMMITS&&now()-group_started<0.016666667){
    int policy=open_("/codex-live/render-policy",0);u32 ready=0;
    if(policy>=0){long count=read_(policy,&ready,4);close_(policy);if(count!=4)return 122;}
    if(ready)draw_now=0;
   }
 #endif
   if(!draw_now){say("LIVE_COALESCED=");number(h[2]);say("\n");}
-  if(draw_now&&root(ctx)){
+  if(draw_now&&root(DRAW_CONTEXT)){
    int rendered=1;
 #if !REPLAY_RECORDED_FRAME_TIME
    frame_time=now();
 #endif
 #if DAMAGE_ONLY
    /* Only what real QuartzCore itself says changed, as real -[CARenderer updateBounds] reports it, over the pixels it drew last time. The first frame draws everything. */
-   {void*u=begin(storage,1<<20,frame_time,stamp,RENDER_SEED_MODE==1?previous_render_seed:0,&bounds);if(!u)return 109;add(u,ctx);if(behind_native)add(u,behind_native);added(u);
+   {void*u=begin(storage,1<<20,frame_time,stamp,RENDER_SEED_MODE==1?previous_render_seed:0,&bounds);if(!u)return 109;add(u,DRAW_CONTEXT);if(behind_native)add(u,behind_native);added(u);
     Rect c=changed(u);
 #if NATIVE_DAMAGE_REGION
     /* GetBounds is the viewport. CopyRegion converts the update's actual
@@ -255,7 +318,7 @@ int main(void){
      * are unchanged. Preserve the original full draw in that case. For a
      * partial clear, also invalidate the entire bounding rectangle: a shape
      * can contain holes whose retained pixels the clear would otherwise lose. */
-    if(!drawn_once||group_count>1||!(c.w>0&&c.h>0)||(CLEAR_NATIVE_TARGET&&!PARTIAL_NATIVE_CLEAR)){rect(u,&bounds);drawn_once=1;c=bounds;}
+    if(DISPLAY_MODE||!drawn_once||group_count>1||!(c.w>0&&c.h>0)||(CLEAR_NATIVE_TARGET&&!PARTIAL_NATIVE_CLEAR)){rect(u,&bounds);drawn_once=1;c=bounds;}
 #if PARTIAL_NATIVE_CLEAR
     else {rect(u,&c);}
 #endif
@@ -275,7 +338,7 @@ int main(void){
     if(pass)sleep_(100000);
     /* Scratch clearing executes original Apple libc, never our own raster code. */
     clear_(pixels,0,WIDTH*HEIGHT*4);
-    void*u=begin(storage,1<<20,now(),stamp,RENDER_SEED_MODE==1?previous_render_seed:0,&bounds);if(!u)return 109;add(u,ctx);if(behind_native)add(u,behind_native);added(u);rect(u,&bounds);render(renderer,u);
+    void*u=begin(storage,1<<20,now(),stamp,RENDER_SEED_MODE==1?previous_render_seed:0,&bounds);if(!u)return 109;add(u,DRAW_CONTEXT);if(behind_native)add(u,behind_native);added(u);rect(u,&bounds);render(renderer,u);
 #if RENDER_SEED_MODE
     previous_render_seed=update_seed(u);
 #endif
@@ -290,7 +353,7 @@ int main(void){
 #endif
    if(rendered){say("LIVE_FRAME=");number(h[2]);say(",");number(h[3]);say(",");number(source_context);say(",");number(current);say(",");number((u64)pixels);say("\n");}
   }
-  if(draw_now){group_count=0;if(!root(ctx))say("LIVE_NO_ROOT\n");}
+  if(draw_now){group_count=0;if(!root(DRAW_CONTEXT))say("LIVE_NO_ROOT\n");}
   /* Receipt follows completed drawing; next.bin is only advanced on this marker. */
   say("LIVE_ACK=");number(h[2]);say("\n");expected++;
   /* QuartzCore retained any live shared entry; do not free its guest pages here.
