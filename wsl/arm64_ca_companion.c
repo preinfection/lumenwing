@@ -150,6 +150,14 @@ int main(void){
 #endif
  int drawn_once=0;
  int last_drawn_static=0; /* the last drawn update had no pending animation (SKIP_IDLE_RENDERS) */
+#if SKIP_HIDDEN_DRAWS
+ /* Display mode: the source contexts the current layout shows. A transaction for any other context (a window that is
+  * not ordered in) is applied, in order, but cannot change a displayed pixel, so it alone does not pay for a full
+  * display draw. Measured 2026-12-06 on live Xcode: 4 of every 5 transactions were empty commits to unordered windows,
+  * each costing a ~95 ms draw and readback, so the renderer fell up to 21 s behind and a click showed 14 s late. */
+ u32 shown[64];u32 shown_n=0;int layout_dirty=1;int last_animating=1;
+ double(*hidden_next_time)(void*)=need(qc,"CARenderUpdateGetNextTime");if(!hidden_next_time)return 129;
+#endif
 #endif
  value("LIVE_NATIVE_CONTEXT=",ctxid(ctx));say("LIVE_READY\n");u32 expected=1,source_context=0;u64 retained_source_bytes=0;
  unsigned packet_wait=POLL_PACKET_US;
@@ -172,6 +180,9 @@ int main(void){
      u32 e[5*64];long want=(long)lh[2]*20;
      if(read_(lf,e,want)==want){
       layout_serial=lh[1];
+#if SKIP_HIDDEN_DRAWS
+      shown_n=lh[2];for(u32 i=0;i<lh[2];i++)shown[i]=e[i*5];layout_dirty=1;
+#endif
       D0(d_cls("CATransaction"),"begin");DB(d_cls("CATransaction"),"setDisableActions:",1);
       D1(display,"setSublayers:",(void*)0);
       for(u32 i=0;i<lh[2];i++){
@@ -293,6 +304,20 @@ int main(void){
    if(ready)draw_now=0;
   }
 #endif
+#if SKIP_HIDDEN_DRAWS
+  /* Not shown, layout unchanged since the last draw: skip this draw when nothing on screen is animating (the pixels
+   * would be identical) or when the next transaction is already queued (a draw follows at once). Otherwise draw, so a
+   * displayed animation keeps advancing while the source commits only to hidden windows. */
+  if(draw_now&&drawn_once&&!layout_dirty){
+   int visible=0;for(u32 i=0;i<shown_n;i++)if(shown[i]==h[4])visible=1;
+   if(!visible){
+    u32 ready=0;
+    if(last_animating){int policy=open_("/codex-live/render-policy",0);
+     if(policy>=0){long count=read_(policy,&ready,4);close_(policy);if(count!=4)return 122;}}
+    if(!last_animating||ready){draw_now=0;say("LIVE_HIDDEN_SKIP\n");}
+   }
+  }
+#endif
   if(!draw_now){say("LIVE_COALESCED=");number(h[2]);say("\n");}
   if(draw_now&&root(DRAW_CONTEXT)){
    int rendered=1;
@@ -329,6 +354,9 @@ int main(void){
     else {rect(u,&c);}
 #endif
     if(c.w>0&&c.h>0){render(renderer,u);
+#if SKIP_HIDDEN_DRAWS
+     last_animating=hidden_next_time(u)<1e300;layout_dirty=0;
+#endif
 #if SKIP_IDLE_RENDERS
      last_drawn_static=next_time(u)>1e300; /* an animation in flight at this draw may end before the next update */
 #endif

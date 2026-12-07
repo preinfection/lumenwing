@@ -122,7 +122,9 @@ $wslArgs=@('-d','Ubuntu-24.04','-u','root','--','env')+$flags
 $wslArgs+=$(if($Dark){'LUMENWING_XCODE_APPEARANCE=Dark'}else{'LUMENWING_XCODE_APPEARANCE=Light'})
 if($AcceptXcodeLicense){$wslArgs+='LUMENWING_XCODE_ACCEPT_LICENSE=1'}
 # Render every guest window unless the original first-window mode was requested.
-if(-not $FirstWindowOnly){$wslArgs+='LUMENWING_DISPLAY_COMPOSITE=1'}
+if(-not $FirstWindowOnly){$wslArgs+='LUMENWING_DISPLAY_COMPOSITE=1'
+    # No full display draw for a transaction to a window the layout does not show (each cost ~95 ms; clicks showed 14 s late).
+    $wslArgs+='LUMENWING_CA_SKIP_HIDDEN=1'}
 if($separateWindows){$wslArgs+='LUMENWING_NATIVE_WINDOWS=1'}
 # Xcode's first-launch components, installed from its own packages (tools/project/mkfirstlaunch.sh), when present
 & wsl -d Ubuntu-24.04 -u root -- test -d /root/macrun-tools/first-launch-27.2/Library

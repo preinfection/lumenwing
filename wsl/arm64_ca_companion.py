@@ -183,6 +183,10 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     skip_idle=os.environ.get('LUMENWING_CA_SKIP_IDLE')=='1'
     if skip_idle and not (native_damage and args.damage_only):p.error('LUMENWING_CA_SKIP_IDLE requires the native damage region')
     defines+=f'#define SKIP_IDLE_RENDERS {int(skip_idle)}\n'
+    # Display mode: a transaction for a window the layout does not show is applied without its own full draw (arm64_ca_companion.c).
+    skip_hidden=os.environ.get('LUMENWING_CA_SKIP_HIDDEN')=='1'
+    if skip_hidden and not (args.context==0 and args.damage_only):p.error('LUMENWING_CA_SKIP_HIDDEN requires display mode (--context 0) and --damage-only')
+    defines+=f'#define SKIP_HIDDEN_DRAWS {int(skip_hidden)}\n'
     defines+=f'#define PARTIAL_NATIVE_CLEAR {int(partial_clear)}\n'
     defines+=f'#define REPLAY_RECORDED_FRAME_TIME {int(replay_frame_time)}\n'
     defines+=f'#define RENDER_SEED_MODE {render_seed_mode}\n'
@@ -287,7 +291,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
         layout_state={}  # layout text -> serial (a layout seen again keeps its serial)
         def open_path(path,flags,event,*more):
             nonlocal atlas_tiles
-            if path=='/codex-live/render-policy' and flags==0 and coalesce>1:
+            if path=='/codex-live/render-policy' and flags==0 and (coalesce>1 or skip_hidden):
                 descriptor=kernel.lowest_descriptor()
                 kernel.files[descriptor]=dict(path=path,host=None,directory=False,position=0,
                     handle=io.BytesIO(struct.pack('<I',int(feed.ready_successor()))),access=0)
@@ -433,6 +437,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                     feed.events.clear()
                 elif text.startswith('LIVE_NATIVE_CONTEXT='):state['native_context']=int(text.split('=',1)[1])
                 elif text in ('LIVE_NO_DAMAGE','LIVE_NO_ROOT'):coalesced_indices.clear()
+                elif text=='LIVE_HIDDEN_SKIP':state['hidden_skips']=state.get('hidden_skips',0)+1
                 elif text=='LIVE_IDLE_SKIP':coalesced_indices.clear();state['idle_skips']=state.get('idle_skips',0)+1
                 elif text.startswith('LIVE_COALESCED='):
                     sequence=int(text.split('=',1)[1])

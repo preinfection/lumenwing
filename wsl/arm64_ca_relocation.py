@@ -33,11 +33,18 @@ def portal_relocations(parts,context):
         # This decoder is partial; the real renderer reads every commit itself. r66, real Xcode with the real catalogs: object type 7 in its first commit, not read here. A portal's field is the context id, then byte 255.
         # Without those bytes no portal in this commit can name this context, so there is nothing to relocate. With them, stop: a missed relocation would draw wrongly and say nothing.
         # r73, real Xcode's workspace window: object type 7 before six real portals. So when those bytes are there, each must be a real PortalLayer by its exact layout, or stop.
-        stream=parts[0][1];mark=struct.pack('<I',context)+b'\xff';offsets=[];at=stream.find(mark)
+        stream=parts[0][1];mark=struct.pack('<I',context)+b'\xff';offsets=[]
+        # The stream's own header names its context too (after flags, at 4 when the message has descriptors, else at 8: as the feed and the
+        # driver read it), and is no portal. Live Xcode 2026-12-06: a commit with a sync descriptor had byte 255 after it, which stopped the renderer.
+        header=4 if len(parts)>1 or parts[0][0]!=2 else 8
+        def next_mark(start):
+            at=stream.find(mark,start)
+            return stream.find(mark,at+1) if at==header else at
+        at=next_mark(0)
         if at<0:return [],[]
         while at>=0:
             if not portal_at(stream,at):raise
-            offsets.append(at);at=stream.find(mark,at+1)
+            offsets.append(at);at=next_mark(at+1)
         return offsets,[]
     portals=[]
     def walk(value):

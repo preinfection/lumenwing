@@ -59,6 +59,15 @@ class Relocation(unittest.TestCase):
         pattern=struct.pack('<QI',123,1)+b'\xff'
         with self.assertRaisesRegex(ValueError,'0 matches'):locate_context_field(b'TEST',123,1)
         with self.assertRaisesRegex(ValueError,'2 matches'):locate_context_field(pattern+pattern,123,1)
+    def test_the_stream_header_context_is_not_taken_for_a_portal(self):
+        # Live Xcode 2026-12-06, commit 7037: an inline stream with a sync descriptor, an unread command 4, and byte 255 right after
+        # the header's own context id (offset 4). That stopped the live renderer while the user was clicking.
+        import arm64_ca_decode
+        stream=struct.pack('<II',1,1)+b'\xff\x54\x02\x4f'+bytes(32)
+        with mock.patch.object(arm64_ca_decode,'decode',side_effect=ValueError('command 4 at 3638 is not read yet; decoded so far 11')):
+            self.assertEqual(portal_relocations([(2,stream,None),(4,b'\x00',None)],1),([],[]))
+            # With no descriptors the header context sits at 8, and the same bytes at 4 are no header: they still stop.
+            with self.assertRaisesRegex(ValueError,'command 4'):portal_relocations([(2,stream,None)],1)
     def test_a_commit_the_decoder_cannot_read_and_with_no_field_for_this_context_has_nothing_to_relocate(self):
         # r66: the first commit with the real catalogs holds object type 7, which this decoder does not read.
         import arm64_ca_decode
@@ -66,7 +75,7 @@ class Relocation(unittest.TestCase):
             self.assertEqual(portal_relocations([(2,b'NOTHING HERE',None)],1),([],[]))
     def test_a_commit_the_decoder_cannot_read_but_that_may_hold_a_portal_still_stops(self):
         import arm64_ca_decode
-        stream=b'LAYER ID'+struct.pack('<I',1)+b'\xff'
+        stream=b'HEADER: LAYER ID'+struct.pack('<I',1)+b'\xff'  # past the header's own context field (8 here)
         with mock.patch.object(arm64_ca_decode,'decode',side_effect=ValueError('object type 7 (?) at 4934 is not read yet')):
             with self.assertRaisesRegex(ValueError,'object type 7'):portal_relocations([(2,stream,None)],1)
     def test_a_commit_the_decoder_cannot_read_gives_every_real_portal_by_its_exact_layout(self):
