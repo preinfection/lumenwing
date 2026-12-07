@@ -14,10 +14,13 @@ class ServerRegion(HostRegion):
         pass
 
 class WindowServer:
+    HID_BUTTON_STATE_OFFSET = 0x194
+
     def __init__(self,kernel):
         self.kernel=kernel;self.connections={};self.windows={}
         self.event_number=0
         self.mouse_presses={}
+        self.hid_buttons=bytearray(32)
         # This server hosts one ordinary desktop on its one display. Space IDs
         # are server-owned identities; ordering adds a window to that desktop.
         self.desktop_space=1;self.desktop_members=set()
@@ -35,8 +38,7 @@ class WindowServer:
         raise ValueError(f'Message {message["id"]} to the console-devices port is not implemented')
     def memory_alive(self,names):
         """Whether these memory-object ports still exist. A port goes away when its last client mapping drops its send right; measured 2026-11-29 when
-        real SimulatorTrampoline, a second AppKit client, asked for the shared state after Xcode had mapped it. INFERENCE: these pages hold only a new
-        server's initial state (no posted changes), so a client after that gets new pages with the same contents."""
+        real SimulatorTrampoline, a second AppKit client, asked for the shared state after Xcode had mapped it."""
         return all(self.kernel.ports.get(name) is not None and self.kernel.ports[name].get('kind')!='dead' for name in names)
     def new_memory(self,size,role,protection=1):
         span=(size+self.kernel.PAGE-1)&~(self.kernel.PAGE-1)
@@ -221,6 +223,11 @@ class WindowServer:
             sequence=(self.event_number,click_state)
         if pressed:self.mouse_presses[key]=sequence
         elif released:self.mouse_presses.pop(key,None)
+        if (pressed or released) and 0<=button<len(self.hid_buttons):
+            self.hid_buttons[button]=int(pressed)
+            if hasattr(self,'shared_state') and self.memory_alive(self.shared_state):
+                hid_page=self.kernel.ports[self.shared_state[1]]['region'].region
+                hid_page[self.HID_BUTTON_STATE_OFFSET+button]=self.hid_buttons[button]
         number,click_state=sequence
         # 60 is read from the same record slot as 0 (+138, ldrsh in the encoder).
         mouse={0:number,60:number,1:click_state,2:255 if pressed or dragged else 0,3:button,91:window,92:window}
@@ -664,10 +671,15 @@ class WindowServer:
         if message['id']==32006:
             if message['body'] or message['descriptors']:raise ValueError('Malformed WindowServer shared-state request')
             if not hasattr(self,'shared_state') or not self.memory_alive(self.shared_state):
-                # These are real shared backing objects. Their required sizes
-                # are read from the client's mach_vm_map calls at0x18297ba58
-                # and0x18292f780. The new server has no posted state changes.
+                # The client maps the scoreboard and HID event source at
+                # 0x18297ba58 and 0x18292f780. AppKit calls SLSInputButtonState
+                # (0x1826f0864), which reads one byte per button from the HID
+                # mapping. The real CGXUpdateScoreboard writes 0 on release
+                # (0x18274bd80) and 1 on press (0x18274bdb4).
                 self.shared_state=(self.new_memory(1040,'server state'),self.new_memory(968,'server state extension'))
+                hid_page=self.kernel.ports[self.shared_state[1]]['region'].region
+                start=self.HID_BUTTON_STATE_OFFSET
+                hid_page[start:start+len(self.hid_buttons)]=self.hid_buttons
             return dict(id=32106,body=b'',descriptors=[dict(name=name,disposition=20) for name in self.shared_state])
         if message['id']==34006:
             if message['body'] or message['descriptors']:raise ValueError('Malformed WindowServer state-table request')

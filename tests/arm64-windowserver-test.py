@@ -465,6 +465,27 @@ class Handlers(unittest.TestCase):
         self.assertEqual(post(1, 2, 12, 22, 1), 1)
         self.assertEqual(post(1, 1, 12, 22, 1), 4)
 
+    def test_hid_button_state_survives_late_mapping_and_tracks_release(self):
+        self.server.windows[1]={'origin': (0, 0)}
+        self.server.queue_datagram=lambda owner, kind, data: None
+        self.server.post_mouse_event(1, 3, 10, 20, 1)
+        reply=self.server.handle(request(32006))
+        hid_name=reply['descriptors'][1]['name']
+        page=self.kernel.ports[hid_name]['region'].region
+        self.assertEqual(page[0x194:0x196],b'\x00\x01')
+        self.server.post_mouse_event(1, 1, 10, 20, 1)
+        self.server.post_mouse_event(1, 6, 12, 22, 1)
+        self.assertEqual(page[0x194:0x196],b'\x01\x01')
+        self.server.post_mouse_event(1, 4, 12, 22, 1)
+        self.assertEqual(page[0x194:0x196],b'\x01\x00')
+        self.kernel.ports[hid_name]['kind']='dead'
+        replacement=self.server.handle(request(32006))['descriptors'][1]['name']
+        self.assertNotEqual(replacement,hid_name)
+        new_page=self.kernel.ports[replacement]['region'].region
+        self.assertEqual(new_page[0x194:0x196],b'\x01\x00')
+        self.server.post_mouse_event(1, 2, 12, 22, 1)
+        self.assertEqual(new_page[0x194:0x196],b'\x00\x00')
+
     def test_29014_console_devices_is_one_kept_port_and_the_same_devices_dictionary_as_30456(self):
         """_XGetConsoleDevices (0x182b1f450): reply 29114, two descriptors: a send right to one server-kept port (the same
         on every ask), then OOL property-list bytes whose size follows NDR. Messages to that port stop by name."""
