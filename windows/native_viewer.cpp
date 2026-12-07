@@ -41,6 +41,7 @@ static uint32_t main_window_id=0;
 static bool tiled_windows=false,dark_chrome=false;
 static size_t caption_fps=0;
 static constexpr wchar_t XCODE_TITLE[]=L"Xcode | Lumenwing | 0 FPS";
+static constexpr COLORREF XCODE_DARK_BACKGROUND=RGB(30,30,30);
 static HICON large_icon=nullptr,small_icon=nullptr;
 static std::mutex gate;
 static Image pending,front,spare;
@@ -183,10 +184,10 @@ static void set_window_chrome(HWND hwnd) {
     if(small_icon)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(small_icon));
     if(!dark_chrome)return;
     const BOOL dark=TRUE;
-    const COLORREF background=RGB(31,31,31), foreground=RGB(242,242,242);
+    const COLORREF foreground=RGB(242,242,242);
     const COLORREF border=RGB(55,55,55);
     DwmSetWindowAttribute(hwnd,20,&dark,sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
-    DwmSetWindowAttribute(hwnd,35,&background,sizeof(background)); // DWMWA_CAPTION_COLOR
+    DwmSetWindowAttribute(hwnd,35,&XCODE_DARK_BACKGROUND,sizeof(XCODE_DARK_BACKGROUND)); // DWMWA_CAPTION_COLOR
     DwmSetWindowAttribute(hwnd,36,&foreground,sizeof(foreground)); // DWMWA_TEXT_COLOR
     DwmSetWindowAttribute(hwnd,34,&border,sizeof(border)); // DWMWA_BORDER_COLOR
 }
@@ -228,7 +229,7 @@ static bool paint_tile(HWND hwnd,HDC dc,const RECT &client) {
     if(!ensure_backing(dc,client.right,client.bottom)){failed=true;return false;}
     // Compose offscreen. Clearing a visible window can expose a gray frame
     // to DWM just before its new contents are drawn.
-    SetDCBrushColor(backing,dark_chrome?RGB(31,31,31):RGB(232,232,232));
+    SetDCBrushColor(backing,dark_chrome?XCODE_DARK_BACKGROUND:RGB(232,232,232));
     FillRect(backing,&client,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     BITMAPINFO info{};
     info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
