@@ -56,7 +56,7 @@ def main():
                             valid_target=target==window or separate_windows and type(target) is int and 0<target<0x7fffffff
                             if (record.get('transport_sequence')!=serial+1 or record.get('source_epoch')!=epoch or
                                 record.get('source_token')!=token or not valid_target or
-                                record.get('event') not in {'left-down','left-up','mouse-moved','left-dragged','scroll-wheel','key-down','key-up'}):
+                                record.get('event') not in {'left-down','left-up','mouse-moved','left-dragged','scroll-wheel','key-down','key-up','close-window'}):
                                 peer.sendall(b'N');raise ValueError('Input event does not belong to this source window')
                             serial+=1;record.pop('transport_sequence');name=f'{time.time_ns():020d}-native-{serial:06d}'
                             path=folder/(name+'.tmp');path.write_text(json.dumps(record));os.replace(path,folder/(name+'.json'))

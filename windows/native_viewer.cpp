@@ -491,10 +491,10 @@ static void show_window_tiles(HWND primary) {
     for(const auto &tile:front.tiles){
         auto it=native_windows.find(tile.id);
         if(it==native_windows.end()){
-            // Owned, independently movable native windows. Xcode's own close control remains in its content.
+            // Owned, independently movable native windows. Their close box asks Xcode to close that window (WM_CLOSE below).
             wchar_t caption[56];
             swprintf(caption,56,L"Xcode | Lumenwing | %zu FPS",caption_fps);
-            HWND child=CreateWindowExW(WS_EX_TOOLWINDOW,VIEWER_CLASS,caption,WS_OVERLAPPED|WS_CAPTION|WS_THICKFRAME,
+            HWND child=CreateWindowExW(WS_EX_TOOLWINDOW,VIEWER_CLASS,caption,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,
                 CW_USEDEFAULT,CW_USEDEFAULT,240,240,primary,nullptr,GetModuleHandleW(nullptr),nullptr);
             if(!child){failed=true;return;}
             set_window_chrome(child);
@@ -563,7 +563,17 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
         if(!tiled_windows || hwnd==window){cancel_input(hwnd);PostQuitMessage(0);}
         return 0;
     }
-    if(message==WM_CLOSE){if(!tiled_windows || hwnd==window)DestroyWindow(hwnd);return 0;}
+    if(message==WM_CLOSE){
+        if(!tiled_windows || hwnd==window)DestroyWindow(hwnd);
+        else{
+            // A popup's close box: input type 8 for its guest window. Xcode closes it (arm64_window_close.py) and the layout then drops this native window.
+            // It carries the pointer, clamped into the window: Xcode is told of it as a mouse move first, as a real click there would be, which also wakes its event loop.
+            Input close{};POINT cursor{};
+            if(GetCursorPos(&cursor) && ScreenToClient(hwnd,&cursor))position_pointer(hwnd,cursor,true,close);
+            close.sequence=shown_sequence;close.type=8;enqueue_input(hwnd,close);
+        }
+        return 0;
+    }
     if(message==WM_KILLFOCUS || message==WM_CANCELMODE)cancel_input(hwnd);
     if(message==WM_CAPTURECHANGED && !contact_pointer)release_touch(hwnd,false);
     if(snapshots && wp==VK_F11 && (message==WM_KEYDOWN || message==WM_KEYUP)){

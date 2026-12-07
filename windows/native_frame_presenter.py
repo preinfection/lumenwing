@@ -166,6 +166,7 @@ class NativePresenter:
                     record=dict(window=window.value if self.tiled else metadata['window_id'],source_token=metadata['source_token'],source_epoch=metadata['source_epoch'],at=time.time())
                     if event.type==5:record.update(event='scroll-wheel',x=event.x,y=event.y,lines=event.lines)
                     elif event.type in (6,7):record.update(event='key-down' if event.type==6 else 'key-up',vk=event.vk,scan=event.scan,chars=event.text,flags=event.flags)
+                    elif event.type==8:record.update(event='close-window',x=event.x,y=event.y)  # A native popup's close box (native_viewer.cpp WM_CLOSE).
                     else:
                         record.update(event={1:'left-down',2:'left-up',3:'mouse-moved',4:'left-dragged'}[event.type],x=event.x,y=event.y)
                         if event.type==1:record['clicks']=event.clicks

@@ -275,7 +275,8 @@ def _deliver_paths(kernel, folder, names):
         event = MOUSE_TYPES.get(click.get('event'))
         key = KEY_TYPES.get(click.get('event'))
         wheel = click.get('event') == 'scroll-wheel'
-        if event is None and key is None and not wheel:
+        close = click.get('event') == 'close-window'  # A viewer's close box: arm64_window_close asks AppKit to close the window.
+        if event is None and key is None and not wheel and not close:
             raise ValueError(f'Viewer input has an unknown event: {click}')
         queued_at = click['at']
         if time.time() - queued_at > STALE_SECONDS:  # Older than any busy spell here: not a click the user still means.
@@ -300,6 +301,14 @@ def _deliver_paths(kernel, folder, names):
         owner = next((name for name, connection in server.connections.items() if window['endpoint'] in connection['endpoints']), None)
         if owner is None:
             raise ValueError(f"Viewer click for window {click['window']} with no connection")
+        if close:
+            # The pointer first, as a move: a real click on a close box is a mouse event, and it wakes AppKit's event loop, whose next
+            # -nextEventMatchingMask: entry is where arm64_window_close closes the window.
+            server.post_mouse_event(owner, MOUSE_TYPES['mouse-moved'], click.get('x', 0), click.get('y', 0), click['window'], click_state=0)
+            import arm64_window_close
+            arm64_window_close.request(kernel, click['window'])
+            log_input(kernel, folder, action='close requested', window=click['window'], queued_at=queued_at)
+            continue
         if wheel:
             lines = click.get('lines')
             if type(lines) is not int or lines == 0 or abs(lines) > 1000:
@@ -351,5 +360,8 @@ def _poll_input_legacy(kernel):
 
 def poll_input(kernel):
     """Deliver any clicks waiting in LUMENWING_INPUT_DIR, oldest first. Returns how many were delivered."""
-    if not is_inotify_available(): return _poll_input_legacy(kernel)
-    return poll_input_fast(kernel, _deliver_paths, _handle_requests_fast)
+    delivered = _poll_input_legacy(kernel) if not is_inotify_available() else poll_input_fast(kernel, _deliver_paths, _handle_requests_fast)
+    if kernel.__dict__.get('window_close_requests'):
+        import arm64_window_close
+        arm64_window_close.poll(kernel, lambda **fields: log_input(kernel, os.environ['LUMENWING_INPUT_DIR'], **fields))
+    return delivered

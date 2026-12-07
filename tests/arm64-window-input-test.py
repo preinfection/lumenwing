@@ -160,6 +160,20 @@ class Runtime(unittest.TestCase):
             finally:
                 del os.environ['LUMENWING_INPUT_DIR']
 
+    def test_a_close_box_moves_the_pointer_then_asks_appkit_to_close_that_window(self):
+        with tempfile.TemporaryDirectory() as folder:
+            viewer.write_click(folder, 1, 'close-window', 440, 0, 7)
+            os.environ['LUMENWING_INPUT_DIR'] = str(Path(folder) / 'input')
+            try:
+                kernel = self.kernel()
+                self.assertEqual(window_input.poll_input(kernel), 0)  # Not a click: nothing counted as delivered.
+                self.assertEqual(kernel.launchd.windowserver.posted, [(3, 5, 440, 0, 7, dict(click_state=0))])
+                self.assertEqual(kernel.window_close_requests, [7])  # Closed at the next main-thread event boundary (arm64_window_close).
+                log = json.loads((Path(folder) / 'input' / window_input.LOG_NAME).read_text().splitlines()[0])
+                self.assertEqual((log['action'], log['window']), ('close requested', 7))
+            finally:
+                del os.environ['LUMENWING_INPUT_DIR']
+
     def test_an_impossible_wheel_value_stops_rather_than_passes(self):
         with tempfile.TemporaryDirectory() as folder:
             viewer.write_wheel(folder, 1, 100, 200, 5000, 7)
