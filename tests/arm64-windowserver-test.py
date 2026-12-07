@@ -238,6 +238,43 @@ class Handlers(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'opcode 0x99 at offset 0 is not implemented'):
             self.server.handle(request(30430, bytes(body), [dict(kind='ool', data=b'')]))
 
+    def test_a_stream_sls_transaction_commit_ca_dropped_is_applied_at_its_30568(self):
+        """Real SkyLight hands a window change that goes with a CA commit to the connection's CAContext and, with none here, drops it: only
+        30568 arrives. The stream read at sls_transaction_commit_ca entry is applied there and its completion port answered once."""
+        class Machine:
+            hooks = []
+            memory = {}
+            def hook_add(self, kind, callback, begin, end): self.hooks.append((callback, begin, end)); return 1
+            def ctl_flush_tb(self): pass
+            def reg_read(self, register): return 0x1000
+            def mem_read(self, address, size): return self.memory[address][:size]
+        machine = Machine()
+        self.kernel.machine = machine
+        self.kernel.read = lambda address, size: WindowServer.CA_COMMIT_PROLOGUE if address == WindowServer.CA_COMMIT_ENTRY else b''
+        endpoint = self.server.handle(request(32000, connect_body(), self.rights))['descriptors'][0]['name']
+        (callback, begin, end), = machine.hooks
+        self.assertEqual((begin, end), (WindowServer.CA_COMMIT_ENTRY,) * 2)
+        shape = struct.pack('<3I', 0x80000000, 2, 0x7fffffff)
+        self.server.handle(request(30263, NDR + struct.pack('<IIIQI', 5, len(shape), 0x10000, 1, 0), [dict(kind='ool', data=shape)]))
+        stream = bytes.fromhex('0110010100')  # OrderWindow window 1, place 1 (above), relative 0; no END, as measured at that entry
+        machine.memory = {0x1010: struct.pack('<II', 1, 9), 0x1020: struct.pack('<QQ', 0x2000, len(stream)), 0x2000: stream}
+        callback(machine, begin, 4, None)
+        self.assertFalse(self.server.windows[1].get('ordered'))
+        self.kernel.ports[0x7703] = dict(kind='guest')
+        self.assertIsNone(self.server.handle(request(30568, NDR + struct.pack('<II', 9, 0), [dict(kind='port', name=0x7703, disposition=17)], local=endpoint)))
+        self.assertTrue(self.server.windows[1]['ordered'])
+        (port, sent), = [entry for entry in self.kernel.enqueued if entry[0] == 0x7703]
+        self.assertEqual((port, sent.id), (0x7703, 30668))
+        self.assertTrue(self.server.transaction_ports[(endpoint, 9)]['signalled'])
+        self.assertEqual(self.server.ca_transactions, {})
+
+    def test_set_window_warp_reads_its_mesh_size_from_a_real_dropped_stream(self):
+        """Transaction 15 of xcode-wintest3-1207, read at sls_transaction_commit_ca entry: SetWindowWarp 0x11 is window, columns, rows (0x18273d404)."""
+        from arm64_skylight_transaction import decode
+        stream = bytes.fromhex('0f10014008000000001001000010010000111001000003100110010086100100')
+        self.assertEqual([name for name, _ in decode(stream + b'\xff')], ['SetWindowTransform', 'SetWindowWarp', 'SetWindowAlpha', 'SetWindowContentBlurRadius'])
+        self.assertEqual(decode(bytes.fromhex('11100110021001') + bytes.fromhex('00') * 8 + b'\xff')[0][1], dict(window=1, columns=2, rows=1, mesh=[0] * 8))
+
     def test_30429_applies_real_xcodes_async_commit_and_sends_no_reply(self):
         """r49's exact bytes, from -[NSWindow _doOrderWindow:]: one SetWindowTransform for window 1. One-way, so no reply; the completion port still gets its message."""
         shape = struct.pack('<3I', 0x80000000, 2, 0x7fffffff)

@@ -179,9 +179,13 @@ STATE_OPERATIONS = {
 }
 STATE_OPERATIONS[0x0f] = _fields('SetWindowTransform', 'window', 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8')  # Eight numbers, measured twice. Their meanings are not read.
 STATE_OPERATIONS[0x6e] = _fields('SetWindowCornerRadii', 'window', 'first', 'second', 'third', 'fourth')  # Four numbers; their meanings are not read.
-# 0x11: function name NOT read. Layout measured from real AppKit's stream on 2026-11-29 (Xcode welcome window -> New Project, What's New
-# window 6): 11 | 10 06 | 00, then the next operation (03 SetWindowAlpha) starts cleanly, so window then one number. State only.
-STATE_OPERATIONS[0x11] = _fields('Opcode0x11', 'window', 'value')
+def _warp(r):
+    # SLSTransactionSetWindowWarp 0x18273d404 (read in full): window, columns, rows, then columns*rows*4 mesh values, each an integer when
+    # integral, else tag 0x48 + f32 (0x18273d4c8..528). Measured 2026-12-07 in a dropped CA-commit stream: 11 10 01 00 00, then 03 starts cleanly.
+    window = r.number(); columns = r.number(); rows = r.number()
+    if not 0 <= columns * rows <= 4096: raise ValueError(f'SetWindowWarp mesh {columns}x{rows} is beyond this decoder')
+    return dict(window=window, columns=columns, rows=rows, mesh=[r.number() for _ in range(columns * rows * 4)])
+STATE_OPERATIONS[0x11] = ('SetWindowWarp', _warp)
 STATE_OPERATIONS[0x44] = ('SetWindowDirectTouchEventShapePath', _bounds_path)
 STATE_OPERATIONS[0x46] = ('SetWindowEventShapePath', _bounds_path)
 # Window then region, measured with a real CGSNewRegionWithRect region (work/claude-2/txtruth2.py). State only, as the shapes above are.

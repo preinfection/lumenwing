@@ -382,6 +382,61 @@ class WindowServer:
         if len(blob)>4096:raise ValueError('Window query result over 4096 bytes needs the OOL form')
         reply=bytes((0,0,0,0,1,0,0,0))+struct.pack('<I',len(blob))+bytes(blob)+bytes(-len(blob)%4)+struct.pack('<I',0)
         return dict(id=30574,body=reply,descriptors=[dict(kind='ool',data=b'')])
+    # sls_transaction_commit_ca (SkyLight 0x18274a2c4, its first 24 bytes as read from the 27.2 cache). Real AppKit commits a window change that goes with a
+    # CA commit here (-[NSWindow orderOut:] on What's New after Continue, sheets: see AddWindowToWindowOrderingGroup). It asks
+    # SLSTransactionGetFencingContext (0x18274a5d8: the connection's CAContext at +0x68) and, on a real Mac, hands the stream to that context
+    # with -setPayload: (0x18274a3fc), so the real WindowServer, also the CA render server, gets it with the CA commit. This process has no
+    # CARenderServer, the context is nil, and the stream is dropped (SLSLogBreak, "commit with no context", 0x18274a40c); only the
+    # completion port is registered (30568, "transaction completion pending"). Measured 2026-12-07, xcode-wintest-1207-000925: Continue on
+    # What's New sent no order-out and the window stayed on screen. So the stream is read at entry (read only: tx+0x10 connection, +0x14
+    # transaction ID, +0x20 bytes, +0x28 length; no END, see apply_ca_transaction) and applied at its 30568,
+    # as the real server applies the payload with the commit that carries it.
+    CA_COMMIT_ENTRY=0x18274a2c4
+    CA_COMMIT_PROLOGUE=bytes.fromhex('7f2303d5ffc302d1fa6706a9f85f07a9f65708a9f44f09a9')
+    def watch_ca_transactions(self):
+        if getattr(self,'ca_transaction_hook',None) is not None:return
+        machine=getattr(self.kernel,'machine',None);reader=getattr(self.kernel,'read',None)
+        if machine is None or reader is None:return
+        try:code=bytes(reader(self.CA_COMMIT_ENTRY,len(self.CA_COMMIT_PROLOGUE))) # The kernel's reader pages the cache in.
+        except Exception:self.ca_transaction_hook=False;return # No SkyLight here (a test machine): nothing to watch.
+        if code!=self.CA_COMMIT_PROLOGUE:
+            self.ca_transaction_hook=False;self.kernel.record(dict(kind='window',action='ca transaction watch not installed: SkyLight differs'));return
+        from unicorn import UC_HOOK_CODE
+        from unicorn.arm64_const import UC_ARM64_REG_X0
+        self.ca_transactions={}
+        def entered(uc,address,size,user):
+            try:
+                tx=uc.reg_read(UC_ARM64_REG_X0)
+                connection,transaction=struct.unpack('<II',bytes(uc.mem_read(tx+0x10,8)))
+                data,length=struct.unpack('<QQ',bytes(uc.mem_read(tx+0x20,16)))
+                if not data or not 0<length<=1<<20 or connection not in self.connections:return
+                self.ca_transactions[(self.connections[connection]['endpoints'][0],transaction)]=bytes(uc.mem_read(data,length))
+            except Exception as problem:self.ca_transaction_errors=getattr(self,'ca_transaction_errors',[])[-15:]+[repr(problem)] # Never disturb the guest from a hook.
+        self.ca_transaction_hook=machine.hook_add(UC_HOOK_CODE,entered,begin=self.CA_COMMIT_ENTRY,end=self.CA_COMMIT_ENTRY)
+        machine.ctl_flush_tb() # A hook misses code already translated.
+    def apply_ca_transaction(self,local,transaction):
+        """The stream sls_transaction_commit_ca dropped (see CA_COMMIT_ENTRY), applied as 30429 applies one. None if there is none."""
+        payload=getattr(self,'ca_transactions',{}).pop((local,transaction),None)
+        if payload is None or (local,transaction) in getattr(self,'applied_transactions',set()):return None
+        from arm64_skylight_transaction import decode as decode_transaction
+        try:
+            # Measured 2026-12-07 (six streams): at this entry the stream has no END. SLSTransactionCommit appends it (0x182749cf4) only on the
+            # 30429/30430 path; the server reading a payload knows its length. So END is added here; a stream that already ends cleanly is kept.
+            try:operations=decode_transaction(payload+b'\xff')
+            except ValueError:
+                if not payload.endswith(b'\xff'):raise
+                operations=decode_transaction(payload)
+        except ValueError as problem:
+            # Before this was read the stream was dropped and the run went on; one this decoder cannot read stays dropped, by name.
+            self.kernel.record(dict(kind='window',action='CA commit payload not applied',transaction=transaction,error=str(problem)))
+            folder=os.environ.get('LUMENWING_LIVE_DIR');self.unread_ca_payloads=getattr(self,'unread_ca_payloads',0)+1
+            if folder and self.unread_ca_payloads<=64: # Its bytes, kept for reading the missing layout.
+                with open(os.path.join(folder,'ca-payload-unread.jsonl'),'a') as stream:stream.write(json.dumps(dict(transaction=transaction,error=str(problem),stream=payload.hex()))+'\n')
+            return None
+        for name,fields in operations:self.apply_transaction_operation(name,fields)
+        self.applied_transactions=getattr(self,'applied_transactions',set());self.applied_transactions.add((local,transaction))
+        self.kernel.record(dict(kind='window',action='transaction',via='CA commit payload',transaction=transaction,operations=[name for name,_ in operations]))
+        return operations
     def signal_transaction_complete(self,port,transaction,audit=None):
         """One message to a client's transaction completion port (see 30568), queued the way this kernel queues its own
         notifications (arm64_ipc no-senders path): bits 0, no reply, the server endpoint's audit token as on its replies."""
@@ -667,6 +722,7 @@ class WindowServer:
             # leaves it zero (inferred). The first right receives the connection's requests (30378 arrives on it).
             endpoints=(self.new_service(self.handle),self.new_memory(64,'connection shared state',1))
             self.connections[connection]=dict(name=client,endpoints=endpoints,rights=message['descriptors'])
+            self.watch_ca_transactions()
             return dict(id=32100,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<I',connection),descriptors=[dict(name=name,disposition=20) for name in endpoints])
         if message['id']==32006:
             if message['body'] or message['descriptors']:raise ValueError('Malformed WindowServer shared-state request')
@@ -1218,6 +1274,7 @@ class WindowServer:
             port=descriptors[0]['name']
             self.transaction_ports=getattr(self,'transaction_ports',{})
             self.transaction_ports[(message['local'],transaction)]=dict(port=port,extra=extra)
+            self.apply_ca_transaction(message['local'],transaction)
             if (message['local'],transaction) not in getattr(self,'applied_transactions',set()):
                 self.kernel.record(dict(kind='window',action='transaction completion pending',transaction=transaction))
                 return None
