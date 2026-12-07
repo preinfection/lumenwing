@@ -31,6 +31,7 @@ def main():
     first=json.loads((source/'capture/1-commit.json').read_text())
     epoch=first['source_epoch'];token=first['source_token'];window=first['window_mapping']['window']
     if os.environ.get('LUMENWING_DISPLAY_COMPOSITE')=='1':window=0x7fffffff # the whole display: the source hit-tests (arm64_window_input.route_display_input)
+    separate_windows=os.environ.get('LUMENWING_NATIVE_WINDOWS')=='1'
     if not source_alive(epoch):raise RuntimeError('Input relay requires the actual live Xcode producer')
     secret=secrets.token_bytes(32);host=local_stream_host(args.host);folder=source/'input'
     with socket.socket() as listener:
@@ -51,14 +52,16 @@ def main():
                             length,=struct.unpack('!I',receive_exact(peer,4))
                             if not 0<length<=8192:raise ValueError('Invalid input packet length')
                             record=json.loads(receive_exact(peer,length))
+                            target=record.get('window')
+                            valid_target=target==window or separate_windows and type(target) is int and 0<target<0x7fffffff
                             if (record.get('transport_sequence')!=serial+1 or record.get('source_epoch')!=epoch or
-                                record.get('source_token')!=token or record.get('window')!=window or
+                                record.get('source_token')!=token or not valid_target or
                                 record.get('event') not in {'left-down','left-up','mouse-moved','left-dragged','scroll-wheel','key-down','key-up'}):
                                 peer.sendall(b'N');raise ValueError('Input event does not belong to this source window')
                             serial+=1;record.pop('transport_sequence');name=f'{time.time_ns():020d}-native-{serial:06d}'
                             path=folder/(name+'.tmp');path.write_text(json.dumps(record));os.replace(path,folder/(name+'.json'))
                             with (source/'native-input-receipts.jsonl').open('a') as log:
-                                log.write(json.dumps(dict(sequence=serial,event=record['event'],source_epoch=epoch,window=window,accepted_ns=time.time_ns()))+'\n')
+                                log.write(json.dumps(dict(sequence=serial,event=record['event'],source_epoch=epoch,window=target,accepted_ns=time.time_ns()))+'\n')
                             peer.sendall(b'Y')
                     except (EOFError,ConnectionError,TimeoutError):pass
         finally:args.descriptor.unlink(missing_ok=True)

@@ -21,11 +21,15 @@ class Timing(c.Structure):
 class PixelProof(c.Structure):
     _fields_=[('hash',c.c_ubyte*32),('nonzero',c.c_uint64),('alpha_nonzero',c.c_uint64)]
 
+class WindowTile(c.Structure):
+    _fields_=[('window',c.c_uint32),('x',c.c_int),('y',c.c_int),('width',c.c_int),('height',c.c_int)]
+
+
 def load(path):
     native=c.CDLL(str(Path(path).resolve()))
     native.macrun_viewer_abi.restype=c.c_int;native.macrun_viewer_abi.argtypes=[]
     abi=native.macrun_viewer_abi()
-    if abi not in (1,2,3,4,5,6,7):raise ValueError('Native Windows viewer ABI is unsupported')
+    if abi not in (1,2,3,4,5,6,7,8):raise ValueError('Native Windows viewer ABI is unsupported')
     native.abi=abi
     def fn(name,result,*args):
         value=getattr(native,'macrun_viewer_'+name);value.restype=result;value.argtypes=args;return value
@@ -42,6 +46,10 @@ def load(path):
         native.gpu_complete=fn('gpu_complete',c.c_int,c.c_uint64,c.c_int,c.c_int,c.c_void_p)
     if abi>=6:native.input_timed=fn('input_timed',c.c_int,c.POINTER(Input),c.POINTER(c.c_uint64))
     if abi>=7:native.snapshot=fn('snapshot',c.c_int,c.POINTER(Snapshot),c.c_void_p,c.c_uint64,c.c_uint64)
+    if abi>=8:
+        native.set_icon_file=fn('set_icon_file',c.c_int,c.c_wchar_p)
+        native.present_tiles=fn('present_tiles',c.c_int,c.c_void_p,c.c_int,c.c_int,c.c_int,c.c_uint64,c.POINTER(WindowTile),c.c_uint32)
+        native.input_window=fn('input_window',c.c_int,c.POINTER(Input),c.POINTER(c.c_uint32))
     return native
 
 

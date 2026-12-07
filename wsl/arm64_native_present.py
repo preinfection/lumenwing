@@ -16,6 +16,19 @@ def validate_metadata(meta,*,allow_test=False):
     if not isinstance(token,str) or not token.startswith(str(meta['source_epoch'])+':') or len(token)>256:
         raise ValueError('Invalid native source token')
     if meta.get('flip_y') is not True:raise ValueError('Native Metal presentation requires its explicit row transform')
+    if 'window_tiles' in meta:
+        tiles=meta['window_tiles']
+        if meta['window_id']!=0x7fffffff or not isinstance(tiles,list) or len(tiles)>63:
+            raise ValueError('Invalid native window atlas')
+        seen=set()
+        for tile in tiles:
+            if not isinstance(tile,dict) or any(type(tile.get(key)) is not int for key in ('window','x','y','width','height')):
+                raise ValueError('Invalid native window tile')
+            ident,x,y,w,h=(tile[key] for key in ('window','x','y','width','height'))
+            if not (0<ident<0x7fffffff and ident not in seen and x>=0 and y>=0 and
+                    0<w<=meta['width']-x and 0<h<=meta['height']-y):
+                raise ValueError('Native window tile outside its render target or duplicate ID')
+            seen.add(ident)
     return meta['stride']*meta['height']
 
 @dataclass(frozen=True)

@@ -19,15 +19,29 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <map>
 #include <thread>
 #include <vector>
 
 struct Receipt { uint64_t sequence,drawn,completed; unsigned char hash[32]; };
 struct Snapshot { Receipt receipt;uint64_t captured,bytes;int width,height; };
 struct Input { uint64_t sequence; uint32_t type,vk,scan,flags; double x,y; int32_t lines,clicks; wchar_t text[8]; };
-struct TimedInput { Input event; uint64_t qpc_ns; };
+struct TimedInput { Input event; uint64_t qpc_ns; uint32_t window; };
 struct Timing { uint64_t sequence,qpc_ns,unix_ns,period_ns; };
-struct Image { uint64_t sequence=0;int width=0,height=0;std::vector<unsigned char> bytes; };
+struct WindowTile { uint32_t id;int x,y,width,height; };
+struct Image {
+    uint64_t sequence=0;
+    int width=0,height=0;
+    std::vector<unsigned char> bytes;
+    std::vector<WindowTile> tiles;
+};
+struct NativeWindow { HWND handle; int width=0,height=0; };
+static std::map<uint32_t,NativeWindow> native_windows;
+static uint32_t main_window_id=0;
+static bool tiled_windows=false,dark_chrome=false;
+static size_t caption_fps=0;
+static constexpr wchar_t XCODE_TITLE[]=L"Xcode | Lumenwing | 0 FPS";
+static HICON large_icon=nullptr,small_icon=nullptr;
 static std::mutex gate;
 static Image pending,front,spare;
 static Receipt snapshot_frame_receipt{};
@@ -129,19 +143,83 @@ static void release_backing() {
     if(backing){SelectObject(backing,previous_bitmap);DeleteObject(bitmap);DeleteDC(backing);}
     backing=nullptr;bitmap=nullptr;previous_bitmap=nullptr;backing_w=backing_h=0;
 }
+static const WindowTile *tile_for(HWND hwnd) {
+    for(const auto &tile:front.tiles) {
+        auto view=native_windows.find(tile.id);
+        if(view!=native_windows.end() && view->second.handle==hwnd)return &tile;
+    }
+    return nullptr;
+}
 static bool fit(HWND hwnd,int &left,int &top,int &width,int &height) {
     RECT rect;GetClientRect(hwnd,&rect);
-    if(!front.width || !front.height || rect.right<=0 || rect.bottom<=0)return false;
-    double scale=std::min(double(rect.right)/front.width,double(rect.bottom)/front.height);
-    width=std::max(1,int(front.width*scale));height=std::max(1,int(front.height*scale));
+    const auto *tile=tiled_windows?tile_for(hwnd):nullptr;
+    if(tiled_windows && !tile)return false;
+    const int w=tile?tile->width:front.width,h=tile?tile->height:front.height;
+    if(!w || !h || rect.right<=0 || rect.bottom<=0)return false;
+    double scale=std::min(double(rect.right)/w,double(rect.bottom)/h);
+    if(tiled_windows)scale=std::min(1.0,scale);
+    width=std::max(1,int(w*scale));height=std::max(1,int(h*scale));
     left=(rect.right-width)/2;top=(rect.bottom-height)/2;return true;
+}
+static void set_window_chrome(HWND hwnd) {
+    if(large_icon)SendMessageW(hwnd,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(large_icon));
+    if(small_icon)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(small_icon));
+    if(!dark_chrome)return;
+    const BOOL dark=TRUE;
+    const COLORREF background=RGB(31,31,31), foreground=RGB(242,242,242);
+    const COLORREF border=RGB(55,55,55);
+    DwmSetWindowAttribute(hwnd,20,&dark,sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
+    DwmSetWindowAttribute(hwnd,35,&background,sizeof(background)); // DWMWA_CAPTION_COLOR
+    DwmSetWindowAttribute(hwnd,36,&foreground,sizeof(foreground)); // DWMWA_TEXT_COLOR
+    DwmSetWindowAttribute(hwnd,34,&border,sizeof(border)); // DWMWA_BORDER_COLOR
 }
 static void title(HWND hwnd) {
     uint64_t now=ticks();while(!samples.empty() && now-samples.front()>uint64_t(frequency.QuadPart))samples.pop_front();
     wchar_t text[180];
+    if(tiled_windows){
+        if(caption_fps!=samples.size()){
+            caption_fps=samples.size();
+            swprintf(text,180,L"Xcode | Lumenwing | %zu FPS",caption_fps);
+            for(const auto &entry:native_windows)SetWindowTextW(entry.second.handle,text);
+        }
+        return;
+    }
     if(samples.empty())swprintf(text,180,L"%lsmacrun | 0 FPS | waiting for a changing frame",test_window?L"TEST - ":L"");
     else swprintf(text,180,L"%lsmacrun | %zu FPS | %.2f ms",test_window?L"TEST - ":L"",samples.size(),last_interval);
     SetWindowTextW(hwnd,text);
+}
+static void record_draw(HWND hwnd) {
+    Receipt receipt{};receipt.sequence=front.sequence;receipt.drawn=nanoseconds(ticks());
+    if(FAILED(DwmFlush())){failed=true;return;}
+    const uint64_t composed=ticks();
+    receipt.completed=nanoseconds(composed);
+    if(!hash_frame(front.bytes.data(),front.bytes.size(),receipt.hash)){failed=true;return;}
+    shown_sequence=front.sequence;
+    if(snapshots)snapshot_frame_receipt=receipt;
+    if(!have_hash || memcmp(previous_hash.data(),receipt.hash,32)){
+        last_interval=last_draw?double(composed-last_draw)*1000/frequency.QuadPart:0;
+        last_draw=composed;memcpy(previous_hash.data(),receipt.hash,32);have_hash=true;samples.push_back(composed);
+        std::lock_guard<std::mutex> lock(gate);
+        if(receipts.size()==1024)failed=true;else receipts.push_back(receipt);
+    }
+    title(hwnd);
+}
+static void paint_tile(HWND hwnd,HDC dc,const RECT &client) {
+    const auto *tile=tile_for(hwnd);
+    int left,top,width,height;
+    SetDCBrushColor(dc,dark_chrome?RGB(31,31,31):RGB(232,232,232));
+    FillRect(dc,&client,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    if(!tile || !fit(hwnd,left,top,width,height))return;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth=front.width;info.bmiHeader.biHeight=-front.height;
+    info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+    SetStretchBltMode(dc,COLORONCOLOR);
+    // StretchDIBits' source rectangle counts y from the bottom of the DIB.
+    const int source_y=front.height-tile->y-tile->height;
+    int result=StretchDIBits(dc,left,top,width,height,tile->x,source_y,tile->width,tile->height,
+        front.bytes.data(),&info,DIB_RGB_COLORS,SRCCOPY);
+    if(result==int(GDI_ERROR))failed=true;
 }
 static void paint(HWND hwnd) {
     PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT rect;GetClientRect(hwnd,&rect);
@@ -149,6 +227,11 @@ static void paint(HWND hwnd) {
     // it. A hidden/minimized window must not emit presentation/FPS receipts.
     if(IsIconic(hwnd) || !IsWindowVisible(hwnd) || rect.right<=0 || rect.bottom<=0){EndPaint(hwnd,&ps);return;}
     if(gpu_window){EndPaint(hwnd,&ps);return;}
+    if(tiled_windows){
+        paint_tile(hwnd,dc,rect);EndPaint(hwnd,&ps);
+        if(tile_for(hwnd) && front.sequence!=shown_sequence && !failed)record_draw(hwnd);
+        return;
+    }
     bool next=false;
     {
         std::lock_guard<std::mutex> lock(gate);
@@ -177,28 +260,15 @@ static void paint(HWND hwnd) {
         }
     }
     EndPaint(hwnd,&ps);
-    if(next && !failed){
-        Receipt receipt{};receipt.sequence=front.sequence;receipt.drawn=nanoseconds(ticks());
-        if(FAILED(DwmFlush())){failed=true;return;}
-        const uint64_t composed=ticks();
-        receipt.completed=nanoseconds(composed);
-        if(!hash_frame(front.bytes.data(),front.bytes.size(),receipt.hash)){failed=true;return;}
-        shown_sequence=front.sequence;
-        if(snapshots)snapshot_frame_receipt=receipt;
-        if(!have_hash || memcmp(previous_hash.data(),receipt.hash,32)){
-            last_interval=last_draw?double(composed-last_draw)*1000/frequency.QuadPart:0;
-            last_draw=composed;memcpy(previous_hash.data(),receipt.hash,32);have_hash=true;samples.push_back(composed);
-            std::lock_guard<std::mutex> lock(gate);
-            if(receipts.size()==1024)failed=true;else receipts.push_back(receipt);
-        }
-        title(hwnd);
-    }
+    if(next && !failed)record_draw(hwnd);
 }
-static void enqueue_input(const Input &event) {
-    TimedInput queued{event,nanoseconds(ticks())};
+static void enqueue_input(HWND hwnd,const Input &event) {
+    const auto *tile=tiled_windows?tile_for(hwnd):nullptr;
+    if(tiled_windows && !tile)return;
+    TimedInput queued{event,nanoseconds(ticks()),tile?tile->id:0};
     std::lock_guard<std::mutex> lock(gate);
     if(event.type==3){
-        if(!inputs.empty() && inputs.back().event.type==3){inputs.back()=queued;return;}
+        if(!inputs.empty() && inputs.back().event.type==3 && inputs.back().window==queued.window){inputs.back()=queued;return;}
         if(inputs.size()>=256)return;
     }
     inputs.push_back(queued);
@@ -209,7 +279,7 @@ static void enqueue_input(const Input &event) {
 static void release_touch(HWND hwnd,bool release_capture) {
     if(!held_touch.sequence)return;
     held_touch.type=2;
-    enqueue_input(held_touch);
+    enqueue_input(hwnd,held_touch);
     held_touch={};
     contact_pointer=0;
     if(release_capture && GetCapture()==hwnd)ReleaseCapture();
@@ -225,13 +295,13 @@ static void cancel_input(HWND hwnd) {
         // modifier state left over from the inactive Windows window.
         release.flags=0;
         if(shown_sequence)release.sequence=shown_sequence;
-        enqueue_input(release);
+        enqueue_input(hwnd,release);
     }
     held_keys.clear();
     wheel_remainder=0;
     previous_click=0;
 }
-static void collect_key(UINT message,WPARAM wp,LPARAM lp) {
+static void collect_key(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
     Input event{};
     event.sequence=shown_sequence;
     const bool down=message==WM_KEYDOWN || message==WM_SYSKEYDOWN;
@@ -256,7 +326,7 @@ static void collect_key(UINT message,WPARAM wp,LPARAM lp) {
         key.scan=physical_scan;
         held_keys.push_back(key);
     }else if(!down)held_keys.erase(held);
-    enqueue_input(event);
+    enqueue_input(hwnd,event);
 }
 static bool position_pointer(HWND hwnd,POINT point,bool clamp,Input &event) {
     int left,top,width,height;
@@ -264,8 +334,10 @@ static bool position_pointer(HWND hwnd,POINT point,bool clamp,Input &event) {
     if(!clamp && (point.x<left || point.x>=left+width || point.y<top || point.y>=top+height))return false;
     const double center=simulator_input?0.5:0.0;
     event.sequence=shown_sequence;
-    event.x=(std::clamp(int(point.x)-left,0,width-1)+center)*front.width/width;
-    event.y=(std::clamp(int(point.y)-top,0,height-1)+center)*front.height/height;
+    const auto *tile=tiled_windows?tile_for(hwnd):nullptr;
+    const int w=tile?tile->width:front.width,h=tile?tile->height:front.height;
+    event.x=(std::clamp(int(point.x)-left,0,width-1)+center)*w/width;
+    event.y=(std::clamp(int(point.y)-top,0,height-1)+center)*h/height;
     return true;
 }
 static void collect_pointer(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
@@ -308,7 +380,7 @@ static void collect_pointer(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
         wheel_remainder%=WHEEL_DELTA;
         if(!event.lines)return;
     }
-    enqueue_input(event);
+    enqueue_input(hwnd,event);
 }
 static void collect_contact(HWND hwnd,UINT message,WPARAM wp) {
     UINT32 id=GET_POINTERID_WPARAM(wp);
@@ -333,7 +405,7 @@ static void collect_contact(HWND hwnd,UINT message,WPARAM wp) {
     held_touch=event;
     contact_pointer=id;
     if(end)release_touch(hwnd,false);
-    else enqueue_input(event);
+    else enqueue_input(hwnd,event);
 }
 static void capture_snapshot(HWND hwnd) {
     if(!snapshot_frame_receipt.sequence || front.sequence!=snapshot_frame_receipt.sequence ||
@@ -343,10 +415,88 @@ static void capture_snapshot(HWND hwnd) {
     snapshot_pixels=front.bytes;
     snapshot={snapshot_frame_receipt,nanoseconds(ticks()),snapshot_pixels.size(),front.width,front.height};
 }
+static constexpr auto VIEWER_CLASS=L"macrunNativeViewer";
+static void size_native_window(NativeWindow &view,const WindowTile &tile,HWND owner) {
+    HWND hwnd=view.handle;
+    if(view.width==tile.width && view.height==tile.height)return;
+    if(IsZoomed(hwnd) || IsIconic(hwnd))return;
+    const bool first=view.width==0;
+    view.width=tile.width;view.height=tile.height;
+    MONITORINFO monitor{sizeof(MONITORINFO),{},{},0};
+    GetMonitorInfoW(MonitorFromWindow(first && owner?owner:hwnd,MONITOR_DEFAULTTOPRIMARY),&monitor);
+    RECT borders{};
+    const DWORD style=DWORD(GetWindowLongPtrW(hwnd,GWL_STYLE)),ex=DWORD(GetWindowLongPtrW(hwnd,GWL_EXSTYLE));
+    HMODULE user32=GetModuleHandleW(L"user32.dll");
+    using AdjustForDpi=BOOL (WINAPI *)(LPRECT,DWORD,BOOL,DWORD,UINT);
+    using DpiForWindow=UINT (WINAPI *)(HWND);
+    const auto adjust=reinterpret_cast<AdjustForDpi>(reinterpret_cast<void *>(GetProcAddress(user32,"AdjustWindowRectExForDpi")));
+    const auto dpi=reinterpret_cast<DpiForWindow>(reinterpret_cast<void *>(GetProcAddress(user32,"GetDpiForWindow")));
+    if(adjust && dpi)adjust(&borders,style,FALSE,ex,dpi(hwnd));
+    else AdjustWindowRectEx(&borders,style,FALSE,ex);
+    const int nonclient_w=borders.right-borders.left,nonclient_h=borders.bottom-borders.top;
+    const auto &work=monitor.rcWork;
+    const int width=std::min(tile.width+nonclient_w,int(work.right-work.left));
+    const int height=std::min(tile.height+nonclient_h,int(work.bottom-work.top));
+    RECT position{};
+    GetWindowRect(first && owner?owner:hwnd,&position);
+    if(first && !owner)position=work;
+    int x=first?(position.left+position.right-width)/2:position.left;
+    int y=first?(position.top+position.bottom-height)/2:position.top;
+    x=std::clamp(x,int(work.left),int(work.right)-width);
+    y=std::clamp(y,int(work.top),int(work.bottom)-height);
+    SetWindowPos(hwnd,nullptr,x,y,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+}
+static void show_window_tiles(HWND primary) {
+    {
+        std::lock_guard<std::mutex> lock(gate);
+        if(!pending.sequence)return;
+        if(front.bytes.capacity()>spare.bytes.capacity())front.bytes.swap(spare.bytes);
+        front=std::move(pending);pending=Image{};
+    }
+    auto shown=[](uint32_t id){
+        return std::any_of(front.tiles.begin(),front.tiles.end(),[id](const WindowTile &tile){return tile.id==id;});
+    };
+    if(!shown(main_window_id))main_window_id=front.tiles.empty()?0:front.tiles.front().id;
+    for(auto it=native_windows.begin();it!=native_windows.end();){
+        const bool root=it->second.handle==primary;
+        if(!shown(it->first) || root!=(it->first==main_window_id)){
+            if(!root)DestroyWindow(it->second.handle);
+            it=native_windows.erase(it);
+        }else ++it;
+    }
+    if(!main_window_id){ShowWindow(primary,SW_HIDE);return;}
+    native_windows.try_emplace(main_window_id,NativeWindow{primary});
+    for(const auto &tile:front.tiles){
+        auto it=native_windows.find(tile.id);
+        if(it==native_windows.end()){
+            // Owned, independently movable native windows. Xcode's own close control remains in its content.
+            wchar_t caption[56];
+            swprintf(caption,56,L"Xcode | Lumenwing | %zu FPS",caption_fps);
+            HWND child=CreateWindowExW(WS_EX_TOOLWINDOW,VIEWER_CLASS,caption,WS_OVERLAPPED|WS_CAPTION|WS_THICKFRAME,
+                CW_USEDEFAULT,CW_USEDEFAULT,240,240,primary,nullptr,GetModuleHandleW(nullptr),nullptr);
+            if(!child){failed=true;return;}
+            set_window_chrome(child);
+            it=native_windows.emplace(tile.id,NativeWindow{child}).first;
+        }
+        auto &view=it->second;
+        size_native_window(view,tile,view.handle==primary?nullptr:primary);
+        if(!IsWindowVisible(view.handle))ShowWindow(view.handle,SW_SHOWNOACTIVATE);
+        InvalidateRect(view.handle,nullptr,FALSE);
+    }
+}
 static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
     if(message==WM_PAINT){paint(hwnd);return 0;}
+    if(message==WM_PRINTCLIENT && tiled_windows){
+        RECT client{};GetClientRect(hwnd,&client);
+        paint_tile(hwnd,reinterpret_cast<HDC>(wp),client);
+        return 0;
+    }
     if(message==WM_ERASEBKGND)return 1;
-    if(message==WM_APP){InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+    if(message==WM_APP){
+        if(tiled_windows)show_window_tiles(hwnd);
+        else InvalidateRect(hwnd,nullptr,FALSE);
+        return 0;
+    }
     if(message==WM_APP+2 && gpu_window){
         GpuCompletion image{};
         {std::lock_guard<std::mutex> lock(gate);if(gpu_completions.empty())return 0;image=gpu_completions.front();gpu_completions.pop_front();}
@@ -364,16 +514,25 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
         }
         title(hwnd);return 0;
     }
-    if(message==WM_DPICHANGED && simulator_input){
+    if(message==WM_DPICHANGED && (simulator_input || tiled_windows)){
         const auto &bounds=*reinterpret_cast<const RECT *>(lp);
         SetWindowPos(hwnd,nullptr,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
             SWP_NOZORDER|SWP_NOACTIVATE);
         return 0;
     }
-    if(message==WM_SIZE){InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+    if(message==WM_SIZE){
+        if(tiled_windows && wp==SIZE_RESTORED)
+            if(const auto *tile=tile_for(hwnd))
+                size_native_window(native_windows.at(tile->id),*tile,hwnd==window?nullptr:window.load());
+        InvalidateRect(hwnd,nullptr,FALSE);
+        return 0;
+    }
     if(message==WM_TIMER){title(hwnd);if(failed)DestroyWindow(hwnd);return 0;}
-    if(message==WM_DESTROY){cancel_input(hwnd);PostQuitMessage(0);return 0;}
-    if(message==WM_CLOSE){DestroyWindow(hwnd);return 0;}
+    if(message==WM_DESTROY){
+        if(!tiled_windows || hwnd==window){cancel_input(hwnd);PostQuitMessage(0);}
+        return 0;
+    }
+    if(message==WM_CLOSE){if(!tiled_windows || hwnd==window)DestroyWindow(hwnd);return 0;}
     if(message==WM_KILLFOCUS || message==WM_CANCELMODE)cancel_input(hwnd);
     if(message==WM_CAPTURECHANGED && !contact_pointer)release_touch(hwnd,false);
     if(snapshots && wp==VK_F11 && (message==WM_KEYDOWN || message==WM_KEYUP)){
@@ -396,7 +555,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
         if(message==WM_KEYDOWN || message==WM_KEYUP || message==WM_SYSKEYDOWN || message==WM_SYSKEYUP){
             // Let Windows handle Alt+F4 without stranding a guest modifier.
             if(message==WM_SYSKEYDOWN && wp==VK_F4)return DefWindowProcW(hwnd,message,wp,lp);
-            collect_key(message,wp,lp);
+            collect_key(hwnd,message,wp,lp);
         }else collect_pointer(hwnd,message,wp,lp);
         return 0;
     }
@@ -405,7 +564,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
 extern "C" {
 struct PixelProof { unsigned char hash[32];uint64_t nonzero,alpha_nonzero; };
 static_assert(sizeof(PixelProof)==48,"pixel proof ABI");
-__declspec(dllexport) int macrun_viewer_abi() { return 7; }
+__declspec(dllexport) int macrun_viewer_abi() { return 8; }
 __declspec(dllexport) void *macrun_viewer_gpu_window() { return gpu_window?window.load():nullptr; }
 __declspec(dllexport) int macrun_viewer_gpu_complete(uint64_t sequence,int width,int height,const void *hash) {
     if(!gpu_window||!running||failed||!hash||!sequence||width<1||height<1||width>4096||height>4096)return 0;
@@ -433,6 +592,18 @@ __declspec(dllexport) int macrun_viewer_prepare_pixels(const void *raw,uint64_t 
     if(ok)*proof=value;
     return ok;
 }
+__declspec(dllexport) int macrun_viewer_set_icon_file(const wchar_t *path) {
+    if(ui.joinable() || !path || !path[0])return 0;
+    const auto load=[path](int size){
+        return static_cast<HICON>(LoadImageW(nullptr,path,IMAGE_ICON,size,size,LR_LOADFROMFILE));
+    };
+    HICON big=load(GetSystemMetrics(SM_CXICON)),small=load(GetSystemMetrics(SM_CXSMICON));
+    if(!big || !small){if(big)DestroyIcon(big);if(small)DestroyIcon(small);return 0;}
+    if(large_icon)DestroyIcon(large_icon);
+    if(small_icon)DestroyIcon(small_icon);
+    large_icon=big;small_icon=small;
+    return 1;
+}
 __declspec(dllexport) int macrun_viewer_start(int input,int test) {
     if(ui.joinable())return 0;
     pending=Image{};front=Image{};spare=Image{};receipts.clear();inputs.clear();samples.clear();gpu_completions.clear();
@@ -442,29 +613,37 @@ __declspec(dllexport) int macrun_viewer_start(int input,int test) {
     have_hash=false;shown_sequence=last_draw=0;last_interval=0;
     enable_input=input!=0;simulator_input=input==2;test_window=(test&1)!=0;gpu_window=(test&2)!=0;
     snapshots=(test&4)!=0 && !gpu_window;failed=false;
+    tiled_windows=(test&8)!=0;dark_chrome=(test&16)!=0;
+    native_windows.clear();main_window_id=0;caption_fps=0;
+    if(tiled_windows && (gpu_window || simulator_input))return 0;
     ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!ready)return 0;
     ui=std::thread([]{
-        if(simulator_input){
+        if(simulator_input || tiled_windows){
             using SetDpi=HANDLE (WINAPI *)(HANDLE);
-            auto set_dpi=reinterpret_cast<SetDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"SetThreadDpiAwarenessContext"));
+            auto set_dpi=reinterpret_cast<SetDpi>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"SetThreadDpiAwarenessContext")));
             if(set_dpi)set_dpi(reinterpret_cast<HANDLE>(-4)); // Per-monitor aware v2.
         }
         QueryPerformanceFrequency(&frequency);
         if(BCryptOpenAlgorithmProvider(&sha,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0){failed=true;SetEvent(ready);return;}
         HINSTANCE instance=GetModuleHandleW(nullptr);WNDCLASSW type{};type.lpfnWndProc=procedure;
-        type.hInstance=instance;type.lpszClassName=L"macrunNativeViewer";type.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+        type.hInstance=instance;type.lpszClassName=VIEWER_CLASS;type.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+        type.hIcon=large_icon;
         if(!RegisterClassW(&type) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS){failed=true;SetEvent(ready);return;}
-        HWND hwnd=CreateWindowExW(0,type.lpszClassName,test_window?L"TEST - macrun":L"macrun",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,496,671,nullptr,nullptr,instance,nullptr);
+        const wchar_t *caption=tiled_windows?XCODE_TITLE:test_window?L"TEST - macrun":L"macrun";
+        HWND hwnd=CreateWindowExW(0,type.lpszClassName,caption,WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,496,671,nullptr,nullptr,instance,nullptr);
+        if(hwnd)set_window_chrome(hwnd);
         window=hwnd;running=hwnd!=nullptr;if(!hwnd)failed=true;SetEvent(ready);
-        if(hwnd){ShowWindow(hwnd,SW_SHOWNOACTIVATE);SetTimer(hwnd,1,250,nullptr);MSG message;
+        if(hwnd){if(!tiled_windows)ShowWindow(hwnd,SW_SHOWNOACTIVATE);SetTimer(hwnd,1,250,nullptr);MSG message;
             while(GetMessageW(&message,nullptr,0,0)>0){TranslateMessage(&message);DispatchMessageW(&message);}}
         running=false;window=nullptr;release_backing();if(sha)BCryptCloseAlgorithmProvider(sha,0);sha=nullptr;
+        UnregisterClassW(VIEWER_CLASS,instance);
     });
     return WaitForSingleObject(ready,10000)==WAIT_OBJECT_0 && running && !failed;
 }
-__declspec(dllexport) int macrun_viewer_present(const void *bytes,int width,int height,int stride,uint64_t sequence) {
+static int submit_frame(const void *bytes,int width,int height,int stride,uint64_t sequence,const WindowTile *tiles,uint32_t count) {
     if(gpu_window || !running || failed || !bytes || width<1 || height<1 || width>4096 || height>4096 || stride!=width*4 || !sequence)return 0;
     Image image;image.sequence=sequence;image.width=width;image.height=height;
+    if(count)image.tiles.assign(tiles,tiles+count);
     {std::lock_guard<std::mutex> lock(gate);image.bytes.swap(spare.bytes);}
     const auto *source=static_cast<const unsigned char *>(bytes);image.bytes.assign(source,source+size_t(stride)*height);
     {
@@ -472,19 +651,34 @@ __declspec(dllexport) int macrun_viewer_present(const void *bytes,int width,int 
         if(pending.bytes.capacity()>spare.bytes.capacity())pending.bytes.swap(spare.bytes);
         pending=std::move(image);
     }
-    PostMessageW(window,WM_APP,0,0);return 1;
+    return PostMessageW(window,WM_APP,0,0)!=0;
+}
+__declspec(dllexport) int macrun_viewer_present(const void *bytes,int width,int height,int stride,uint64_t sequence) {
+    return !tiled_windows && submit_frame(bytes,width,height,stride,sequence,nullptr,0);
+}
+__declspec(dllexport) int macrun_viewer_present_tiles(const void *bytes,int width,int height,int stride,uint64_t sequence,const WindowTile *tiles,uint32_t count) {
+    if(!tiled_windows || count>63 || (count && !tiles))return 0;
+    for(uint32_t i=0;i<count;i++){
+        const auto &tile=tiles[i];
+        if(!tile.id || tile.x<0 || tile.y<0 || tile.width<1 || tile.height<1 ||
+            tile.width>width-tile.x || tile.height>height-tile.y)return 0;
+    }
+    return submit_frame(bytes,width,height,stride,sequence,tiles,count);
 }
 __declspec(dllexport) int macrun_viewer_receipt(Receipt *out) {
     std::lock_guard<std::mutex> lock(gate);if(receipts.empty())return 0;*out=receipts.front();receipts.pop_front();return 1;
 }
-__declspec(dllexport) int macrun_viewer_input_timed(Input *out,uint64_t *time) {
+static int pop_input(Input *out,uint64_t *time,uint32_t *id) {
     std::lock_guard<std::mutex> lock(gate);
     if(inputs.empty())return 0;
     *out=inputs.front().event;
     if(time)*time=inputs.front().qpc_ns;
+    if(id)*id=inputs.front().window;
     inputs.pop_front();
     return 1;
 }
+__declspec(dllexport) int macrun_viewer_input_timed(Input *out,uint64_t *time) {return pop_input(out,time,nullptr);}
+__declspec(dllexport) int macrun_viewer_input_window(Input *out,uint32_t *id) {return pop_input(out,nullptr,id);}
 __declspec(dllexport) int macrun_viewer_input(Input *out) { return macrun_viewer_input_timed(out,nullptr); }
 __declspec(dllexport) int macrun_viewer_snapshot(Snapshot *info,void *pixels,uint64_t capacity,uint64_t sequence) {
     if(!info)return 0;
@@ -519,6 +713,9 @@ __declspec(dllexport) uint32_t macrun_viewer_read_pixel(int x,int y) {
 __declspec(dllexport) void macrun_viewer_close() {
     HWND hwnd=window;if(hwnd)PostMessageW(hwnd,WM_CLOSE,0,0);if(ui.joinable())ui.join();
     if(timing_worker.joinable())timing_worker.join();
+    if(large_icon)DestroyIcon(large_icon);
+    if(small_icon)DestroyIcon(small_icon);
+    large_icon=small_icon=nullptr;
     {std::lock_guard<std::mutex> lock(gate);spare=Image{};}
     if(ready){CloseHandle(ready);ready=nullptr;}
 }

@@ -1,21 +1,24 @@
 """Native C++ window beside the Windows GPU; only proofs cross back to WSL."""
 import collections,ctypes as c,hashlib,json,os,threading,time
 from pathlib import Path
-from native_viewer import load,Receipt,Input,PixelProof
+from native_viewer import load,Receipt,Input,PixelProof,WindowTile
 from arm64_native_present import IDENTITY,validate_metadata
 from arm64_surface_stream import local_stream_host
 from arm64_input_stream import InputClient
 
 class NativePresenter:
-    def __init__(self,library,presentation_log,*,timing_base=None,input_descriptor=None,input_log=None,snapshot_dir=None,allow_test=False,gpu_library=None):
+    def __init__(self,library,presentation_log,*,timing_base=None,input_descriptor=None,input_log=None,snapshot_dir=None,allow_test=False,gpu_library=None,dark=False,window_icon=None):
         self.native=load(library);self.log_path=Path(presentation_log);self.timing_base=Path(timing_base) if timing_base else None
         self.input_descriptor=Path(input_descriptor) if input_descriptor else None;self.input_log=Path(input_log) if input_log else None
         self.snapshot_dir=Path(snapshot_dir) if snapshot_dir else None;self.allow_test=allow_test
         if self.native.abi<3:raise ValueError('Direct native presentation requires C++ viewer ABI 3')
+        if window_icon and (self.native.abi<8 or not self.native.set_icon_file(str(Path(window_icon).resolve()))):
+            raise ValueError('Could not load the installed Xcode icon in the native viewer')
         self.frames=collections.OrderedDict();self.gate=threading.Lock();self.stop=threading.Event()
         self.thread=None;self.started=False;self.clock_started=False;self.failure=None;self.identity=None;self.input_client=None
         self.last_raw=0;self.last_receipt=0;self.sample_count=0;self.receipts=0;self.last_snapshot=None
         self.last_digest=None;self.content_sequence=0
+        self.dark=dark;self.tiled=None
         self.pixel_storage=None;self.profile=False;self.phase_timings={}
         self.gpu_enabled=gpu_library is not None;self.gpu_library=gpu_library
         if self.gpu_enabled:
@@ -40,6 +43,11 @@ class NativePresenter:
         sequence=metadata['presentation_sequence']
         if sequence<=self.last_raw:raise ValueError('Native presentation sequence did not advance')
         self.identity=identity;self.last_raw=sequence
+        tiled='window_tiles' in metadata
+        if self.tiled is not None and self.tiled!=tiled:raise ValueError('Native window presentation mode changed')
+        if tiled and (self.native.abi<8 or self.gpu_enabled):
+            raise ValueError('Separate native windows require a CPU-copy viewer with ABI 8')
+        self.tiled=tiled
         row=metadata['stride']
         if self.native.abi>=4:
             if self.pixel_storage is None or len(self.pixel_storage)!=size:self.pixel_storage=(c.c_ubyte*size)()
@@ -61,7 +69,8 @@ class NativePresenter:
         display_metadata=dict(metadata,sequence=self.content_sequence)
         if self.profile:self.measure_phase('diagnostic_pixels_prepare',phase_started)
         if not self.started:
-            if not self.native.start(bool(self.input_descriptor),int(self.allow_test)|(2 if self.gpu_enabled else 0)):raise RuntimeError('Native C++ window creation failed')
+            options=int(self.allow_test)|(2 if self.gpu_enabled else 0)|(8 if tiled else 0)|(16 if self.dark and self.native.abi>=8 else 0)
+            if not self.native.start(bool(self.input_descriptor),options):raise RuntimeError('Native C++ window creation failed')
             self.started=True;self.thread=threading.Thread(target=self.pump,daemon=True);self.thread.start()
         with self.gate:
             self.frames[sequence]=(display_metadata,digest)
@@ -73,6 +82,10 @@ class NativePresenter:
             if self.profile:self.measure_phase('gpu_swapchain_present_host_wall',phase_started)
             digest_anchor=c.create_string_buffer(bytes.fromhex(digest))
             if not self.native.gpu_complete(sequence,metadata['width'],metadata['height'],digest_anchor):raise RuntimeError('Native GPU composition receipt refused')
+        elif tiled:
+            tiles=(WindowTile*len(metadata['window_tiles']))(*(WindowTile(**tile) for tile in metadata['window_tiles']))
+            if not self.native.present_tiles(anchor,metadata['width'],metadata['height'],row,sequence,tiles,len(tiles)):
+                raise RuntimeError('Native C++ viewer refused the window atlas')
         elif not self.native.present(anchor,metadata['width'],metadata['height'],row,sequence):raise RuntimeError('Native C++ window refused the GPU frame')
         proof={name:metadata[name] for name in IDENTITY}
         proof.update(kind='windows-owned-native-gpu-frame',sha256=digest,nonzero=nonzero,alpha_nonzero=alpha,
@@ -136,15 +149,21 @@ class NativePresenter:
                         row.update(receipt_hash_origin='same-source-texture diagnostic readback',
                             independent_presented_image_hash=False,presentation_image_uploaded_from_cpu=False)
                     self.log.write(json.dumps(row)+'\n');self.log.flush();self.last_receipt=receipt.sequence;self.receipts+=1
-                event=Input()
-                while self.native.input(c.byref(event)):
+                event=Input();window=c.c_uint32()
+                def read_input():
+                    if self.tiled:
+                        return self.native.input_window(c.byref(event),c.byref(window))
+                    return self.native.input(c.byref(event))
+                while read_input():
                     if not self.input_descriptor:raise RuntimeError('Native input was not enabled')
                     with self.gate:metadata,_=self.frames[event.sequence]
                     if self.input_client is None:
                         config=json.loads(self.input_descriptor.read_text())
                         if config.get('source_epoch')!=metadata['source_epoch']:raise ValueError('Input endpoint belongs to another source')
                         self.input_client=InputClient(self.input_descriptor)
-                    record=dict(window=metadata['window_id'],source_token=metadata['source_token'],source_epoch=metadata['source_epoch'],at=time.time())
+                    if self.tiled and not any(tile['window']==window.value for tile in metadata['window_tiles']):
+                        continue  # An event queued while this native window was closing.
+                    record=dict(window=window.value if self.tiled else metadata['window_id'],source_token=metadata['source_token'],source_epoch=metadata['source_epoch'],at=time.time())
                     if event.type==5:record.update(event='scroll-wheel',x=event.x,y=event.y,lines=event.lines)
                     elif event.type in (6,7):record.update(event='key-down' if event.type==6 else 'key-up',vk=event.vk,scan=event.scan,chars=event.text,flags=event.flags)
                     else:

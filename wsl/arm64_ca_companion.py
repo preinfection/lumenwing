@@ -12,6 +12,7 @@ HERE=Path(__file__).resolve().parent
 REPO=HERE.parent
 sys.path.insert(0,str(HERE));sys.path.insert(0,str(REPO/'wsl'))
 from arm64_ca_commit_feed import CommitFeed
+from arm64_window_atlas import pack_windows
 
 def atomic_json(path,data):
     path=Path(path);temporary=path.with_suffix('.tmp');temporary.write_text(json.dumps(data,indent=1,default=str))
@@ -171,6 +172,11 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     # CALayerHost layers places them where the WindowServer's published layout (capture/windows.json) puts each window.
     if args.context==0 and behind is not None:p.error('--context 0 (display) does not combine with --behind-grey')
     defines+=f'#define DISPLAY_MODE {int(args.context==0)}\n'
+    atlas=args.context==0 and os.environ.get('LUMENWING_NATIVE_WINDOWS')=='1'
+    defines+=f'#define DISPLAY_ATLAS {int(atlas)}\n'
+    background=float(os.environ.get('LUMENWING_DISPLAY_BACKGROUND','0.12'))
+    if not 0<=background<=1:p.error('LUMENWING_DISPLAY_BACKGROUND must be 0..1')
+    defines+=f'#define DISPLAY_BACKGROUND {background}\n'
     defines+=f'#define CLEAR_NATIVE_TARGET {int(clear_target)}\n'
     defines+=f'#define EVENT_SOURCE_WAIT {int(event_wait)}\n'
     defines+=f'#define NATIVE_DAMAGE_REGION {int(native_damage)}\n'
@@ -223,6 +229,8 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
         render_thread_cpu=None
         coalesced_indices=[]
         cpu_timing_enabled=os.environ.get('LUMENWING_RENDER_CPU_TIMES')=='1'
+        atlas_tiles = []
+        applied_contexts = set()
         def native_metadata():
             current=feed.inflight
             if current is None:raise ValueError('Native Windows frame has no applied source transaction')
@@ -231,10 +239,17 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
             if (not args.source_pid or current.get('source_epoch')!=args.source_pid) or args.context and (
                 mapping.get('context')!=args.context or mapping.get('ordered') is not True or mapping.get('width')!=args.width or mapping.get('height')!=args.height):
                 raise ValueError('Native Windows frame has no verified actual source window')
-            return dict(source='guest',sequence=frame_sequence+1,presentation_sequence=current['sequence'],
+            metadata = dict(source='guest',sequence=frame_sequence+1,presentation_sequence=current['sequence'],
                 source_epoch=current['source_epoch'],source_token=current['source_token'],source_epoch_verified=True,
                 source_commit=current['index'],window_id=mapping['window'],width=args.width,height=args.height,
                 stride=args.width*4,flip_y=True,source_alive=source_alive(args.source_pid))
+            if atlas:
+                # The layout can arrive before a window's first CA transaction.
+                metadata['window_tiles'] = [
+                    {key: row[key] for key in ('window', 'x', 'y', 'width', 'height')}
+                    for row in atlas_tiles if row['context'] in applied_contexts
+                ]
+            return metadata
         if native_presentation:kernel.native_frame_metadata=native_metadata
         def render_hook(uc,address,size,user):
             nonlocal render_start_ns,render_thread_cpu
@@ -271,6 +286,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
         open_checks=dict(due=0.0,stop=False,pause=None)
         layout_state={}  # layout text -> serial (a layout seen again keeps its serial)
         def open_path(path,flags,event,*more):
+            nonlocal atlas_tiles
             if path=='/codex-live/render-policy' and flags==0 and coalesce>1:
                 descriptor=kernel.lowest_descriptor()
                 kernel.files[descriptor]=dict(path=path,host=None,directory=False,position=0,
@@ -282,6 +298,9 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                 try:layout=json.loads((args.source/'windows.json').read_text())['windows']
                 except (OSError,ValueError,KeyError):return 0,2
                 rows=[r for r in layout if r['width']>0 and r['height']>0][-64:]
+                if atlas:
+                    rows = pack_windows(rows[-63:], args.width, args.height)
+                    atlas_tiles = rows
                 text=json.dumps(rows);serial=layout_state.setdefault(text,len(layout_state)+1)
                 data=struct.pack('<III',0x5459414c,serial,len(rows))+b''.join(struct.pack('<IiiII',r['context'],int(r['x']),int(r['y']),int(r['width']),int(r['height'])) for r in rows)
                 descriptor=kernel.lowest_descriptor()
@@ -400,6 +419,8 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                 print(text,flush=True)
                 with (args.out/'native.log').open('a') as log:log.write(text+'\n')
                 if text.startswith('LIVE_APPLIED='):
+                    if atlas and feed.inflight:
+                        applied_contexts.add(feed.inflight['context'])
                     applied_ns=time.monotonic_ns()
                     render_start_ns=None
                     render_thread_cpu=None

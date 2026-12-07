@@ -18,6 +18,10 @@ if os.environ.get('LUMENWING_DISPLAY_COMPOSITE')=='1':
     try:display=json.loads((source/'windows.json').read_text())['display']
     except (OSError,ValueError,KeyError):display=dict(width=1280,height=800)
     context,size='0',(display['width'],display['height'])
+    if os.environ.get('LUMENWING_NATIVE_WINDOWS')=='1':
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'wsl'))
+        from arm64_window_atlas import ATLAS_SIZE
+        size=ATLAS_SIZE
 command=['python3','-u',str(Path(__file__).resolve().parents[2]/'scripts/probe-quartzcore-metal.py'),
     '--scout',str(root/'metal-scout.aLdEY5'),'--bridge-library',os.environ['LUMENWING_RENDER_BRIDGE'],
     '--source',str(source),'--source-pid',str(header['source_epoch']),'--out',str(out),

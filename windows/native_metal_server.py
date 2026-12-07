@@ -11,6 +11,8 @@ p.add_argument('--dll-directory',action='append',default=[])
 p.add_argument('--native-viewer-library',type=Path);p.add_argument('--presentation-log',type=Path)
 p.add_argument('--timing-descriptor-base',type=Path);p.add_argument('--input-stream-descriptor',type=Path)
 p.add_argument('--input-log',type=Path);p.add_argument('--snapshot-directory',type=Path)
+p.add_argument('--dark-window-chrome',action='store_true')
+p.add_argument('--window-icon',type=Path)
 p.add_argument('--timings',type=Path,help='Record native Windows operation timings, separately from rendered FPS')
 p.add_argument('--native-dispatch-library',type=Path)
 p.add_argument('--zstd-library',type=Path,help='Lossless compression for large graphics replies')
@@ -29,8 +31,13 @@ if args.zstd_library:
     codec=Zstandard(args.zstd_library.resolve())
 if args.native_viewer_library:
     from native_frame_presenter import NativePresenter
+    if args.window_icon:
+        # Give the Xcode host its own taskbar group, separate from other Python windows.
+        set_app_id=c.WinDLL('shell32').SetCurrentProcessExplicitAppUserModelID
+        set_app_id.argtypes=[c.c_wchar_p];set_app_id.restype=c.c_long
+        if set_app_id('Lumenwing.Xcode')<0:raise RuntimeError('Failed to set Xcode taskbar identity')
     presenter=NativePresenter(args.native_viewer_library,args.presentation_log,timing_base=args.timing_descriptor_base,
-        input_descriptor=args.input_stream_descriptor,input_log=args.input_log,snapshot_dir=args.snapshot_directory,gpu_library=native if args.gpu_presentation else None)
+        input_descriptor=args.input_stream_descriptor,input_log=args.input_log,snapshot_dir=args.snapshot_directory,gpu_library=native if args.gpu_presentation else None,dark=args.dark_window_chrome,window_icon=args.window_icon)
 dispatcher=None
 if args.native_dispatch_library:
     from native_metal_dispatch import NativeDispatch

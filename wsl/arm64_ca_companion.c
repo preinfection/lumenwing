@@ -111,6 +111,9 @@ int main(void){
  if(!d_cls("CALayerHost"))return 127;
  D0(d_cls("CATransaction"),"begin");DB(d_cls("CATransaction"),"setDisableActions:",1);
  void*display=D0(d_cls("CALayer"),"layer");DR(display,"setBounds:",bounds);DP(display,"setPosition:",((DPoint){WIDTH/2.0,HEIGHT/2.0}));
+ { /* the desktop behind every window: a plain grey (DISPLAY_BACKGROUND), as an empty macOS desktop has a colour, not an Apple picture */
+  void*d_cg=dlopen_("/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",1);void*(*d_rgb)(double,double,double,double)=d_cg?need(d_cg,"CGColorCreateSRGB"):0;
+  if(!d_rgb)return 127;D1(display,"setBackgroundColor:",d_rgb(DISPLAY_BACKGROUND,DISPLAY_BACKGROUND,DISPLAY_BACKGROUND,1.0));}
  void*display_context=D0(d_cls("CAContext"),"localContext");if(!display_context)return 127;D1(display_context,"setLayer:",display);
  D0(d_cls("CATransaction"),"commit");D0(d_cls("CATransaction"),"flush");
  void*display_native=D0(display_context,"renderContext");if(!display_native)return 127;
@@ -175,6 +178,9 @@ int main(void){
        int k;FIND_CONTEXT(e[i*5],k);
        void*host=D0(d_cls("CALayerHost"),"layer");DU(host,"setContextId:",ctxid(nctx[k]));
        DR(host,"setBounds:",((Rect){0,0,(double)e[i*5+3],(double)e[i*5+4]}));
+#if DISPLAY_ATLAS
+       DB(host,"setMasksToBounds:",1);
+#endif
        DP(host,"setAnchorPoint:",((DPoint){0,0}));
        DP(host,"setPosition:",((DPoint){(double)(int)e[i*5+1],(double)HEIGHT-(double)(int)e[i*5+2]-(double)e[i*5+4]}));
        D1(display,"addSublayer:",host);
