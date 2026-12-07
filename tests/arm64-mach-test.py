@@ -1244,14 +1244,39 @@ int main(void){
         self.assertEqual(result['exitCode'],42)
         self.assertIn(327,[t['number'] for t in result['machTraps']]) # It really reached the trap.
     def test_undefined_kernel_rpc_blocks_instead_of_replying(self):
-        with self.assertRaisesRegex(runtime.ExecutionBlocked,r'Kernel RPC 3405 to a task port is not implemented for task_info flavor 17; no reply was synthesized') as caught:
+        with self.assertRaisesRegex(runtime.ExecutionBlocked,r'Kernel RPC 3405 to a task port is not implemented for task_info flavor 99; no reply was synthesized') as caught:
             self.native_guest(r'''
 int main(void){
     int(*info)(unsigned,int,void*,unsigned*)=(void*)N_task_info;
     unsigned task=*(unsigned*)N_mach_task_self_,count=8;long data[8];
-    return info(task,17,data,&count);
+    return info(task,99,data,&count);
 }''',['_task_info','_mach_task_self_'])
         self.assertEqual(caught.exception.result['status'],'blocked')
+    def test_sysctlbyname_keeps_this_processs_system_version_compat(self):
+        # Real libSystem sysctlbyname traps straight to Darwin syscall 274: set the flag, read it back, and the bare length query.
+        result=self.native_guest(r'''
+int main(void){
+    int(*by_name)(const char*,void*,unsigned long*,void*,unsigned long)=(void*)N_sysctlbyname;
+    const char*name="kern.system_version_compat";int one=1,value=0;unsigned long length=sizeof value;
+    if(by_name(name,0,0,&one,4))return 1;
+    if(by_name(name,&value,&length,0,0)||value!=1||length!=4)return 2;
+    length=0;
+    if(by_name(name,0,&length,0,0)||length!=4)return 3;
+    return by_name(name,0,0,&one,2)==-1?42:4; /* EINVAL for a value that is not an int */
+}''',['_sysctlbyname'])
+        self.assertEqual(result['exitCode'],42)
+    def test_task_dyld_info_reports_no_registered_image_infos(self):
+        # As xnu does for a task whose dyld has registered no dyld_all_image_infos: success, address 0, size 0, format 0.
+        result=self.native_guest(r'''
+int main(void){
+    int(*info)(unsigned,int,void*,unsigned*)=(void*)N_task_info;
+    unsigned task=*(unsigned*)N_mach_task_self_,count=5;struct{unsigned long address,size;int format;}data={1,1,1};
+    if(info(task,17,&data,&count)!=0||count!=5)return 1;
+    if(data.address||data.size||data.format)return 2;
+    count=4;
+    return info(task,17,&data,&count)==4?42:3; /* KERN_INVALID_ARGUMENT for a short buffer */
+}''',['_task_info','_mach_task_self_'])
+        self.assertEqual(result['exitCode'],42)
     def test_mach_vm_map_honours_alignment_and_protection(self):
         with self.assertRaisesRegex(runtime.ExecutionBlocked,'WRITE_PROT') as caught:
             self.run_guest('''stp x29,x30,[sp,#-32]!

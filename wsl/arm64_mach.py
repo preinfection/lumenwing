@@ -309,6 +309,7 @@ class MachVM:
     # Identity, signals, memory, kernel queries, and the read-only file calls handled by file_call.
     BSD_SYSCALLS=frozenset((93,407,230,417,117,53,184,78,430,431,12,37,147,60,284,268,269,270,216,322,165,501,502,522,523,41,195,3,5,6,10,20,24,25,33,34,35,39,43,46,47,48,54,58,73,74,75,92,97,116,128,136,137,153,169,170,194,197,199,202,220,221,228,229,234,235,236,237,238,239,240,241,242,245,249,266,277,282,283,286,292,327,336,338,339,340,341,342,343,344,345,346,366,381,396,398,399,406,414,441,442,443,444,461,462,463,464,465,466,467,468,470,472,475,483,484,485,486,487,500,494,517,524,15,95,124,131,138,139,154,201,408,415,142,16,123,218,42))
     BSD_SYSCALLS=BSD_SYSCALLS|{545,57,474,267,479,89,90,488,440,446,451,96,65,405,409,323,520,100,310} # 100 getpriority, 310 getsid: real swift-frontend (2026-12-05)
+    BSD_SYSCALLS=BSD_SYSCALLS|{274} # sysctlbyname: the iOS runtime's real notifyd (2026-12-07)
     # XNU publishes this test control only in development or debug builds.
     SYSCTL_ABSENT = SYSCTL_ABSENT | {'kern.memorystatus_vm_pressure_send'}
     # This stand-in has no AMFI kernel policy or developer-mode state.
@@ -660,7 +661,20 @@ class MachVM:
             table['kern.iossupportversion']=((1,0x10001),release.encode('ascii')+b'\0')
         if self.os_build:table['kern.osversion']=((1,65),self.os_build.encode('ascii')+b'\0') # CTL_KERN, KERN_OSVERSION.
         return table
+    # kern.system_version_compat: a per-process int any process may read or set for itself (CTLFLAG_RW|CTLFLAG_ANYBODY, OID_AUTO in xnu, so
+    # its number is the kernel's to choose; this one is in the automatic range). Measured asker: the iOS 27.2 runtime's real notifyd, through
+    # the Mac libSystem, sets it to 1 at start (2026-12-07). Kept and answered; what xnu does with it, reading SystemVersionCompat.plist in
+    # place of SystemVersion.plist, is not done here.
+    SYSTEM_VERSION_COMPAT_OID=(1,0x1f0)
     def sysctl(self,mib,old,length_pointer,new,new_length):
+        if tuple(mib)==self.SYSTEM_VERSION_COMPAT_OID:
+            error=0
+            if old or length_pointer:
+                error=self.sysctl_copy(mib,struct.pack('<i',self.__dict__.get('system_version_compat',0)),old,length_pointer)
+            if not error and new:
+                if new_length!=4:return 22
+                self.system_version_compat=struct.unpack('<i',bytes(self.read(new,4)))[0]
+            return error
         if mib==(1,14,0) and (new or new_length):return 1
         if mib in tuple((6,0x10100+i) for i in range(5)) and (new or new_length):return 1
         if mib in ((1,0x10068),(1,0x10069)) and (new or new_length):return 1 # CTLFLAG_RD: EPERM
@@ -732,7 +746,7 @@ class MachVM:
         if mib==(0,3): # Name to OID, the first half of sysctlbyname.
             name=bytes(self.read(new,new_length)).split(b'\0',1)[0].decode('utf8','replace')
             if name in self.SYSCTL_ABSENT:return 2 # ENOENT: reviewed names this kernel really lacks. Others block below.
-            entry=self.sysctl_named().get(name)
+            entry=(self.SYSTEM_VERSION_COMPAT_OID,None) if name=='kern.system_version_compat' else self.sysctl_named().get(name)
             if entry is None and name.startswith('hw.perflevel'):
                 group,separator,field=name[len('hw.perflevel'):].partition('.')
                 if separator and group.isdigit() and int(group)>0 and field in ('physicalcpu','physicalcpu_max','logicalcpu','logicalcpu_max'):return 2
@@ -1248,6 +1262,15 @@ class MachVM:
             else:
                 mib=struct.unpack(f'<{count}i',bytes(self.read(pointer,count*4)));event.update(mib=list(mib))
                 error=self.sysctl(mib,old,length_pointer,new,new_length)
+            event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
+        if number==274: # sysctlbyname(name,namelen,old,oldlenp,new,newlen): xnu's one-call form of name-to-OID (sysctl 0.3) then sysctl
+            pointer,count,old,length_pointer,new,new_length=args[0],args[1]&0xffffffff,args[2],args[3],args[4],args[5]
+            if not 1<=count<=256:error=22
+            else:
+                name=bytes(self.read(pointer,count)).split(b'\0',1)[0].decode('utf8','replace');event.update(name=name)
+                oid=self.SYSTEM_VERSION_COMPAT_OID if name=='kern.system_version_compat' else (self.sysctl_named().get(name) or (None,))[0]
+                if oid is None:raise ValueError(f'sysctlbyname {name!r} is not implemented; no value was synthesized')
+                error=self.sysctl(tuple(oid),old,length_pointer,new,new_length)
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
         if number==366: # bsdthread_register(thread_start,wqthread,pthread_size,data,data_size,dispatch_offset)
             if self.thread_registration is not None:
@@ -2889,9 +2912,14 @@ class MachVM:
             if len(body)!=16:raise ValueError('Malformed task_info request')
             flavor,count=struct.unpack_from('<ii',body,8)
             if flavor==17:
-                # TASK_DYLD_INFO: this loader has not published a native
-                # dyld_all_image_infos block. Do not invent a guest pointer.
-                return False,ndr+struct.pack('<i',4 if count<5 else 46)
+                # TASK_DYLD_INFO {all_image_info_addr, all_image_info_size, all_image_info_format}: five words. This loader publishes no
+                # dyld_all_image_infos block, so the task has none registered, and xnu answers that with success and zeros (the task's
+                # fields start at 0 until dyld sets them). Not an invented pointer. Was KERN_NOT_SUPPORTED, which real JavaScriptCore turns
+                # into a crash: libpas _pas_scavenger_notify_eligibility_if_needed (0x1a0414b2c) asks for this, crashes with 0x47 when
+                # the call fails, and with address 0 leaves the scavenger off until dyld is ready. Measured 2026-12-07: opening a
+                # project made +[WebView initialize] -> JSC::initialize, and Xcode crashed there.
+                if count<5:return False,ndr+struct.pack('<i',4)
+                return False,ndr+struct.pack('<iI',0,5)+bytes(20)
             if flavor==15: # TASK_AUDIT_TOKEN: auid, euid, egid, ruid, rgid, pid, asid, pidversion.
                 if count<8:return False,ndr+struct.pack('<i',4)
                 # A live process's pid version is nonzero (libxpc asserts it); this is the PID's first generation.

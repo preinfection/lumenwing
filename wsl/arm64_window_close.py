@@ -22,8 +22,23 @@ APPKIT = '/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit'
 SELECTORS = ('nextEventMatchingMask:untilDate:inMode:dequeue:', '_nextEventMatchingEventMask:untilDate:inMode:dequeue:', 'windowWithWindowNumber:', 'modalWindow', 'stopModal', 'styleMask',
              'performClose:', 'close', 'stringWithUTF8String:', 'fileURLWithPath:', 'sharedDocumentController',
              'openDocumentWithContentsOfURL:display:completionHandler:', 'description', 'makeDocumentWithContentsOfURL:ofType:error:', 'addDocument:',
-             'makeWindowControllers', 'showWindows', 'windowNumber', 'className', 'UTF8String', 'title', 'isVisible', '_handleAEReopen:')
-CLASSES = ('NSString', 'NSURL', 'NSDocumentController')
+             'makeWindowControllers', 'showWindows', 'windowNumber', 'className', 'UTF8String', 'title', 'isVisible', '_handleAEReopen:', 'alloc', 'initWithContentsOfURL:ofType:error:',
+             'filePathForPathString:', 'retain')
+CLASSES = ('NSString', 'NSURL', 'NSDocumentController', 'IDEWorkspaceDocument', 'DVTFilePath')
+# Xcode types a file by asking LaunchServices for its URL's content type, and there is no LaunchServices database here (nothing serves
+# com.apple.lsd.mapdb), so a workspace never opened. Measured 2026-12-07 with branch probes: -[IDEWorkspaceDocument readFromURL:ofType:error:]
+# -> +[IDEContainer _retainedContainerAtFilePath:...] -> +[IDEContainerCore retainedContainerCoreAtFilePath:ofType:nil error:] ->
+# -[DVTFilePath fileDataTypeFromFileContent] -> +[DVTFileDataType _launchServicesUTIForFileAtPath:consideringFileContent:YES]
+# (DVTFoundation 0xb1784): getResourceValue:forKey: answered NO, the content guess gave a plain folder type, which has no container
+# extension, so the container core was nil. Every way through that method reaches LAUNCH_SERVICES_ANSWER with LaunchServices'
+# answer in x2 (nil when it had none) and the path (a DVTFilePath, one object per path) in x19. For a path being opened here, a nil
+# answer becomes the type Xcode's own Info.plist declares for the extension: what a LaunchServices database built from it would say.
+DVT_FOUNDATION = 'DVTFoundation.framework/Versions/A/DVTFoundation'
+LAUNCH_SERVICES_ANSWER = 0xb199c  # bl _convertFromLaunchServicesDynamicUTIIfNeeded:, after mov x0, x22; mov x2, x21
+LAUNCH_SERVICES_ANSWER_CODE = bytes.fromhex('e00316aa' 'e20315aa' '193b0c94')  # the 12 bytes from LAUNCH_SERVICES_ANSWER - 8
+# A declared type's document class, made directly: with no LaunchServices database the type is not a known UTType, so the document
+# controller's own makeDocumentWithContentsOfURL:ofType:error: answered nil with no error for a workspace (measured 2026-12-07).
+DOCUMENT_CLASSES = {'com.apple.dt.document.workspace': 'IDEWorkspaceDocument'}
 # The document-open completion block's code: a libobjc function that is a bare `ret` and that nothing calls (garbage collection is gone),
 # so a hook there sees exactly the block's calls: (block, document, wasAlreadyOpen, error).
 OPEN_DONE = '_objc_start_collector_thread'
@@ -212,9 +227,17 @@ def start(kernel, bridge, found, where, log):
             Invocation(send, label='open-typed: url', begin=message(lambda: found['class:NSURL'] if state.get('string') else 0, 'fileURLWithPath:', lambda: state['string']),
                        complete=keep('url')),
             Invocation(send, label='open-typed: controller', begin=message(lambda: found['class:NSDocumentController'], 'sharedDocumentController'), complete=keep('controller')),
+        ] + declared_type_calls(kernel, bridge, found, message, keep, state, log) + ([
+            Invocation(send, label='open-typed: alloc ' + DOCUMENT_CLASSES[declared],
+                       begin=message(lambda: found['class:' + DOCUMENT_CLASSES[declared]] if state.get('url') else 0, 'alloc'), complete=keep('allocated')),
+            Invocation(send, label='open-typed: initWithContentsOfURL:ofType:error:',
+                       begin=message(lambda: state.get('allocated', 0), 'initWithContentsOfURL:ofType:error:',
+                                     lambda: state['url'], lambda: state['kind'], lambda: error_slot), complete=keep('document')),
+        ] if found.get('class:' + DOCUMENT_CLASSES.get(declared, '')) else [
             Invocation(send, label='open-typed: makeDocumentWithContentsOfURL:ofType:error:',
                        begin=message(lambda: state['controller'] if state.get('url') else 0, 'makeDocumentWithContentsOfURL:ofType:error:',
                                      lambda: state['url'], lambda: state['kind'], lambda: error_slot), complete=keep('document')),
+        ]) + [
             Invocation(send, label='open-typed: addDocument:', begin=message(lambda: state['controller'] if document() else 0, 'addDocument:', document)),
             Invocation(send, label='open-typed: makeWindowControllers', begin=message(document, 'makeWindowControllers')),
             Invocation(send, label='open-typed: showWindows', begin=message(document, 'showWindows')),
@@ -281,7 +304,7 @@ def start(kernel, bridge, found, where, log):
             kernel.document_open_retry_typed = (number, time.time() + 5)  # again once the modal session is over (arm64_window_input)
             return
         if typed:
-            log(action='typed document open', path=number[1], type=declared, document=hex(state.get('document', 0)), cls=text('class_c'), error=text('error_c'))
+            log(action='typed document open', path=number[1], type=declared, allocated=hex(state.get('allocated', 0)), document=hex(state.get('document', 0)), cls=text('class_c'), error=text('error_c'))
             return
         if inspecting:
             log(action='window inspected' if number[1:] and number[1] else 'modal window', asked=number[1] if number[1:] else 0, ns_window=hex(state.get('modal', 0)), window=state.get('number'), visible=bool(state.get('visible', 0) & 0xff),
@@ -301,6 +324,44 @@ def start(kernel, bridge, found, where, log):
         trace_failures(kernel, bridge, log, seconds=20)
     kernel.window_close_running = True
     bridge.callbacks.schedule(Sequence(calls, complete=complete), where)
+
+
+def declared_type_calls(kernel, bridge, found, message, keep, state, log):
+    """Calls that make LaunchServices' missing answer for the path being opened (state['string']) the declared type state['kind'] (see
+    LAUNCH_SERVICES_ANSWER). Nothing, with a log line, if this Xcode's DVTFoundation is not the build that was read."""
+    from arm64_callbacks import Invocation
+    from unicorn import UC_HOOK_CODE, arm64_const as regs
+    loader = getattr(bridge, 'loader', None)
+    image = next((i for i in getattr(loader, 'images', ()) if str(getattr(i, 'path', '')).endswith(DVT_FOUNDATION)), None)
+    if image is None or not found.get('class:DVTFilePath'):
+        log(action='declared type unavailable', image=image is not None)
+        return []
+    at = LAUNCH_SERVICES_ANSWER + image.slide
+    if bytes(bridge.read(at - 8, len(LAUNCH_SERVICES_ANSWER_CODE))) != LAUNCH_SERVICES_ANSWER_CODE:
+        log(action='declared type unavailable', reason='DVTFoundation differs from the build read', at=hex(at))
+        return []
+    answers = kernel.__dict__.setdefault('launch_services_answers', {})
+    uc = kernel.machine
+
+    def answer(machine, address, size, user):
+        declared = answers.get(machine.reg_read(regs.UC_ARM64_REG_X19))
+        if declared and not machine.reg_read(regs.UC_ARM64_REG_X2):
+            machine.reg_write(regs.UC_ARM64_REG_X2, declared)
+
+    def record():
+        if state.get('file_path') and state.get('kind'):
+            answers[state['file_path']] = state['kind']  # kept alive by the retains below: the path and type live on in Xcode
+            if kernel.__dict__.get('launch_services_answer_hook') is None:
+                kernel.launch_services_answer_hook = uc.hook_add(UC_HOOK_CODE, answer, begin=at, end=at)
+                uc.ctl_flush_tb()  # A hook misses code already translated.
+            log(action='declared type recorded', path=hex(state['file_path']), type=hex(state['kind']))
+    send = found['send']
+    return [
+        Invocation(send, label='declared-type: filePathForPathString:', begin=message(lambda: found['class:DVTFilePath'] if state.get('string') else 0,
+                                                                                     'filePathForPathString:', lambda: state['string']), complete=keep('file_path')),
+        Invocation(send, label='declared-type: retain path', begin=message(lambda: state.get('file_path', 0), 'retain')),
+        Invocation(send, label='declared-type: retain type', begin=message(lambda: state.get('kind', 0), 'retain'), complete=record),
+    ]
 
 
 def trace_failures(kernel, bridge, log, seconds):

@@ -21,6 +21,7 @@ param(
     [string]$ProjectFolder,  # a folder holding one .xcodeproj (Windows path); implies -Project
     [switch]$AcceptXcodeLicense,  # you accept Apple's Xcode licence: recorded as Xcode's Agree would, read from your Xcode (Agree itself needs an admin prompt Lumenwing does not offer yet)
     [switch]$GpuPresent,  # experimental swapchain presentation; 2026-12-06 its DLL pair answered "Device was not opened for GPU presentation"
+    [switch]$SystemServices,  # run the real lsd (file types: a project's workspace) and the iOS runtime's real notifyd (power-source notifications the Previews canvas asks for) as child processes, as tools/simulator/run.py does
     [ValidateRange(5,600)][int]$Minutes=60,
     [string]$BinDir='C:\Users\ekfb2\Documents\Codex\2026-11-27\files-mentioned-by-the-user-xcode\work'
 )
@@ -128,6 +129,11 @@ if(-not $FirstWindowOnly){$wslArgs+='LUMENWING_DISPLAY_COMPOSITE=1'
     # No full display draw for a transaction to a window the layout does not show (each cost ~95 ms; clicks showed 14 s late).
     $wslArgs+='LUMENWING_CA_SKIP_HIDDEN=1'}
 if($separateWindows){$wslArgs+='LUMENWING_NATIVE_WINDOWS=1'}
+if($SystemServices){
+    # Measured 2026-12-07: with neither, a project's workspace had no file type (nothing served com.apple.lsd.mapdb) and the project
+    # window's Previews canvas crashed on a nil IOPSNotificationCreateRunLoopSource (com.apple.system.notification_center absent).
+    $wslArgs+='LUMENWING_LAUNCH_SERVICES=com.apple.lsd.mapdb,com.apple.lsd.modifydb,com.apple.system.notification_center'
+    $wslArgs+='LUMENWING_RUNTIME_DAEMONS=/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot'}
 if($Project -or $ProjectFolder){
     $folder=$(if($ProjectFolder){(Resolve-Path -LiteralPath $ProjectFolder).Path}else{Join-Path $repo 'tools/cli/fixtures/Hello'})
     if(-not (Get-ChildItem -LiteralPath $folder -Filter *.xcodeproj -Directory)){throw "No .xcodeproj in $folder"}
