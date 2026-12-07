@@ -46,6 +46,10 @@ if os.environ.get("LUMENWING_SCROLL_IMMEDIATE") == "1":
     env["LUMENWING_GUEST_ARGS"] = env.get("LUMENWING_GUEST_ARGS", "") + " -NSScrollAnimationEnabled NO"
 if os.environ.get("LUMENWING_XCODE_ARGS"):
     env["LUMENWING_GUEST_ARGS"] = (env.get("LUMENWING_GUEST_ARGS", "") + " " + os.environ["LUMENWING_XCODE_ARGS"]).strip()
+# Open..., Save and Clone's folder choice draw their panel in Xcode itself: the out-of-process panel service does not exist here, and
+# Open... left the user with no window (2026-12-07). Same setting as tools/project/README.md; a run may still override it.
+if "NSUseRemoteSavePanel" not in env.get("LUMENWING_GUEST_ARGS", ""):
+    env["LUMENWING_GUEST_ARGS"] = (env.get("LUMENWING_GUEST_ARGS", "") + " -NSUseRemoteSavePanel NO").strip()
 command = [sys.executable, "-u", os.environ.get("LUMENWING_SOURCE_PROFILE_SCRIPT", str(repo / "wsl/arm64-experiment.py")),
            "/root/macrun-apps/Xcode27_2/Xcode.app/Contents/MacOS/Xcode", "--native-runtime",
            "--host-bridge", "--unsigned-pac", "--memory-mb", "4096", "--wall-seconds", str(seconds),
@@ -89,6 +93,35 @@ if appearance in ("Dark", "Light"):
     # This kernel has no cfprefsd: without it CFPreferences only has the argument domain. Apple's own switch makes it read the plist files
     # directly (used for Xcode since r99, 2026-11-19, for Reduce Transparency), so the global AppleInterfaceStyle above is seen.
     env["LUMENWING_GUEST_ENV"] = (env.get("LUMENWING_GUEST_ENV", "") + " __CFPREFERENCES_AVOID_DAEMON=1").strip()
+# LUMENWING_XCODE_PROJECT=<folder holding one .xcodeproj>: a copy goes into this run's home at /var/root/dev/<folder name> (the writable place
+# tools/cli/run_tool.py builds in; /Users is read-only), and once Xcode shows its first window, Xcode's own document controller is asked to
+# open it (arm64_window_close.request_open), as Open... would: Xcode then shows its main (workspace) window, with no Open panel needed.
+# A launch argument does not do it: AppKit does not open files named in argv (a Mac sends an 'odoc' Apple Event; measured 2026-12-07).
+if os.environ.get("LUMENWING_XCODE_PROJECT"):
+    import shutil
+    source = Path(os.environ["LUMENWING_XCODE_PROJECT"])
+    projects = sorted(source.glob("*.xcodeproj"))
+    if len(projects) != 1:raise SystemExit(f"LUMENWING_XCODE_PROJECT: {source} must hold exactly one .xcodeproj, found {len(projects)}")
+    home = run / "home"
+    for name in ("tmp", "var"):
+        (home / "private" / name).mkdir(parents=True, exist_ok=True)
+        if not (home / name).is_symlink():
+            (home / name).symlink_to("private/" + name)
+    env["LUMENWING_WRITABLE_ROOT_SHARED"] = "1"
+    copy = home / "private" / "var" / "root" / "dev" / source.name
+    shutil.copytree(source, copy, symlinks=True)
+    # Opened as a workspace: Xcode shows a project in a workspace document (IDEWorkspaceDocument owns the main window), and asked for
+    # the bare project (com.apple.xcode.project, Xcode3ProjectDocument) it answered "Could not open" (measured 2026-12-07). A folder with
+    # no .xcworkspace gets the one Xcode itself would write, in this run's copy only.
+    workspaces = sorted(copy.glob("*.xcworkspace"))
+    if not workspaces:
+        workspace = copy / (projects[0].stem + ".xcworkspace")
+        workspace.mkdir()
+        (workspace / "contents.xcworkspacedata").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n<Workspace\n   version = "1.0">\n'
+            f'   <FileRef\n      location = "group:{projects[0].name}">\n   </FileRef>\n</Workspace>\n')
+        workspaces = [workspace]
+    env["LUMENWING_OPEN_DOCUMENT"] = f"/var/root/dev/{source.name}/{workspaces[0].name}"
 # /var/db/xcode_select_link -> this Xcode's Developer folder, as `sudo xcode-select -s` leaves it on a Mac: Xcode would otherwise ask
 # (through its xcode-select XPC service, an administrator prompt) to make itself the active developer folder.
 select_db = run / "system-root" / "private" / "var" / "db"

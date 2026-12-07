@@ -501,7 +501,28 @@ class WindowServer:
         os.replace(temporary,path)
     def apply_transaction_operation(self,name,fields):
         try:return self._apply_transaction_operation(name,fields)
-        finally:self.publish_layout() # origin, shape, level and order all change through transactions
+        finally:
+            self.place_relative_windows()
+            self.publish_layout() # origin, shape, level and order all change through transactions
+    def place_relative_windows(self):
+        """SetWindowOriginRelativeToWindow {window, relative, x, y}: the `relative` window sits at `window`'s origin plus (x, y), and moves
+        with it. INFERRED from geometry, measured 2026-12-07 on the SwiftUI menu under Xcode's New Project button: window 8 (152x141, the
+        menu's content rect, placed just under the button by its own move) sent {8, 9, -75, -75}, and window 9 (302x291, ordered, the menu
+        as drawn) is window 8's size plus 75 points on every side, with its event shape starting at (75, 75). Window 9 gets no move of
+        its own, so without this it had no origin, stayed out of the layout, and the menu never showed."""
+        # Links chain (measured: Welcome 1 places the menu's content window 8 at +(285, 286), and 8 places the drawn menu 9 at -75), so
+        # repeat until nothing moves; a cycle stops after one pass per window.
+        for _ in range(len(self.windows)):
+            moved=False
+            for ident,window in self.windows.items():
+                link=(window.get('state') or {}).get('SetWindowOriginRelativeToWindow')
+                if not link or window.get('origin') is None or link['relative'] not in self.windows:continue
+                placed=(window['origin'][0]+link['x'],window['origin'][1]+link['y'])
+                other=self.windows[link['relative']]
+                if other.get('origin')!=placed:
+                    other['origin']=placed;moved=True
+                    self.kernel.record(dict(kind='window',action='placed relative to window',id=link['relative'],to=ident,origin=placed))
+            if not moved:break
     def _apply_transaction_operation(self,name,fields):
         if name=='SetMenuBars':
             # Kept as sent, one per commit, and not drawn: a menu bar is the server's to draw, so these bytes are not pixels yet. Their layout is not read.

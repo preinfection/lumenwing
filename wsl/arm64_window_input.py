@@ -275,6 +275,18 @@ def _deliver_paths(kernel, folder, names):
         event = MOUSE_TYPES.get(click.get('event'))
         key = KEY_TYPES.get(click.get('event'))
         wheel = click.get('event') == 'scroll-wheel'
+        if click.get('event') == 'inspect-modal':  # Diagnostic: log which window AppKit runs modally (arm64_window_close).
+            import arm64_window_close
+            arm64_window_close.request_inspect(kernel, int(click.get('window') or 0) if click.get('which') == 'window' else 0)
+            continue
+        if click.get('event') == 'open-document':  # Open a guest path through Xcode's document controller, as Open... would.
+            import arm64_window_close
+            if click.get('typed'):  # straight to the declared-type open (arm64_window_close 'open-typed')
+                kernel.__dict__.setdefault('window_close_requests', []).append(('open-typed', str(click['path']), str(click.get('type') or '')))
+            else:
+                arm64_window_close.request_open(kernel, str(click['path']))
+            log_input(kernel, folder, action='document open requested', path=str(click['path']))
+            continue
         close = click.get('event') == 'close-window'  # A viewer's close box: arm64_window_close asks AppKit to close the window.
         if event is None and key is None and not wheel and not close:
             raise ValueError(f'Viewer input has an unknown event: {click}')
@@ -361,7 +373,43 @@ def _poll_input_legacy(kernel):
 def poll_input(kernel):
     """Deliver any clicks waiting in LUMENWING_INPUT_DIR, oldest first. Returns how many were delivered."""
     delivered = _poll_input_legacy(kernel) if not is_inotify_available() else poll_input_fast(kernel, _deliver_paths, _handle_requests_fast)
+    document = os.environ.get('LUMENWING_OPEN_DOCUMENT')
+    if document and not kernel.__dict__.get('document_open_requested'):
+        # Once Xcode has a window on screen (its launch is done): ask its document controller to open the project (capture-profiled-source.py).
+        server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
+        if server is not None and any(window.get('ordered') for window in server.windows.values()):
+            import arm64_window_close
+            kernel.document_open_requested = True
+            arm64_window_close.request_open(kernel, document)
+    retry = kernel.__dict__.get('document_open_retry')
+    if retry and time.time() >= retry[1]:
+        import arm64_window_close
+        kernel.document_open_retry = None
+        arm64_window_close.request_open(kernel, retry[0])
+    retry = kernel.__dict__.get('document_open_retry_typed')
+    if retry and time.time() >= retry[1]:
+        kernel.document_open_retry_typed = None
+        kernel.__dict__.setdefault('window_close_requests', []).append(retry[0])
     if kernel.__dict__.get('window_close_requests'):
         import arm64_window_close
         arm64_window_close.poll(kernel, lambda **fields: log_input(kernel, os.environ['LUMENWING_INPUT_DIR'], **fields))
+        wake_event_loop(kernel)
     return delivered
+
+
+def wake_event_loop(kernel):
+    """An idle AppKit sits inside -nextEventMatchingMask:, and arm64_window_close runs its requests only on that method's next entry: a
+    pointer move over an ordered window (where the pointer already is, so nothing changes under it) makes AppKit return and call it
+    again. At most once a second while requests wait (a queued open stayed unrun on an idle Xcode, measured 2026-12-07)."""
+    if kernel.__dict__.get('window_close_running') or time.time() < kernel.__dict__.get('wake_due', 0):
+        return
+    kernel.wake_due = time.time() + 1
+    server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
+    if server is None:
+        return
+    for ident, window in server.windows.items():
+        if window.get('ordered') and window.get('origin') is not None:
+            owner = next((name for name, connection in server.connections.items() if window['endpoint'] in connection['endpoints']), None)
+            if owner is not None:
+                server.post_mouse_event(owner, MOUSE_TYPES['mouse-moved'], 0, 0, ident, click_state=0)
+                return

@@ -22,14 +22,15 @@ class PixelProof(c.Structure):
     _fields_=[('hash',c.c_ubyte*32),('nonzero',c.c_uint64),('alpha_nonzero',c.c_uint64)]
 
 class WindowTile(c.Structure):
-    _fields_=[('window',c.c_uint32),('x',c.c_int),('y',c.c_int),('width',c.c_int),('height',c.c_int)]
+    _fields_=[('window',c.c_uint32),('x',c.c_int),('y',c.c_int),('width',c.c_int),('height',c.c_int),
+              ('screen_x',c.c_int),('screen_y',c.c_int),('level',c.c_int)]
 
 
 def load(path):
     native=c.CDLL(str(Path(path).resolve()))
     native.macrun_viewer_abi.restype=c.c_int;native.macrun_viewer_abi.argtypes=[]
     abi=native.macrun_viewer_abi()
-    if abi not in (1,2,3,4,5,6,7,8):raise ValueError('Native Windows viewer ABI is unsupported')
+    if abi not in (1,2,3,4,5,6,7,8,9):raise ValueError('Native Windows viewer ABI is unsupported')
     native.abi=abi
     def fn(name,result,*args):
         value=getattr(native,'macrun_viewer_'+name);value.restype=result;value.argtypes=args;return value

@@ -250,7 +250,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
             if atlas:
                 # The layout can arrive before a window's first CA transaction.
                 metadata['window_tiles'] = [
-                    {key: row[key] for key in ('window', 'x', 'y', 'width', 'height')}
+                    {key: row.get(key, 0) for key in ('window', 'x', 'y', 'width', 'height', 'screen_x', 'screen_y', 'level')}
                     for row in atlas_tiles if row['context'] in applied_contexts
                 ]
             return metadata

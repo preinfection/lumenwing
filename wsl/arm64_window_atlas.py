@@ -22,6 +22,8 @@ def pack_windows(windows, width, height):
             shelves.append(shelf)
             x = 0
         shelf[2] += w
+        # screen_x/screen_y/level: where Xcode put the window and its level, so the viewer can pin a menu or popover to its window.
         rows.append(dict(window=window['window'], context=window['context'],
-                         x=x, y=y, width=w, height=h))
+                         x=x, y=y, width=w, height=h, screen_x=int(window.get('x', 0)), screen_y=int(window.get('y', 0)),
+                         level=int(window.get('level', 0))))
     return list(reversed(rows))

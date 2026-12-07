@@ -268,6 +268,22 @@ class Handlers(unittest.TestCase):
         self.assertTrue(self.server.transaction_ports[(endpoint, 9)]['signalled'])
         self.assertEqual(self.server.ca_transactions, {})
 
+    def test_a_window_placed_relative_to_another_follows_it(self):
+        # Xcode's New Project menu (2026-12-07): window 8 is moved under the button; window 9, the drawn menu, only gets
+        # SetWindowOriginRelativeToWindow {8, 9, -75, -75}, and must sit 75 points up and left of window 8, moving with it.
+        for ident in (8, 9):
+            self.server.windows[ident] = dict(id=ident, ordered=False)
+        self.server.windows[8]['origin'] = (685, 346)
+        self.server.apply_transaction_operation('SetWindowOriginRelativeToWindow', dict(window=8, relative=9, x=-75, y=-75, option=0))
+        self.assertEqual(self.server.windows[9]['origin'], (610, 271))
+        self.server.DISPLAY_CHANGED_SEED = 7
+        self.server.apply_transaction_operation('MoveWindowOnMatchingDisplayChangedSeed', dict(window=8, seed=7, x=100, y=200))
+        self.assertEqual(self.server.windows[9]['origin'], (25, 125))
+        # The chain from the Welcome window: 1 places 8 at +(285, 286), and 9 follows 8.
+        self.server.windows[1] = dict(id=1, ordered=True, origin=(400, 60))
+        self.server.apply_transaction_operation('SetWindowOriginRelativeToWindow', dict(window=1, relative=8, x=285, y=286, option=0))
+        self.assertEqual((self.server.windows[8]['origin'], self.server.windows[9]['origin']), ((685, 346), (610, 271)))
+
     def test_set_window_warp_reads_its_mesh_size_from_a_real_dropped_stream(self):
         """Transaction 15 of xcode-wintest3-1207, read at sls_transaction_commit_ca entry: SetWindowWarp 0x11 is window, columns, rows (0x18273d404)."""
         from arm64_skylight_transaction import decode

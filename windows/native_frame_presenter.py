@@ -45,8 +45,8 @@ class NativePresenter:
         self.identity=identity;self.last_raw=sequence
         tiled='window_tiles' in metadata
         if self.tiled is not None and self.tiled!=tiled:raise ValueError('Native window presentation mode changed')
-        if tiled and (self.native.abi<8 or self.gpu_enabled):
-            raise ValueError('Separate native windows require a CPU-copy viewer with ABI 8')
+        if tiled and (self.native.abi<9 or self.gpu_enabled):
+            raise ValueError('Separate native windows require a CPU-copy viewer with ABI 9')
         self.tiled=tiled
         row=metadata['stride']
         if self.native.abi>=4:

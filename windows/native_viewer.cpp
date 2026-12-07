@@ -28,17 +28,21 @@ struct Snapshot { Receipt receipt;uint64_t captured,bytes;int width,height; };
 struct Input { uint64_t sequence; uint32_t type,vk,scan,flags; double x,y; int32_t lines,clicks; wchar_t text[8]; };
 struct TimedInput { Input event; uint64_t qpc_ns; uint32_t window; };
 struct Timing { uint64_t sequence,qpc_ns,unix_ns,period_ns; };
-struct WindowTile { uint32_t id;int x,y,width,height; };
+struct WindowTile { uint32_t id;int x,y,width,height,screen_x,screen_y,level; };
+// Xcode window levels at or above this are menus, popovers and the like (NSPopUpMenuWindowLevel is 101, NSStatusWindowLevel 25): shown
+// borderless, without taking focus, at their place beside the main window, rather than as a separate window with a title bar and close box.
+static constexpr int ATTACHED_LEVEL=20;
 struct Image {
     uint64_t sequence=0;
     int width=0,height=0;
     std::vector<unsigned char> bytes;
     std::vector<WindowTile> tiles;
 };
-struct NativeWindow { HWND handle; int width=0,height=0; };
+struct NativeWindow { HWND handle; int width=0,height=0; bool attached=false; };
 static std::map<uint32_t,NativeWindow> native_windows;
 static uint32_t main_window_id=0;
 static bool tiled_windows=false,dark_chrome=false;
+static std::atomic<bool> viewer_closing{false};
 static size_t caption_fps=0;
 static constexpr wchar_t XCODE_TITLE[]=L"Xcode | Lumenwing | 0 FPS";
 static constexpr COLORREF XCODE_DARK_BACKGROUND=RGB(30,30,30);
@@ -478,7 +482,10 @@ static void show_window_tiles(HWND primary) {
     auto shown=[](uint32_t id){
         return std::any_of(front.tiles.begin(),front.tiles.end(),[id](const WindowTile &tile){return tile.id==id;});
     };
-    if(!shown(main_window_id))main_window_id=front.tiles.empty()?0:front.tiles.front().id;
+    if(!shown(main_window_id)){  // A menu or popover is never the main window.
+        const auto first=std::find_if(front.tiles.begin(),front.tiles.end(),[](const WindowTile &t){return t.level<ATTACHED_LEVEL;});
+        main_window_id=first==front.tiles.end()?0:first->id;
+    }
     for(auto it=native_windows.begin();it!=native_windows.end();){
         const bool root=it->second.handle==primary;
         if(!shown(it->first) || root!=(it->first==main_window_id)){
@@ -494,13 +501,29 @@ static void show_window_tiles(HWND primary) {
             // Owned, independently movable native windows. Their close box asks Xcode to close that window (WM_CLOSE below).
             wchar_t caption[56];
             swprintf(caption,56,L"Xcode | Lumenwing | %zu FPS",caption_fps);
-            HWND child=CreateWindowExW(WS_EX_TOOLWINDOW,VIEWER_CLASS,caption,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,
-                CW_USEDEFAULT,CW_USEDEFAULT,240,240,primary,nullptr,GetModuleHandleW(nullptr),nullptr);
+            const bool attached=tile.level>=ATTACHED_LEVEL;
+            HWND child=attached
+                ?CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST,VIEWER_CLASS,caption,WS_POPUP,
+                    0,0,tile.width,tile.height,primary,nullptr,GetModuleHandleW(nullptr),nullptr)
+                :CreateWindowExW(WS_EX_TOOLWINDOW,VIEWER_CLASS,caption,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,
+                    CW_USEDEFAULT,CW_USEDEFAULT,240,240,primary,nullptr,GetModuleHandleW(nullptr),nullptr);
             if(!child){failed=true;return;}
-            set_window_chrome(child);
-            it=native_windows.emplace(tile.id,NativeWindow{child}).first;
+            if(!attached)set_window_chrome(child);
+            it=native_windows.emplace(tile.id,NativeWindow{child,0,0,attached}).first;
         }
         auto &view=it->second;
+        if(view.attached){
+            // Where Xcode put it relative to the main window, from the main window's client area on this screen.
+            const auto main_tile=std::find_if(front.tiles.begin(),front.tiles.end(),[](const WindowTile &t){return t.id==main_window_id;});
+            POINT origin{0,0};ClientToScreen(primary,&origin);
+            if(main_tile!=front.tiles.end()){origin.x+=tile.screen_x-main_tile->screen_x;origin.y+=tile.screen_y-main_tile->screen_y;}
+            RECT now{};GetWindowRect(view.handle,&now);
+            if(now.left!=origin.x||now.top!=origin.y||view.width!=tile.width||view.height!=tile.height){
+                view.width=tile.width;view.height=tile.height;
+                SetWindowPos(view.handle,HWND_TOPMOST,origin.x,origin.y,tile.width,tile.height,SWP_NOACTIVATE);
+            }
+            continue;
+        }
         size_native_window(view,tile,view.handle==primary?nullptr:primary);
     }
     // Paint the whole set before allowing the frame's DWM flush. Waiting
@@ -564,7 +587,9 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
         return 0;
     }
     if(message==WM_CLOSE){
-        if(!tiled_windows || hwnd==window)DestroyWindow(hwnd);
+        // Separate windows: every close box closes its own Xcode window, the main one too (when Welcome goes, a popup becomes the main native
+        // window, and its close box ended the whole viewer: measured 2026-12-07). Only macrun_viewer_close ends the viewer.
+        if(!tiled_windows || viewer_closing || !tile_for(hwnd))DestroyWindow(hwnd);
         else{
             // A popup's close box: input type 8 for its guest window. Xcode closes it (arm64_window_close.py) and the layout then drops this native window.
             // It carries the pointer, clamped into the window: Xcode is told of it as a mouse move first, as a real click there would be, which also wakes its event loop.
@@ -605,7 +630,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
 extern "C" {
 struct PixelProof { unsigned char hash[32];uint64_t nonzero,alpha_nonzero; };
 static_assert(sizeof(PixelProof)==48,"pixel proof ABI");
-__declspec(dllexport) int macrun_viewer_abi() { return 8; }
+__declspec(dllexport) int macrun_viewer_abi() { return 9; }  // 9: WindowTile carries screen_x, screen_y, level
 __declspec(dllexport) void *macrun_viewer_gpu_window() { return gpu_window?window.load():nullptr; }
 __declspec(dllexport) int macrun_viewer_gpu_complete(uint64_t sequence,int width,int height,const void *hash) {
     if(!gpu_window||!running||failed||!hash||!sequence||width<1||height<1||width>4096||height>4096)return 0;
@@ -654,7 +679,7 @@ __declspec(dllexport) int macrun_viewer_start(int input,int test) {
     have_hash=false;shown_sequence=last_draw=0;last_interval=0;
     enable_input=input!=0;simulator_input=input==2;test_window=(test&1)!=0;gpu_window=(test&2)!=0;
     snapshots=(test&4)!=0 && !gpu_window;failed=false;
-    tiled_windows=(test&8)!=0;dark_chrome=(test&16)!=0;
+    tiled_windows=(test&8)!=0;dark_chrome=(test&16)!=0;viewer_closing=false;
     presenting_tiles=painted_tile=false;
     native_windows.clear();main_window_id=0;caption_fps=0;
     if(tiled_windows && (gpu_window || simulator_input))return 0;
@@ -753,7 +778,7 @@ __declspec(dllexport) uint32_t macrun_viewer_read_pixel(int x,int y) {
     HWND hwnd=window;if(!hwnd)return CLR_INVALID;HDC dc=GetDC(hwnd);COLORREF pixel=GetPixel(dc,x,y);ReleaseDC(hwnd,dc);return pixel;
 }
 __declspec(dllexport) void macrun_viewer_close() {
-    HWND hwnd=window;if(hwnd)PostMessageW(hwnd,WM_CLOSE,0,0);if(ui.joinable())ui.join();
+    viewer_closing=true;HWND hwnd=window;if(hwnd)PostMessageW(hwnd,WM_CLOSE,0,0);if(ui.joinable())ui.join();
     if(timing_worker.joinable())timing_worker.join();
     if(large_icon)DestroyIcon(large_icon);
     if(small_icon)DestroyIcon(small_icon);
