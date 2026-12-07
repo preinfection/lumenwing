@@ -263,6 +263,7 @@ class Stream:
             elif op == 1: c = dict(id=self.vm(), a=self.i32())
             elif op == 3: c = dict(id=self.vm())
             elif op == 33: c = dict(a=self.i32(), b=self.i8())  # handler 0x18df3a5f8
+            elif op == 34: c = dict(value=self.i32())  # handler 0x18df39b8c: decode_int32, stored at Context+0x1a8, the one host allowed to show this context (Updater::prepare_layer0 0x18dec6a50)
             elif op == 36: c = dict(value=self.i32())  # handler 0x18df39df4 (table offset from 0x18df39b40): decode_int32, stored at Context+0x1ac
             elif op in (30, 31): c = dict(time=struct.unpack('<d', self.take(8, 'time'))[0])  # 0x18df3a670 / 0x18df3a3dc: int64 (a double here)
             elif op == 10: # 0x18df39f2c: Decoder::decode_colorspace -> Context::set_colorspace.

@@ -98,4 +98,17 @@ class Relocation(unittest.TestCase):
         pattern=struct.pack('<QI',123,1)+b'\xff'
         with self.assertRaisesRegex(ValueError,'3 matches for 2 decoded portals'):locate_context_fields(pattern*3,123,1,2)
         with self.assertRaisesRegex(ValueError,'1 matches for 2 decoded portals'):locate_context_fields(pattern,123,1,2)
+    def test_a_glass_menus_guest_pid_host_restriction_is_cleared(self):
+        # The first 37 bytes of live Xcode's menu content commit (xcode-night11-1207 1428): header (wide), command 7 (root layer),
+        # 36 (event mask), 34 = 7291 (Xcode's pid: only it may host this context), then 2 (set_object).
+        from arm64_ca_relocation import clear_host_restrictions,host_restrictions
+        stream=bytes.fromhex('010000000a00000063da37b76702d140'+'0751ebde9d101e1ddf'+'24deff5cee'+'227b1c0000'+'0251e1de9d101e1ddf7504000000')
+        self.assertEqual(host_restrictions(stream),[31])
+        parts,offsets=clear_host_restrictions([(2,stream,'1428-block0.bin'),(1,b'pixels','ool')])
+        self.assertEqual(offsets,[31])
+        self.assertEqual(parts[0][1],stream[:31]+bytes(4)+stream[35:])
+        self.assertEqual(parts[1],(1,b'pixels','ool'))
+        self.assertEqual(clear_host_restrictions(parts)[1],[])  # zero is no restriction: nothing to change
+        # A stream without the command, or whose leading commands this does not read, is left alone.
+        self.assertEqual(host_restrictions(stream[:16]+b'\x02'+stream[17:]),[])
 if __name__=='__main__':unittest.main()

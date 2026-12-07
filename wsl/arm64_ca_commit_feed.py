@@ -166,6 +166,13 @@ class CommitFeed:
             elif self.relocate_portals:
                 from arm64_ca_relocation import portal_relocations
                 offsets,external=portal_relocations(parts,context)
+            # A guest pid that alone may host this context (command 34): no native process has it, so it only hid the
+            # window (glass menus and alerts). Same length, so the portal offsets above still hold.
+            from arm64_ca_relocation import clear_host_restrictions
+            parts,restrictions=clear_host_restrictions(parts)
+            if restrictions:
+                verified_parts=None  # the receipts' hashes are of the bytes sent
+                self.events.append(dict(action='host restriction cleared',index=index,context=context,offsets=restrictions))
             packet=bytearray(struct.pack('<8I',MAGIC,2 if self.relocate_portals else 1,self.sequence,index,context,self.width,self.height,len(parts)))
             receipts=[]
             for ordinal,(kind,data,name) in enumerate(parts):

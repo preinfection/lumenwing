@@ -207,6 +207,11 @@ class WindowServer:
         CGSEventRecord). Returns the event number."""
         if event_type not in self.MOUSE_EVENT_TYPES:raise ValueError(f'Mouse event type {event_type} is not a mouse type')
         if window not in self.windows:raise ValueError(f'Mouse event for unknown window {window}')
+        glass=self.__dict__.get('carried_by',{}).get(window)
+        if glass in self.windows and self.windows[glass].get('origin') and self.windows[window].get('origin'):
+            # A drawn content window (publish_layout): its glass window takes the events, at the same screen point.
+            x+=self.windows[window]['origin'][0]-self.windows[glass]['origin'][0];y+=self.windows[window]['origin'][1]-self.windows[glass]['origin'][1]
+            window=glass
         origin=self.windows[window].get('origin')
         if origin is None:raise ValueError(f'Mouse event for window {window} with no known position')
         pressed=event_type in (1,3,25)
@@ -482,14 +487,31 @@ class WindowServer:
         sit above documents), then sublevel, then the stacking list. Coordinates are the display's, top-left origin, in points."""
         folder=os.environ.get('LUMENWING_CA_CAPTURE_DIR')
         if not folder:return
-        stack=self.__dict__.get('stack',[])
+        stack=list(self.__dict__.get('stack',[]))
+        # A menu (measured 2026-12-07, New Project's SwiftUI menu): AppKit orders the window it draws as glass and shadow (9, 75 points
+        # larger all round) above its content window (8, the items, 54 KB of layers in its own context), and places 9 from 8 with
+        # SetWindowOriginRelativeToWindow, but sends no order for 8, so the items never showed. Alerts and sheets are built the same way.
+        # INFERRED, drawn only (AppKit is told nothing, so no visibility notice): such a content window is drawn in its own frame, in the
+        # glass window's place in the stack, instead of the glass window (whose shadow margin would draw as an opaque box on a tile).
+        # The glass window takes the menu's events (CaptureOnlyEventRegion), so post_mouse_event sends events for 8 to 9, offset.
+        carried={}
+        for ident in stack:
+            window=self.windows.get(ident) or {}
+            order=window.get('order')
+            if window.get('ordered') and isinstance(order,(tuple,list)) and order[0]=='above':
+                below=self.windows.get(order[1])
+                link=(below or {}).get('state',{}).get('SetWindowOriginRelativeToWindow') or {}
+                if below and not below.get('ordered') and link.get('relative')==ident:carried[ident]=order[1]
+        self.carried_by={content:glass for glass,content in carried.items()}
         rows=[]
         for position,ident in enumerate(stack):
             window=self.windows.get(ident)
-            if not window or not window.get('ordered') or window.get('layer_context') is None or window.get('origin') is None:continue
-            bounds=self.region_bounds(window.get('regions',{}).get('SetWindowShape',b''))
+            if not window or not window.get('ordered'):continue
+            drawn=self.windows[carried[ident]] if ident in carried else window
+            if drawn.get('layer_context') is None or drawn.get('origin') is None:continue
+            bounds=self.region_bounds(drawn.get('regions',{}).get('SetWindowShape',b''))
             if bounds is None:continue
-            rows.append(dict(window=ident,context=window['layer_context'],x=window['origin'][0],y=window['origin'][1],
+            rows.append(dict(window=carried.get(ident,ident),context=drawn['layer_context'],x=drawn['origin'][0],y=drawn['origin'][1],
                              width=bounds[2],height=bounds[3],level=window.get('level',0),sublevel=window.get('sublevel',0),stack=position))
         rows.sort(key=lambda row:(row['level'],row['sublevel'],row['stack']))
         text=json.dumps(dict(version=1,display=dict(width=self.DISPLAY['width'],height=self.DISPLAY['height']),windows=rows))

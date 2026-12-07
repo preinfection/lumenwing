@@ -107,3 +107,38 @@ class NativePortalEvidence:
                 raise ValueError(f'Ambiguous native PortalLayer match at source commit {index}')
             offsets.extend(matches)  # Zero is normal for a portal kept from an earlier commit.
         return sorted(set(offsets)),sorted({target for _,_,target in portals if target not in (0,context)})
+
+
+# The leading context-level commands of a commit stream, by byte length after the opcode (CA::Render::Server::CmdStreamMsg::run,
+# 27.2 cache; the table's entries are offsets from 0x18df39b40): 30/31 a time (8), 27/39 an int64 (8), 33 int32+int8, 34/36 an int32.
+_LEADING = {30: 8, 31: 8, 27: 8, 39: 8, 33: 5, 34: 4, 36: 4}
+
+
+def host_restrictions(stream):
+    """Offsets of command 34's int32 among the stream's leading commands: Context+0x1a8, the one process allowed to host this
+    context. Updater::prepare_layer0 (0x18dec6a50) compares it with the hosting client's and draws nothing on a mismatch; zero skips
+    the check. AppKit sets it to its own (guest) pid for macOS 26 glass content windows, menus and alerts (live Xcode 2026-12-07:
+    7291, Xcode's pid), so here, hosted by the native renderer, those windows were blank."""
+    lead = 4 if stream[:4] == b'\0\0\0\0' else 0
+    if len(stream) < lead + 16: return []
+    flags = struct.unpack_from('<I', stream, lead)[0]
+    if flags & 8: return []  # sanity words after each value: not read here
+    sizes = {**_LEADING, 7: 8 if flags & 1 else 4}  # 7: the root layer's id (Decoder vm: an int64 when wide)
+    at = lead + 16; found = []
+    while at < len(stream):
+        op = stream[at]
+        if op not in sizes: break
+        if op == 34: found.append(at + 1)
+        at += 1 + sizes[op]
+    return found
+
+
+def clear_host_restrictions(parts):
+    """`parts` with every leading command 34 value set to 0 (anyone may host), and the offsets changed. A guest pid names no
+    native process, so the restriction can only hide the window here."""
+    kind, data, name = parts[0]
+    offsets = [at for at in host_restrictions(data) if at + 4 <= len(data) and struct.unpack_from('<I', data, at)[0]]
+    if not offsets: return parts, []
+    patched = bytearray(data)
+    for at in offsets: struct.pack_into('<I', patched, at, 0)
+    return [(kind, bytes(patched), name)] + list(parts[1:]), offsets

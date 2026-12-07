@@ -284,6 +284,36 @@ class Handlers(unittest.TestCase):
         self.server.apply_transaction_operation('SetWindowOriginRelativeToWindow', dict(window=1, relative=8, x=285, y=286, option=0))
         self.assertEqual((self.server.windows[8]['origin'], self.server.windows[9]['origin']), ((685, 346), (610, 271)))
 
+    def test_a_menus_unordered_content_window_is_drawn_in_its_glass_windows_place_and_clicks_reach_the_glass(self):
+        # New Project's menu (2026-12-07): 9 (glass, shadow) is ordered above 8 (the items), which places it, and 8 is never ordered.
+        import json, os, tempfile
+        shape = lambda w, h: struct.pack('<II', 0x80000000, 2) + struct.pack('<IIIIII', 0, 4, 0, w, h, 2) + struct.pack('<I', 0x7fffffff)
+        with tempfile.TemporaryDirectory() as folder:
+            os.environ['LUMENWING_CA_CAPTURE_DIR'] = folder
+            try:
+                self.server.windows[8] = dict(id=8, ordered=False, layer_context=10, origin=(685, 346), level=101,
+                                              regions=dict(SetWindowShape=shape(152, 141)),
+                                              state=dict(SetWindowOriginRelativeToWindow=dict(window=8, relative=9, x=-75, y=-75, option=0)))
+                self.server.windows[9] = dict(id=9, ordered=True, layer_context=9, origin=(610, 271), level=101, order=('above', 8),
+                                              regions=dict(SetWindowShape=shape(302, 291)))
+                self.server.stack = [9]
+                self.server.publish_layout()
+                with open(os.path.join(folder, 'windows.json')) as layout:
+                    rows = json.load(layout)['windows']
+            finally:
+                del os.environ['LUMENWING_CA_CAPTURE_DIR']
+        self.assertEqual([(r['window'], r['context'], r['x'], r['y'], r['width'], r['height'], r['level']) for r in rows], [(8, 10, 685, 346, 152, 141, 101)])
+        self.assertFalse(self.server.windows[8]['ordered'])  # drawn only: AppKit is told nothing
+        # A click on the drawn items goes to the glass window, which takes the menu's events, at the same screen point.
+        recorded = []
+        self.server.queue_datagram = lambda *arguments: None
+        self.server.encode_event_record = lambda *arguments: b''
+        original = self.server.kernel.record
+        self.server.kernel.record = recorded.append
+        try:self.server.post_mouse_event(1, 1, 76, 17, 8)
+        finally:self.server.kernel.record = original
+        self.assertEqual([(e['window'], e['x'], e['y']) for e in recorded if e.get('action') == 'mouse'], [(9, 151, 92)])
+
     def test_set_window_warp_reads_its_mesh_size_from_a_real_dropped_stream(self):
         """Transaction 15 of xcode-wintest3-1207, read at sls_transaction_commit_ca entry: SetWindowWarp 0x11 is window, columns, rows (0x18273d404)."""
         from arm64_skylight_transaction import decode
