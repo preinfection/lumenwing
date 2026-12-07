@@ -16,6 +16,8 @@ class ServerRegion(HostRegion):
 class WindowServer:
     def __init__(self,kernel):
         self.kernel=kernel;self.connections={};self.windows={}
+        self.event_number=0
+        self.mouse_presses={}
         # This server hosts one ordinary desktop on its one display. Space IDs
         # are server-owned identities; ordering adds a window to that desktop.
         self.desktop_space=1;self.desktop_members=set()
@@ -205,15 +207,27 @@ class WindowServer:
         if window not in self.windows:raise ValueError(f'Mouse event for unknown window {window}')
         origin=self.windows[window].get('origin')
         if origin is None:raise ValueError(f'Mouse event for window {window} with no known position')
-        import time as _time
-        self.event_number=getattr(self,'event_number',0)+1
-        down=event_type in (1,3,25,6,7,27) # Dragged types count as down: inferred, since a button is held through a drag.
-        # 60 is read from the same record slot as 0 (+138, ldrsh in the encoder), so it carries the event number too.
-        mouse={0:self.event_number,60:self.event_number,1:click_state,2:255 if down else 0,3:button,91:window,92:window}
+        pressed=event_type in (1,3,25)
+        released=event_type in (2,4,26)
+        dragged=event_type in (6,7,27)
+        if event_type in (1,2,6):button=0
+        elif event_type in (3,4,7):button=1
+        key=(owner,button)
+        # kCGMouseEventNumber identifies a button press and its matching release.
+        # Motion is independent. A drag keeps the number and click count of its press.
+        sequence=self.mouse_presses.get(key) if dragged or released else None
+        if sequence is None:
+            self.event_number+=1
+            sequence=(self.event_number,click_state)
+        if pressed:self.mouse_presses[key]=sequence
+        elif released:self.mouse_presses.pop(key,None)
+        number,click_state=sequence
+        # 60 is read from the same record slot as 0 (+138, ldrsh in the encoder).
+        mouse={0:number,60:number,1:click_state,2:255 if pressed or dragged else 0,3:button,91:window,92:window}
         payload=self.encode_event_record(event_type,(origin[0]+x,origin[1]+y),(x,y),guest_time.mach_ticks(),flags,window,owner,mouse)
         self.queue_datagram(owner,0,payload)
-        self.kernel.record(dict(kind='input',action='mouse',type=event_type,window=window,x=x,y=y,button=button,event_number=self.event_number))
-        return self.event_number
+        self.kernel.record(dict(kind='input',action='mouse',type=event_type,window=window,x=x,y=y,button=button,event_number=number))
+        return number
     KEY_EVENT_TYPES=frozenset((10,11))
     @staticmethod
     def encode_key_record(event_type,time_ns,flags,window,connection,keycode,chars):

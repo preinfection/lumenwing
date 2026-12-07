@@ -432,7 +432,7 @@ class Handlers(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unknown window 9'):
             self.server.post_mouse_event(owner, 1, 10, 20, 9)
         self.assertEqual(self.server.post_mouse_event(owner, 1, 10, 20, 1), 1)
-        self.assertEqual(self.server.post_mouse_event(owner, 2, 10, 20, 1), 2)
+        self.assertEqual(self.server.post_mouse_event(owner, 2, 10, 20, 1), 1)
         (port, ping), = self.kernel.enqueued                            # one ping for the undrained pair
         self.assertEqual((port, ping.id, ping.body), (1, 0, b''))
         data = self.server.handle(request(30117, local=endpoint))['descriptors'][0]['data']
@@ -450,6 +450,20 @@ class Handlers(unittest.TestCase):
         self.assertEqual(down, expected)
         self.assertGreater(time_ns, 0)
         self.assertEqual(struct.unpack_from('>II', records[1][1], 20), (0x14037, 2))   # then left mouse up
+        self.assertIn(struct.pack('>II', 0x14000, 1), records[1][1])
+        self.assertIn(struct.pack('>II', 0x1403C, 1), records[1][1])
+
+    def test_interleaved_mouse_buttons_keep_their_press_numbers_through_motion(self):
+        self.server.windows[1]={'origin': (0, 0)}
+        self.server.queue_datagram=lambda owner, kind, data: None
+        post=self.server.post_mouse_event
+        self.assertEqual(post(1, 1, 10, 20, 1, click_state=2), 1)
+        self.assertEqual(post(1, 3, 10, 20, 1), 2)
+        self.assertEqual(post(1, 5, 11, 21, 1), 3)
+        self.assertEqual(post(1, 6, 12, 22, 1), 1)
+        self.assertEqual(post(1, 4, 12, 22, 1), 2)
+        self.assertEqual(post(1, 2, 12, 22, 1), 1)
+        self.assertEqual(post(1, 1, 12, 22, 1), 4)
 
     def test_29014_console_devices_is_one_kept_port_and_the_same_devices_dictionary_as_30456(self):
         """_XGetConsoleDevices (0x182b1f450): reply 29114, two descriptors: a send right to one server-kept port (the same
