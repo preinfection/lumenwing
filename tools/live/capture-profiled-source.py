@@ -7,7 +7,11 @@ import time
 from pathlib import Path
 
 
-repo = Path("/mnt/c/Users/ekfb2/projects/macrun")
+repo = Path(__file__).resolve().parents[2]  # this Lumenwing checkout (was the old macrun tree)
+# LUMENWING_INTERACTIVE=1: no scripted input; Xcode runs until it exits or LUMENWING_XCODE_SECONDS pass, for a person at the window.
+# LUMENWING_XCODE_ARGS: extra launch arguments for Xcode, e.g. "-AppleInterfaceStyle Dark" (argument-domain defaults; no saved preferences needed).
+interactive = os.environ.get("LUMENWING_INTERACTIVE") == "1"
+seconds = int(os.environ.get("LUMENWING_XCODE_SECONDS", "3600" if interactive else "660"))
 tools = Path("/root/macrun-tools")
 run = Path(tempfile.mkdtemp(prefix="macrun-xcode-scroll-trace-", dir="/root/macrun-prof"))
 warmup = int(os.environ.get("LUMENWING_SCROLL_WARMUP", "0"))
@@ -26,6 +30,12 @@ for key in ("LUMENWING_EXTRA_ROOT", "LUMENWING_CHECKPOINT", "LUMENWING_WRITABLE_
     env.pop(key, None)
 env.update(LUMENWING_WRITABLE_ROOT=str(run / "home"), LUMENWING_CA_CAPTURE_DIR=str(run / "capture"),
            LUMENWING_LIVE_DIR=str(run / "live"), LUMENWING_PROGRESS=os.environ.get('LUMENWING_SOURCE_PROGRESS','1'), LUMENWING_INPUT_DIR=str(run / "input"))
+if interactive:
+    # A person's Xcode starts helpers (after first-launch setup it posix_spawns, measured 2026-12-06: Darwin syscall 244 stopped it) and builds
+    # run compilers: child processes on, as tools/cli/run_tool.py runs them (real forked host processes, code signing checks, launchd log).
+    (run / "procs").mkdir()
+    env.update(LUMENWING_SPAWN_CHILDREN="1", LUMENWING_CODESIGN="1", LUMENWING_PROC_REGISTRY=str(run / "procs"),
+               LUMENWING_CHILD_WATCH=str(run / "live"), LUMENWING_LAUNCHD_LOG=str(run / "launchd.jsonl"))
 if os.environ.get("LUMENWING_TRACK_SHARED_CA") == "1":
     env["LUMENWING_TRACK_SHARED_CA"] = "1"
 if os.environ.get("LUMENWING_SLICE_NS"):
@@ -34,12 +44,62 @@ if legacy:
     env["LUMENWING_GUEST_ARGS"] = "-NSScrollViewUseLegacyScrolling YES"
 if os.environ.get("LUMENWING_SCROLL_IMMEDIATE") == "1":
     env["LUMENWING_GUEST_ARGS"] = env.get("LUMENWING_GUEST_ARGS", "") + " -NSScrollAnimationEnabled NO"
+if os.environ.get("LUMENWING_XCODE_ARGS"):
+    env["LUMENWING_GUEST_ARGS"] = (env.get("LUMENWING_GUEST_ARGS", "") + " " + os.environ["LUMENWING_XCODE_ARGS"]).strip()
 command = [sys.executable, "-u", os.environ.get("LUMENWING_SOURCE_PROFILE_SCRIPT", str(repo / "wsl/arm64-experiment.py")),
            "/root/macrun-apps/Xcode27_2/Xcode.app/Contents/MacOS/Xcode", "--native-runtime",
-           "--host-bridge", "--unsigned-pac", "--memory-mb", "4096", "--wall-seconds", "660",
-           "--timeout-us", "660000000", "--shared-cache",
+           "--host-bridge", "--unsigned-pac", "--memory-mb", "4096", "--wall-seconds", str(seconds),
+           "--timeout-us", str(seconds * 1000000), "--shared-cache",
            str(tools / "runtime-assets/dyld-cache/dyld_shared_cache_arm64e"),
            "--trace", str(run / "trace.json")]
+# Lumenwing's own system preferences for this run, generated here (nothing of Apple's is shipped), first in the guest's view of /:
+#  LUMENWING_XCODE_ACCEPT_LICENSE=1 (the person accepted Apple's Xcode licence): /Library/Preferences/com.apple.dt.Xcode.plist records it,
+#    with the licence ID and version read from this Xcode (Contents/Resources/LicenseInfo.plist, Info.plist), as Xcode's Agree would.
+#    On a Mac, Agree asks the system for administrator approval; Lumenwing has no stand-in for that service yet, so Agree stalls.
+#  LUMENWING_XCODE_APPEARANCE=Dark|Light: /Library/Preferences/.GlobalPreferences.plist AppleInterfaceStyle, the system appearance
+#    (a launch argument does not reach it: measured 2026-12-06, -AppleInterfaceStyle Dark left Xcode light).
+import plistlib
+xcode = Path("/root/macrun-apps/Xcode27_2/Xcode.app/Contents")
+system = run / "system-root" / "Library" / "Preferences"
+if os.environ.get("LUMENWING_XCODE_ACCEPT_LICENSE") == "1":
+    info = plistlib.load(open(xcode / "Resources/LicenseInfo.plist", "rb"))
+    version = plistlib.load(open(xcode / "Info.plist", "rb"))["CFBundleShortVersionString"]
+    kind = "PTR" if info.get("licenseType") == "PTR" else "GM"
+    system.mkdir(parents=True, exist_ok=True)
+    plistlib.dump({f"IDELast{kind}LicenseAgreedTo": info["licenseID"], f"IDEXcodeVersionForAgreedTo{kind}License": version},
+                  open(system / "com.apple.dt.Xcode.plist", "wb"), fmt=plistlib.FMT_BINARY)
+appearance = os.environ.get("LUMENWING_XCODE_APPEARANCE", "")
+if appearance in ("Dark", "Light"):
+    # Both the any-user and this user's global domain (macOS keeps AppleInterfaceStyle per user, in ~/Library/Preferences;
+    # measured 2026-12-06: /Library/Preferences alone left Xcode light). HOME is /var/root, in this run's writable home.
+    user = run / "home" / "private" / "var" / "root" / "Library" / "Preferences"
+    for folder in (system, user):
+        folder.mkdir(parents=True, exist_ok=True)
+        plistlib.dump({"AppleInterfaceStyle": "Dark"} if appearance == "Dark" else {},
+                      open(folder / ".GlobalPreferences.plist", "wb"), fmt=plistlib.FMT_BINARY)
+    # A prepared home, as tools/cli/run_tool.py makes one: the kernel refuses a non-empty home unless told it is shared, and a
+    # prepared home needs a Mac's /tmp and /var links (a fresh one gets them from arm64-experiment).
+    home = run / "home"
+    for name in ("tmp", "var"):
+        (home / "private" / name).mkdir(parents=True, exist_ok=True)
+        if not (home / name).is_symlink():
+            (home / name).symlink_to("private/" + name)
+    env["LUMENWING_WRITABLE_ROOT_SHARED"] = "1"
+    # This kernel has no cfprefsd: without it CFPreferences only has the argument domain. Apple's own switch makes it read the plist files
+    # directly (used for Xcode since r99, 2026-11-19, for Reduce Transparency), so the global AppleInterfaceStyle above is seen.
+    env["LUMENWING_GUEST_ENV"] = (env.get("LUMENWING_GUEST_ENV", "") + " __CFPREFERENCES_AVOID_DAEMON=1").strip()
+# /var/db/xcode_select_link -> this Xcode's Developer folder, as `sudo xcode-select -s` leaves it on a Mac: Xcode would otherwise ask
+# (through its xcode-select XPC service, an administrator prompt) to make itself the active developer folder.
+select_db = run / "system-root" / "private" / "var" / "db"
+select_db.mkdir(parents=True, exist_ok=True)
+(select_db / "xcode_select_link").symlink_to(str(xcode / "Developer"))
+if system.exists() or select_db.exists():
+    command.extend(("--library-root", str(run / "system-root")))
+# LUMENWING_XCODE_FIRST_LAUNCH=<folder>: Xcode's first-launch system components, installed into a folder (tools/project/mkfirstlaunch.sh
+# extracts them from this Xcode's own packages), so Xcode finds them as a Mac does after "Install Required". Its Install button
+# needs administrator approval, which Lumenwing does not offer yet.
+if os.environ.get("LUMENWING_XCODE_FIRST_LAUNCH"):
+    command.extend(("--library-root", os.environ["LUMENWING_XCODE_FIRST_LAUNCH"]))
 for root in ("xcode-system-resources-27.2", "mobiledevice-27.2/root", "os-files-27.2"):
     command.extend(("--library-root", str(tools / root)))
 
@@ -56,10 +116,15 @@ with (run / "launch.log").open("w") as log:
             if header.exists() and (run/'capture/1-commit.json').exists():
                 candidate=json.loads((run/'capture/1-commit.json').read_text())
                 mapping=candidate.get('window_mapping') or {}
-                if candidate.get('source_epoch')==proc.pid and mapping.get('ordered') and (mapping.get('width'),mapping.get('height'))==(480,632):break
+                if candidate.get('source_epoch')==proc.pid and mapping.get('ordered') and (
+                        (mapping.get('width'),mapping.get('height'))==(480,632) or (interactive and mapping.get('width',0)>=200 and mapping.get('height',0)>=150)):break
             time.sleep(1)
         if proc.poll() is not None:
             raise RuntimeError("Xcode exited before input")
+        if interactive:
+            print("Xcode window ready: interactive, no scripted input", flush=True)
+            proc.wait()
+            raise SystemExit(proc.returncode or 0)
         window_commit = json.loads((run / "capture/1-commit.json").read_text())
         window = window_commit["window_mapping"]
         if not (window_commit["source_epoch"] == proc.pid and window["ordered"]

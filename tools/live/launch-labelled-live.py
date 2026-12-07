@@ -1,7 +1,8 @@
 import fcntl, json, os, signal, subprocess, sys, time
 from pathlib import Path
 old=Path('/mnt/c/Users/ekfb2/Documents/Codex/2026-11-26/c/work')
-work=Path(__file__).parent
+work=Path(os.environ.get('LUMENWING_LIVE_RUN_DIR') or Path(__file__).parent)  # where the run receipt goes
+repo=Path(__file__).resolve().parents[2]  # this Lumenwing checkout (was the old macrun tree)
 prof=Path('/root/macrun-prof')
 lock=(prof/'labelled-live-launch.lock').open('a')
 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -30,10 +31,10 @@ try:
             source_env.pop(key)
         source_env.pop('LUMENWING_NATIVE_QUANTUM',None)
         source_env.update(LIBUNICORN_PATH='/root/macrun-tools/dynarmic-unicorn',LUMENWING_TCG_DYLD='1',LUMENWING_NATIVE_SELECTOR='1',
-                          LUMENWING_PAC_LIBRARY='/root/macrun-tools/unicorn-fast/libmacrun_pac_service_poll.so',LUMENWING_NATIVE_PAC_INTERRUPT='1',LUMENWING_NATIVE_CLOCK='1')
+                          LUMENWING_PAC_LIBRARY='/root/macrun-tools/unicorn-fast/libmacrun_pac_service.so',LUMENWING_NATIVE_PAC_INTERRUPT='1',LUMENWING_NATIVE_CLOCK='1')
     if env.get('LUMENWING_TEST_SOURCE_BRANCH_CACHE')=='1':source_env.update(LUMENWING_LAZY_FILL_RESTORE='1',LUMENWING_BTI_FLAGLESS='1',LUMENWING_KEEP_JMP_ON_MAP='1')
     if env.get('LUMENWING_TEST_SOURCE_QUANTUM'):source_env['LUMENWING_NATIVE_QUANTUM']=env['LUMENWING_TEST_SOURCE_QUANTUM']
-    source=subprocess.Popen([sys.executable,'-u',os.environ.get('LUMENWING_TEST_SOURCE_HARNESS',str(old/'capture-xcode-scroll.py'))],env=source_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,start_new_session=True)
+    source=subprocess.Popen([sys.executable,'-u',os.environ.get('LUMENWING_TEST_SOURCE_HARNESS',str(Path(__file__).parent/'capture-profiled-source.py'))],env=source_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,start_new_session=True)
     processes.append(source)
     source_path=Path(source.stdout.readline().strip())
     if source_path.parent!=prof or not source_path.name.startswith('macrun-xcode-scroll-trace-'):raise RuntimeError(str(source_path))
@@ -41,7 +42,7 @@ try:
     (work/'labelled-live-processes.json').write_text(json.dumps(receipt,indent=2))
     print(json.dumps(receipt),flush=True)
     if env.get('LUMENWING_INPUT_STREAM_DESCRIPTOR'):
-        relay=subprocess.Popen([sys.executable,'-u','/mnt/c/Users/ekfb2/projects/macrun/wsl/arm64_input_stream.py',
+        relay=subprocess.Popen([sys.executable,'-u',str(repo/'wsl/arm64_input_stream.py'),
             '--source',str(source_path),'--descriptor',env['LUMENWING_INPUT_STREAM_DESCRIPTOR'],
             '--host',env['LUMENWING_HOST_VBLANK_BIND'],'--startup-seconds','660'],env=env,start_new_session=True)
         processes.append(relay)
@@ -59,14 +60,16 @@ try:
                           LUMENWING_METAL_NATIVE_SETTERS='/root/macrun-tools/unicorn-fast/libmacrun_metal_batch_abi6_dirty.so')
     renderer=subprocess.Popen([sys.executable,'-u',os.environ.get('LUMENWING_TEST_RENDER_HARNESS',str(old/'render-fixed-scroll.py')),source_path.name,out.name,stream],env=render_env,start_new_session=True)
     processes.append(renderer)
-    resume_env=dict(env,LUMENWING_RESUME_WAIT='1')
-    resume=subprocess.Popen([sys.executable,'-u',str(old/'resume-scroll.py'),source_path.name],env=resume_env,start_new_session=True)
-    processes.append(resume)
+    resume=None
+    if os.environ.get('LUMENWING_INTERACTIVE')!='1': # the scripted scroll benchmark's helper; a person at the window needs none
+        resume_env=dict(env,LUMENWING_RESUME_WAIT='1')
+        resume=subprocess.Popen([sys.executable,'-u',str(old/'resume-scroll.py'),source_path.name],env=resume_env,start_new_session=True)
+        processes.append(resume)
     for line in source.stdout: print('source:',line.strip(),flush=True)
     source_code=source.wait();print('source_exit',source_code,flush=True)
     if source_code:raise RuntimeError(f'Owned source harness exited {source_code}; draining its own remaining processes')
     print('renderer_exit',renderer.wait(),flush=True)
-    print('resume_exit',resume.wait(),flush=True)
+    if resume is not None:print('resume_exit',resume.wait(),flush=True)
 finally:
     for process in reversed(processes):
         if process.poll() is None:

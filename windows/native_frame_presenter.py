@@ -80,8 +80,20 @@ class NativePresenter:
         if self.gpu_enabled:proof.update(presentation_backend='vulkan-swapchain',diagnostic_readback_retained=True)
         self.sample_count+=1
         if self.snapshot_dir:
-            self.last_snapshot=(dict(metadata,sha256=digest),pixels)
-            if self.sample_count==1:self.snapshot('first',self.last_snapshot)
+            self.last_snapshot=(dict(metadata,sha256=digest,sample=self.sample_count),bytes(pixels))
+            if self.sample_count==1:
+                self.snapshot('first',self.last_snapshot)
+                # On request, the frame on screen now: create <snapshot dir>/request and 'latest.bgra'/'latest.json' appear (then request
+                # is removed). Lets a driver see the window without a screen capture or touching the person's mouse and keyboard.
+                def serve():
+                    request=self.snapshot_dir/'request'
+                    while True:
+                        if request.exists():
+                            self.snapshot('latest',self.last_snapshot)
+                            try:request.unlink()
+                            except OSError:pass
+                        time.sleep(.2)
+                threading.Thread(target=serve,daemon=True,name='snapshot-requests').start()
         self.check()
         return proof,bytes(pixels) if self.sample_count==1 or self.sample_count%60==0 else None
 
