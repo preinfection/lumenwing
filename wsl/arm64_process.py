@@ -16,6 +16,7 @@ from dataclasses import dataclass
 NDR=bytes((0,0,0,0,1,0,0,0))
 SETEXEC=0x40
 CLOEXEC_DEFAULT=0x4000 # POSIX_SPAWN_CLOEXEC_DEFAULT
+KILLED='killed by signal ' # a task's end by kill(2) from another task: its report's error, read back as that signal's wait status
 _CURRENT_PROCESS=globals().get('_CURRENT_PROCESS') or contextvars.ContextVar('arm64_process',default=None)
 _CURRENT_ARGV0=globals().get('_CURRENT_ARGV0') or contextvars.ContextVar('arm64_argv0',default=None)
 
@@ -501,6 +502,35 @@ class ProcessSupport:
         self.read_child(child)
         return child.get('status')
     @staticmethod
+    def host_start(pid):
+        """The host's start time of a process (/proc/<pid>/stat field 22), which a reused pid does not share; None once it is gone."""
+        try:
+            with open(f'/proc/{pid}/stat') as stream:return int(stream.read().rsplit(')',1)[1].split()[19])
+        except (OSError,IndexError,ValueError):return None
+    @staticmethod
+    def request_kill(target,signum,sender):
+        """kill(target, SIGKILL) from another task of this run (bsd_trap 37). Each task is its own host process, which only the task itself can end
+        cleanly (its ports are released and its parent reads its end), so the signal is left for it in the run's process registry and
+        poll_kill_request ends it within about a second; Darwin's kill also returns before the target has ended. The target's host start
+        time goes with the request, so a later process that reuses the pid never takes it for its own. False if the target has gone."""
+        folder=os.environ.get('LUMENWING_PROC_REGISTRY');start=ProcessSupport.host_start(target)
+        if not folder or start is None:return False
+        temporary=os.path.join(folder,f'.{target}.kill.{os.getpid()}')
+        with open(temporary,'w') as stream:json.dump(dict(signal=signum,sender=sender,start=start),stream)
+        os.replace(temporary,os.path.join(folder,f'{target}.kill'));return True
+    def poll_kill_request(self,pid):
+        """A SIGKILL left for this task by request_kill: the task ends as a Mac process killed by that signal. At most once a second."""
+        if self.child_report is None or time.monotonic()<self.__dict__.get('kill_poll_at',0):return
+        self.kill_poll_at=time.monotonic()+1;folder=os.environ.get('LUMENWING_PROC_REGISTRY')
+        if not folder:return
+        path=os.path.join(folder,f'{pid}.kill')
+        try:
+            with open(path) as stream:request=json.load(stream)
+        except (OSError,ValueError):return
+        os.unlink(path)
+        if request.get('start')!=self.host_start(os.getpid()):return # left for an earlier process with this pid
+        self.report_and_exit(None,error=f"{KILLED}{request['signal']} from pid {request['sender']}")
+    @staticmethod
     def task_ended(pid):
         try:
             with open(f'/proc/{pid}/stat') as stream:return stream.read().rsplit(')',1)[1].split()[0] in 'ZX'
@@ -523,6 +553,7 @@ class ProcessSupport:
         """The wait status of a child that ended without an exit code. A guest trap (BRK, reported as CPU exception 7) is the SIGTRAP a Mac would send; anything else is this emulator's own stop, shown as SIGKILL."""
         try:error=json.loads(child['data']).get('error') if child['data'] else None
         except ValueError:error=None
+        if error and error.startswith(KILLED):return int(error[len(KILLED):].split()[0])
         return 5 if error and 'Guest CPU exception 7' in error else 9
     def poll_children(self):
         kqueue=getattr(self.kernel,'kqueue',None)
@@ -547,6 +578,10 @@ class ProcessSupport:
             os.close(child['pipe']);del self.children[pid]
             _,host=os.waitpid(pid,0)
             report=json.loads(child['data']) if child['data'] else None
+            if report and str(report.get('error')).startswith(KILLED): # killed by another task: a signalled end, as wait4 reports it on a Mac
+                self.finished_children.append(dict(pid=pid,path=child['path'],exitCode=None,signal=child.get('status',9)))
+                if status:self.kernel.machine.mem_write(status,struct.pack('<i',child.get('status',9)))
+                return pid
             if (report is None or not os.WIFEXITED(host) or report.get('error')) and os.environ.get('LUMENWING_SIM_PROCESSES')=='1':
                 # A launchd must outlive its jobs: the child's crash is its wait status, and its own report keeps the reason.
                 self.finished_children.append(dict(pid=pid,path=child['path'],exitCode=None,error=str((report or {}).get('error'))[:300]))

@@ -1125,7 +1125,13 @@ class MachVM:
             target=-pid if pid<-1 else pid
             if pid in (0,-1):raise ValueError(f'kill of {pid} (a group or everyone), signal {signum}, is not implemented')
             error=3 if target!=self.guest_pid and (executable_of(target) is None or ProcessSupport.task_ended(target)) else 0
-            if not error and signum:
+            if not error and signum==9 and target!=self.guest_pid:
+                # SIGKILL to another task of this run (measured 2026-12-07: the iOS runtime's datamigrator kills a plugin helper it waited
+                # on; refused, the boot's data migration never ended and the boot screen stayed at its progress bar). It cannot be caught,
+                # so the task ending is the whole of it: left for that task, which ends itself (ProcessSupport.request_kill).
+                if not ProcessSupport.request_kill(target,signum,self.guest_pid):error=3
+                event.update(killRequested=not error)
+            elif not error and signum:
                 raise ValueError(f'kill({pid},{signum}) requires guest signal delivery; host process termination is refused')
             event.update(returnValue=error);self.bsd_finish(pc,error,bool(error));return
         if number==78: # mincore(addr,len,vec), xnu kern_mman.c: one byte per page. Every mapped page here is resident (MINCORE_INCORE). First asked by real SQLite in an iOS daemon.
@@ -2762,6 +2768,8 @@ class MachVM:
             from arm64_window_input import poll_input
             started=time.monotonic_ns();poll_input(self);timed('input',started)
         elif os.environ.get('LUMENWING_CHILD_WATCH'):self.poll_child_watch()
+        support=self.__dict__.get('process_support')
+        if support is not None:support.poll_kill_request(self.guest_pid)
         if os.environ.get('LUMENWING_NATIVE_CAPTURE_REQUEST') or os.environ.get('LUMENWING_LIVE_DIR'):
             # Explicit route C developer request only. All rendering remains in
             # Apple AppKit/CoreGraphics; no Apple instruction bytes are changed.

@@ -7,11 +7,13 @@ import importlib.util,os,pathlib,sys,tempfile,unittest
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('process_test',ROOT/'tests'/'arm64-process-test.py')
 base=importlib.util.module_from_spec(spec);spec.loader.exec_module(base)
-base.SYMBOLS+=['_pipe','_write','_close','_posix_spawn_file_actions_init','_posix_spawn_file_actions_adddup2','_posix_spawn_file_actions_addclose','_posix_spawnattr_setflags','_posix_spawnattr_init','_posix_spawn_file_actions_addinherit_np','_posix_spawn','_waitpid','_getppid','___error','_bootstrap_register','_bootstrap_look_up','_bootstrap_port','_mach_msg','_mach_port_allocate','_mach_port_insert_right','_mach_task_self_','_mach_port_request_notification','_mach_port_mod_refs']
+base.SYMBOLS+=['_pipe','_write','_close','_posix_spawn_file_actions_init','_posix_spawn_file_actions_adddup2','_posix_spawn_file_actions_addclose','_posix_spawnattr_setflags','_posix_spawnattr_init','_posix_spawn_file_actions_addinherit_np','_posix_spawn','_waitpid','_getppid','___error','_bootstrap_register','_bootstrap_look_up','_bootstrap_port','_mach_msg','_mach_port_allocate','_mach_port_insert_right','_mach_task_self_','_mach_port_request_notification','_mach_port_mod_refs','_kill','_mach_absolute_time']
 base.PRELUDE+=r"""
 #define PSPAWN ((int(*)(int*,const char*,void*,void*,char**,char**))N_posix_spawn)
 #define WAIT ((int(*)(int,int*,int))N_waitpid)
 #define GETPPID ((int(*)(void))N_getppid)
+#define KILL ((int(*)(int,int))N_kill)
+#define NOW ((unsigned long long(*)(void))N_mach_absolute_time)
 #define ERRNO (*((int*(*)(void))N___error)())
 #define TASK (*(unsigned*)N_mach_task_self_)
 #define BOOT (*(unsigned*)N_bootstrap_port)
@@ -93,6 +95,25 @@ class SpawnTests(unittest.TestCase):
             self.assertEqual(result['exitCode'],5,result.get('stderr'))
             [child]=result['childProcesses']
             self.assertNotEqual(child['pid'],os.getpid());self.assertEqual(child['exitCode'],1+child['pid']%100)
+    def test_sigkill_from_another_task_ends_it_and_wait_reports_the_signal(self):
+        """Measured 2026-12-07: the iOS runtime's datamigrator SIGKILLs a plugin helper; refused, the boot screen stayed at its progress bar.
+        The killed child ends itself (its ports released) and the parent's wait reads WIFSIGNALED with signal 9; a second kill finds no process."""
+        import unittest.mock as mock
+        sys.path.insert(0,str(ROOT/'wsl'));import arm64_codesign
+        with tempfile.TemporaryDirectory() as name,tempfile.TemporaryDirectory() as registry:
+            root=self.folder(name)
+            compile_guest(root,'Spinner',r"""int main(){unsigned long long t=0;for(;;)t+=NOW();return (int)t;}""")
+            source=r"""int main(){int pid=-1,status=-1;char*argv[]={"spin",0},*env[]={0};
+            if(PSPAWN(&pid,"CHILD",0,0,argv,env))return 80;
+            if(KILL(pid,9))return 81;
+            if(WAIT(pid,&status,0)!=pid)return 82;
+            if(status!=9)return 83;
+            if(KILL(pid,9)!=-1||ERRNO!=3)return 84;return 7;}""".replace('CHILD',str(root/'Spinner'))
+            with mock.patch.dict(os.environ,{'LUMENWING_PROC_REGISTRY':registry}),mock.patch.object(arm64_codesign,'executable_of',lambda pid:str(root/'Spinner')):
+                result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            self.assertEqual(result['exitCode'],7,result.get('stderr'))
+            [child]=result['childProcesses'];self.assertEqual(child['signal'],9)
+            self.assertEqual([n for n in os.listdir(registry) if 'kill' in n],[]) # the request was taken
     def test_missing_executable_leaves_no_child(self):
         with tempfile.TemporaryDirectory() as name:
             root=self.folder(name)
