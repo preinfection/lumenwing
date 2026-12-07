@@ -12,6 +12,7 @@ does not hold the sender back. Notifications addressed to a port in another task
 import guest_clock as guest_time
 from arm64_host_wait import select_fds as _macrun_host_select
 import array,json,os,pickle,select,socket,struct,time
+SHARED_ENTRY_BOUND=4<<30 # memory entries shared from other tasks, mapped at once in one task (see the shared-memory-fd form)
 from arm64_ipc import Message,Right
 try:
     from arm64_task_link_native_v2 import sweep_iter as _sweep_candidates
@@ -405,7 +406,10 @@ class Link:
             if any(type(v) is not int for v in (span,shift,size,protection,data_offset)) or shift<0 or size<=0 or shift%k.PAGE or size%k.PAGE or shift+size>span or protection&~3 or not 0<=data_offset<k.PAGE:
                 raise ValueError('Invalid shared-memory entry extent or protection')
             regions={id(p['region']):p['region'] for p in k.ports.values() if p.get('entry_region_ref') and 'region' in p}
-            if sum(len(r.region) for r in regions.values())+span>256*1024*1024:raise ValueError('Shared memory entries exceed256MiB aggregate bound')
+            # A bound on address space, not memory: these pages belong to the task that made them and are only mapped here. Measured
+            # 2026-12-07: the simulator's backboardd holds every on-screen layer's surface (a full screen is 12.6 MB) and passed 256 MiB
+            # on the home screen with its icons and widgets, which stopped it and took the display down.
+            if sum(len(r.region) for r in regions.values())+span>SHARED_ENTRY_BOUND:raise ValueError(f'Shared memory entries exceed the {SHARED_ENTRY_BOUND>>20} MiB aggregate bound')
             region=HostRegion.from_shared_fd(self.current_fds[index],span);self.used_fds.add(index)
             name=k.new_port('memory_object',region=region,region_shift=shift,size=size,protection=protection,data_offset=data_offset,role=fields['role'],entry_region_ref=(region,0,span))
             port=k.ports[name];port['urefs']=0;port['transit_refs']=1;port['send_transit']=1
