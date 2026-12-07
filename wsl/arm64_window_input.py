@@ -279,6 +279,11 @@ def _deliver_paths(kernel, folder, names):
             import arm64_window_close
             arm64_window_close.request_inspect(kernel, int(click.get('window') or 0) if click.get('which') == 'window' else 0)
             continue
+        if click.get('event') == 'reopen':  # As a click on the app's Dock icon (arm64_window_close.request_reopen).
+            import arm64_window_close
+            arm64_window_close.request_reopen(kernel)
+            log_input(kernel, folder, action='reopen requested')
+            continue
         if click.get('event') == 'open-document':  # Open a guest path through Xcode's document controller, as Open... would.
             import arm64_window_close
             if click.get('typed'):  # straight to the declared-type open (arm64_window_close 'open-typed')
@@ -288,6 +293,8 @@ def _deliver_paths(kernel, folder, names):
             log_input(kernel, folder, action='document open requested', path=str(click['path']))
             continue
         close = click.get('event') == 'close-window'  # A viewer's close box: arm64_window_close asks AppKit to close the window.
+        if close:
+            kernel.window_close_asked_at = time.time()  # a window the user closed is not brought back (reopen_when_windowless)
         if event is None and key is None and not wheel and not close:
             raise ValueError(f'Viewer input has an unknown event: {click}')
         queued_at = click['at']
@@ -390,11 +397,44 @@ def poll_input(kernel):
     if retry and time.time() >= retry[1]:
         kernel.document_open_retry_typed = None
         kernel.__dict__.setdefault('window_close_requests', []).append(retry[0])
+    reopen_when_windowless(kernel, lambda **fields: log_input(kernel, os.environ['LUMENWING_INPUT_DIR'], **fields))
     if kernel.__dict__.get('window_close_requests'):
         import arm64_window_close
         arm64_window_close.poll(kernel, lambda **fields: log_input(kernel, os.environ['LUMENWING_INPUT_DIR'], **fields))
         wake_event_loop(kernel)
     return delivered
+
+
+REOPEN_AFTER = 5  # seconds with no window on screen, after one was shown
+REOPEN_RETRY = 30
+
+
+def reopen_when_windowless(kernel, log):
+    """A Mac app with no window is still reached through its Dock icon and menu bar; this viewer shows only windows, so an app left with
+    none (Xcode hides Welcome for Open... and leaves nothing on Cancel, measured 2026-12-07) could never be used again. After
+    REOPEN_AFTER seconds with no window ordered, do what a Dock click does (arm64_window_close.request_reopen): Xcode shows Welcome.
+    Not when the user's own close box emptied the screen in that time, and at most once per REOPEN_RETRY seconds."""
+    server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
+    if server is None:
+        return
+    now = time.time()
+    if any(window.get('ordered') for window in server.windows.values()):
+        kernel.windowless_since = None
+        kernel.window_was_shown = True
+        return
+    if not kernel.__dict__.get('window_was_shown') or kernel.__dict__.get('window_close_requests'):
+        return
+    since = kernel.__dict__.get('windowless_since')
+    if since is None:
+        kernel.windowless_since = now
+        return
+    asked = kernel.__dict__.get('window_close_asked_at', 0)
+    if now - since < REOPEN_AFTER or now - asked < REOPEN_AFTER + 5 or now < kernel.__dict__.get('reopen_due', 0):
+        return
+    import arm64_window_close
+    kernel.reopen_due = now + REOPEN_RETRY
+    arm64_window_close.request_reopen(kernel)
+    log(action='no window on screen: reopen (as a Dock click)', windowless_seconds=round(now - since, 1))
 
 
 def wake_event_loop(kernel):
@@ -407,8 +447,10 @@ def wake_event_loop(kernel):
     server = getattr(getattr(kernel, 'launchd', None), 'windowserver', None)
     if server is None:
         return
-    for ident, window in server.windows.items():
-        if window.get('ordered') and window.get('origin') is not None:
+    # An ordered window first; with none on screen (reopen_when_windowless), any placed window of the app: AppKit still returns the event.
+    candidates = sorted(server.windows.items(), key=lambda item: not item[1].get('ordered'))
+    for ident, window in candidates:
+        if window.get('origin') is not None and window.get('endpoint') is not None:
             owner = next((name for name, connection in server.connections.items() if window['endpoint'] in connection['endpoints']), None)
             if owner is not None:
                 server.post_mouse_event(owner, MOUSE_TYPES['mouse-moved'], 0, 0, ident, click_state=0)

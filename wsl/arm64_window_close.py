@@ -22,7 +22,7 @@ APPKIT = '/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit'
 SELECTORS = ('nextEventMatchingMask:untilDate:inMode:dequeue:', '_nextEventMatchingEventMask:untilDate:inMode:dequeue:', 'windowWithWindowNumber:', 'modalWindow', 'stopModal', 'styleMask',
              'performClose:', 'close', 'stringWithUTF8String:', 'fileURLWithPath:', 'sharedDocumentController',
              'openDocumentWithContentsOfURL:display:completionHandler:', 'description', 'makeDocumentWithContentsOfURL:ofType:error:', 'addDocument:',
-             'makeWindowControllers', 'showWindows', 'windowNumber', 'className', 'UTF8String', 'title', 'isVisible')
+             'makeWindowControllers', 'showWindows', 'windowNumber', 'className', 'UTF8String', 'title', 'isVisible', '_handleAEReopen:')
 CLASSES = ('NSString', 'NSURL', 'NSDocumentController')
 # The document-open completion block's code: a libobjc function that is a bare `ret` and that nothing calls (garbage collection is gone),
 # so a hook there sees exactly the block's calls: (block, document, wasAlreadyOpen, error).
@@ -42,6 +42,13 @@ def request_open(kernel, path):
     [[NSDocumentController sharedDocumentController] openDocumentWithContentsOfURL:[NSURL fileURLWithPath:path] display:YES completionHandler:nil].
     (A Mac hands a double-clicked file to the app as an 'odoc' Apple Event, which this kernel does not deliver; AppKit does not read files from argv.)"""
     kernel.__dict__.setdefault('window_close_requests', []).append(('open', path))
+
+
+def request_reopen(kernel):
+    """Queue what a click on the app's Dock icon does: AppKit's reopen handler, -[NSApplication _handleAEReopen:] (no modal window, then
+    the delegate's applicationShouldHandleReopen:hasVisibleWindows:, then -_doOpenUntitled), with no Apple event (it reads the event only
+    for a display hint). There is no Dock here, and Xcode shows no window again by itself (Cancel in Open... left none, 2026-12-07)."""
+    kernel.__dict__.setdefault('window_close_requests', []).append(('reopen',))
 
 
 def request_inspect(kernel, window=0):
@@ -182,7 +189,10 @@ def start(kernel, bridge, found, where, log):
     send = found['send']
     inspecting = opening and number[0] == 'inspect'
     typed = opening and number[0] == 'open-typed'
-    if typed:
+    reopening = opening and number[0] == 'reopen'
+    if reopening:
+        calls = [Invocation(send, label='reopen: _handleAEReopen:', begin=message(lambda: found['app'], '_handleAEReopen:', lambda: 0))]
+    elif typed:
         # No LaunchServices database here, so AppKit cannot type a URL and openDocument... fails with Cocoa error 256 "couldn't be
         # opened" (measured 2026-12-07, for the .xcodeproj and its folder alike). With the type Xcode's Info.plist declares for the
         # extension, make the document and show it as openDocument... would. (A bare .xcodeproj as com.apple.xcode.project,
@@ -226,7 +236,7 @@ def start(kernel, bridge, found, where, log):
                  Invocation(send, label='inspect: class UTF8String', begin=message(lambda: state.get('class_string', 0), 'UTF8String'), complete=keep('class_c')),
                  Invocation(send, label='inspect: title', begin=message(modal, 'title'), complete=keep('title_string')),
                  Invocation(send, label='inspect: title UTF8String', begin=message(lambda: state.get('title_string', 0), 'UTF8String'), complete=keep('title_c'))]
-    elif opening:
+    elif opening and number[0] == 'open':
         kernel.document_last_open = number[1]
         path = bridge.alloc(number[1].encode() + b'\0')
         # A completion handler that does nothing: Xcode's document controller calls the one it is given without a nil check (a nil
@@ -264,6 +274,9 @@ def start(kernel, bridge, found, where, log):
         def text(key):
             address = state.get(key, 0)
             return bytes(bridge.read(address, 200)).split(b'\0')[0].decode('utf-8', 'replace') if address else None
+        if reopening:
+            log(action='app reopened (as a Dock click)')
+            return
         if typed and state.get('modal'):
             kernel.document_open_retry_typed = (number, time.time() + 5)  # again once the modal session is over (arm64_window_input)
             return
@@ -284,7 +297,7 @@ def start(kernel, bridge, found, where, log):
         log(action='window closed by AppKit' if state.get('window') else 'window close: no such AppKit window', window=number,
             ns_window=hex(state.get('window', 0)), modal=bool(state.get('window')) and state.get('modal') == state.get('window'),
             closable=bool(state.get('mask', 0) & CLOSABLE))
-    if opening and not inspecting:
+    if opening and not inspecting and not reopening:
         trace_failures(kernel, bridge, log, seconds=20)
     kernel.window_close_running = True
     bridge.callbacks.schedule(Sequence(calls, complete=complete), where)
