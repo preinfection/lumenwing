@@ -213,7 +213,36 @@ def _parse(data):
         identity = directory[ident:directory.index(0, ident)].decode('utf8', 'replace')
     entitlements = found.get(5) if found.get(5) and struct.unpack_from('>I', found[5], 0)[0] == MAGIC_ENTITLEMENTS else None
     der = found.get(7) if found.get(7) and struct.unpack_from('>I', found[7], 0)[0] == MAGIC_DER else None
-    return dict(identity=identity, entitlements=entitlements, der=der)
+    # The Mach-O load command may include trailing alignment bytes. Return
+    # only the embedded SuperBlob length, never data outside the signature.
+    total = struct.unpack_from('>I', blob, 4)[0]
+    valid = 12 + 8*count <= total <= len(blob)
+    if valid:
+        for index in range(count):
+            at = struct.unpack_from('>I', blob, 16 + index*8)[0]
+            if not 12 + 8*count <= at <= total-8:
+                valid = False
+                break
+            if not 8 <= struct.unpack_from('>I', blob, at+4)[0] <= total-at:
+                valid = False
+                break
+    return dict(identity=identity, entitlements=entitlements, der=der,
+                embedded_blob=blob[:total] if valid and identity else None)
+
+
+def copy_signature_blob(kernel, signed, address, size):
+    """CS_OPS_BLOB reads the original signature. It grants no signing status."""
+    blob = signed.get('embedded_blob') if signed else None
+    if not blob:
+        return 22
+    if size < 8:
+        return 34
+    short = size < len(blob)
+    data = struct.pack('>II', 0, len(blob)) if short else blob
+    if not kernel.writable_pointer(address, len(data)):
+        return 14
+    kernel.machine.mem_write(address, data)
+    return 34 if short else 0
 
 
 class TaskPaths(dict):

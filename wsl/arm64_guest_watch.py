@@ -282,7 +282,10 @@ class Watch:
         return found
 
     def forget_translation(self, addresses):
-        # A hook misses a block already translated. Only these entries are forgotten, so the rest of the translated code stays.
+        # The shared worker updates translated pages when its hook policy changes.
+        if getattr(self.machine, 'macrun_shared_backend', False):
+            return
+        # Unicorn must forget translations emitted before the hook policy changed.
         for address in addresses:
             self.machine.ctl_remove_cache(address, address + 4)
 
@@ -392,7 +395,7 @@ def watch_system_calls(watch):
         # A call's event is filled in as the call finishes, so it is written when the next one begins. Only between a BEGIN point and an END point, on the thread that hit BEGIN.
         try:
             if last[0] is not None:
-                watch.write(f'call {str({k: v for k, v in last[0].items() if k not in ("kind", "thread", "at", "pc", "arguments")})[:300]}')
+                watch.write(f'call {str({k: v for k, v in last[0].items() if k not in ("kind", "thread", "at", "pc", "arguments")})[:1400]}')
                 last[0] = None
             if watch.__dict__.get('logging') == kernel.current.ident and isinstance(event, dict) and event.get('kind') == 'bsd':
                 last[0] = event

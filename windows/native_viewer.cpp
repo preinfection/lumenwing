@@ -172,16 +172,19 @@ static const WindowTile *tile_for(HWND hwnd) {
     }
     return nullptr;
 }
-static bool fit(HWND hwnd,int &left,int &top,int &width,int &height) {
-    RECT rect;GetClientRect(hwnd,&rect);
-    const auto *tile=tiled_windows?tile_for(hwnd):nullptr;
-    if(tiled_windows && !tile)return false;
-    const int w=tile?tile->width:front.width,h=tile?tile->height:front.height;
+static bool fit_pixels(const RECT &rect,int w,int h,int &left,int &top,int &width,int &height) {
     if(!w || !h || rect.right<=0 || rect.bottom<=0)return false;
     double scale=std::min(double(rect.right)/w,double(rect.bottom)/h);
     if(tiled_windows)scale=std::min(1.0,scale);
     width=std::max(1,int(w*scale));height=std::max(1,int(h*scale));
     left=(rect.right-width)/2;top=(rect.bottom-height)/2;return true;
+}
+static bool fit(HWND hwnd,int &left,int &top,int &width,int &height) {
+    RECT rect{};
+    if(!GetClientRect(hwnd,&rect))return false;
+    const auto *tile=tiled_windows?tile_for(hwnd):nullptr;
+    if(tiled_windows && !tile)return false;
+    return fit_pixels(rect,tile?tile->width:front.width,tile?tile->height:front.height,left,top,width,height);
 }
 static void set_window_chrome(HWND hwnd) {
     if(large_icon)SendMessageW(hwnd,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(large_icon));
@@ -229,7 +232,7 @@ static void record_draw(HWND hwnd) {
 static bool paint_tile(HWND hwnd,HDC dc,const RECT &client) {
     const auto *tile=tile_for(hwnd);
     int left,top,width,height;
-    if(!tile || !fit(hwnd,left,top,width,height))return false;
+    if(!tile || !fit_pixels(client,tile->width,tile->height,left,top,width,height))return false;
     if(!ensure_backing(dc,client.right,client.bottom)){failed=true;return false;}
     // Compose offscreen. Clearing a visible window can expose a gray frame
     // to DWM just before its new contents are drawn.
@@ -443,6 +446,7 @@ static void capture_snapshot(HWND hwnd) {
 }
 static constexpr auto VIEWER_CLASS=L"macrunNativeViewer";
 static void size_native_window(NativeWindow &view,const WindowTile &tile,HWND owner) {
+    if(view.attached)return; // Borderless popups follow the fitted canvas, including on WM_SIZE.
     HWND hwnd=view.handle;
     if(view.width==tile.width && view.height==tile.height)return;
     if(IsZoomed(hwnd) || IsIconic(hwnd))return;
@@ -472,6 +476,58 @@ static void size_native_window(NativeWindow &view,const WindowTile &tile,HWND ow
     y=std::clamp(y,int(work.top),int(work.bottom)-height);
     SetWindowPos(hwnd,nullptr,x,y,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
 }
+// Match the same content rectangle used by paint_tile and position_pointer.
+// Guest screen coordinates are in pixels of the original unscaled window.
+static RECT popup_bounds(const WindowTile &main,const WindowTile &popup,const RECT &canvas,const RECT &work) {
+    const double sx=double(canvas.right-canvas.left)/main.width;
+    const double sy=double(canvas.bottom-canvas.top)/main.height;
+    const double scale=std::min({sx,sy,double(work.right-work.left)/popup.width,
+                                double(work.bottom-work.top)/popup.height});
+    const LONG width=std::max(1L,std::lround(popup.width*scale));
+    const LONG height=std::max(1L,std::lround(popup.height*scale));
+    const double x=canvas.left+std::round((double(popup.screen_x)-main.screen_x)*sx);
+    const double y=canvas.top+std::round((double(popup.screen_y)-main.screen_y)*sy);
+    const LONG left=LONG(std::clamp(x,double(work.left),double(work.right-width)));
+    const LONG top=LONG(std::clamp(y,double(work.top),double(work.bottom-height)));
+    return {left,top,left+width,top+height};
+}
+static void place_popups(HWND primary) {
+    if(native_windows.size()<2 || IsIconic(primary))return;
+    const auto *main=tile_for(primary);
+    int x,y,w,h;
+    if(!main || !fit(primary,x,y,w,h))return;
+    POINT origin{x,y};
+    MONITORINFO monitor{sizeof(MONITORINFO),{},{},0};
+    if(!ClientToScreen(primary,&origin) ||
+       !GetMonitorInfoW(MonitorFromWindow(primary,MONITOR_DEFAULTTONEAREST),&monitor))return;
+    const RECT canvas{origin.x,origin.y,origin.x+w,origin.y+h};
+    for(const auto &tile:front.tiles){
+        auto it=native_windows.find(tile.id);
+        if(it==native_windows.end() || !it->second.attached)continue;
+        HWND hwnd=it->second.handle;
+        const RECT bounds=popup_bounds(*main,tile,canvas,monitor.rcWork);
+        RECT now{};
+        if(!GetWindowRect(hwnd,&now) || !EqualRect(&now,&bounds))
+            SetWindowPos(hwnd,HWND_TOPMOST,bounds.left,bounds.top,bounds.right-bounds.left,
+                         bounds.bottom-bounds.top,SWP_NOACTIVATE);
+    }
+}
+// A menu-level window may arrive with only its neutral backing store.
+// Wait for the first visible detail before creating its topmost HWND.
+// No timer or frame substitution. Already visible windows keep painting.
+static bool pending_backdrop(const Image &image,const WindowTile &tile) {
+    if(tile.level<101 || native_windows.count(tile.id))return false;
+    const auto *start=image.bytes.data()+(size_t(tile.y)*image.width+tile.x)*4;
+    const unsigned char gray=start[0];
+    if(start[1]!=gray || start[2]!=gray)return false;
+    for(int row=0;row<tile.height;++row){
+        const auto *p=start+size_t(row)*image.width*4;
+        for(int col=0;col<tile.width;++col,p+=4){
+            if(p[0]!=gray || p[1]!=gray || p[2]!=gray)return false;
+        }
+    }
+    return true;
+}
 static void show_window_tiles(HWND primary) {
     {
         std::lock_guard<std::mutex> lock(gate);
@@ -496,6 +552,7 @@ static void show_window_tiles(HWND primary) {
     if(!main_window_id){ShowWindow(primary,SW_HIDE);return;}
     native_windows.try_emplace(main_window_id,NativeWindow{primary});
     for(const auto &tile:front.tiles){
+        if(pending_backdrop(front,tile))continue;
         auto it=native_windows.find(tile.id);
         if(it==native_windows.end()){
             // Owned, independently movable native windows. Their close box asks Xcode to close that window (WM_CLOSE below).
@@ -512,26 +569,18 @@ static void show_window_tiles(HWND primary) {
             it=native_windows.emplace(tile.id,NativeWindow{child,0,0,attached}).first;
         }
         auto &view=it->second;
-        if(view.attached){
-            // Where Xcode put it relative to the main window, from the main window's client area on this screen.
-            const auto main_tile=std::find_if(front.tiles.begin(),front.tiles.end(),[](const WindowTile &t){return t.id==main_window_id;});
-            POINT origin{0,0};ClientToScreen(primary,&origin);
-            if(main_tile!=front.tiles.end()){origin.x+=tile.screen_x-main_tile->screen_x;origin.y+=tile.screen_y-main_tile->screen_y;}
-            RECT now{};GetWindowRect(view.handle,&now);
-            if(now.left!=origin.x||now.top!=origin.y||view.width!=tile.width||view.height!=tile.height){
-                view.width=tile.width;view.height=tile.height;
-                SetWindowPos(view.handle,HWND_TOPMOST,origin.x,origin.y,tile.width,tile.height,SWP_NOACTIVATE);
-            }
-            continue;
-        }
         size_native_window(view,tile,view.handle==primary?nullptr:primary);
     }
+    // Atlas order can put the menu before its owner. Size the owner first.
+    place_popups(primary);
     // Paint the whole set before allowing the frame's DWM flush. Waiting
     // for a later WM_PAINT can expose an empty newly shown pop-up.
     presenting_tiles=true;
     painted_tile=false;
     for(const auto &tile:front.tiles){
-        HWND hwnd=native_windows.at(tile.id).handle;
+        auto it=native_windows.find(tile.id);
+        if(it==native_windows.end())continue;
+        HWND hwnd=it->second.handle;
         if(!IsWindowVisible(hwnd))ShowWindow(hwnd,SW_SHOWNOACTIVATE);
         RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_NOERASE|RDW_UPDATENOW);
     }
@@ -574,10 +623,12 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
             SWP_NOZORDER|SWP_NOACTIVATE);
         return 0;
     }
+    if(message==WM_MOVE && tiled_windows && hwnd==window)place_popups(hwnd);
     if(message==WM_SIZE){
         if(tiled_windows && wp==SIZE_RESTORED)
             if(const auto *tile=tile_for(hwnd))
                 size_native_window(native_windows.at(tile->id),*tile,hwnd==window?nullptr:window.load());
+        if(tiled_windows && hwnd==window)place_popups(hwnd);
         InvalidateRect(hwnd,nullptr,FALSE);
         return 0;
     }

@@ -181,10 +181,26 @@ class ThreadedMachVM(MachVM):
     slice_started = 0
     preemptions = 0
 
+    def timed_threads(self):
+        """The threads in a timed wait, in creation order. block() is the only way into one, so only those are looked at:
+        idle workers and threads that ended stay in self.threads and used to be scanned every time."""
+        timed = self.__dict__.get('timed_waits')
+        if timed is None:  # first use, or a kernel made before a live reload
+            timed = self.timed_waits = {t.ident: t for t in self.threads.values()}
+        waiting = []
+        for ident, thread in list(timed.items()):
+            # The second test is for fork, whose child keeps only the calling thread.
+            if thread.state == 'blocked' and thread.deadline is not None and self.threads.get(thread.port) is thread:
+                waiting.append(thread)
+            else: del timed[ident]
+        waiting.sort(key=lambda t: t.ident)
+        return waiting
+
     def expire_due(self, now):
-        """Timed waits whose deadline has passed, while some thread still runs, so no idle wait will reach them."""
+        """Timed waits whose deadline has passed, while some thread still runs, so no idle wait will reach them.
+        Each thread is tested again at its turn, because an earlier one's timeout can wake it."""
         awakened=[]
-        for thread in list(self.threads.values()):
+        for thread in self.timed_threads():
             if thread.state == 'blocked' and thread.deadline is not None and thread.deadline <= now:
                 deadline=thread.deadline
                 thread.on_timeout(thread)
@@ -203,6 +219,11 @@ class ThreadedMachVM(MachVM):
             with open(os.path.join(folder, 'threads-cpu.jsonl'), 'a') as stream: stream.write(__import__('json').dumps(dict(at=stamp, pid=os.getpid(), cpu=totals, kinds={t.ident: t.kind for t in self.threads.values()}, syscalls=self.__dict__.get('syscall_profile'))) + '\n')
         streams = self.__dict__.get('captured_streams')
         if not folder or not streams: return
+        if os.environ.get('LUMENWING_LIVE_STDOUT')=='1' and streams.get(1):
+            data=streams[1];start=self.__dict__.get('stdout_written',0)
+            if len(data)>start:
+                with open(os.path.join(folder,'stdout.txt'),'ab') as stream:stream.write(bytes(data[start:]))
+                self.stdout_written=len(data)
         data = streams.get(2); start = self.__dict__.get('stderr_written', 0)
         if data is None or len(data) == start: return
         with open(os.path.join(folder, 'stderr.txt'), 'ab') as stream: stream.write(bytes(data[start:]))
@@ -210,12 +231,16 @@ class ThreadedMachVM(MachVM):
     def preempt_if_due(self):
         """Called between kernel calls, outside the CPU, with the current thread's call already returned."""
         self.flush_stderr()
+        if self.__dict__.get('itimer_real') or self.__dict__.get('pending_signals'):
+            # The return to user mode, where xnu delivers a signal (arm64_signals): after this call, never in the middle of one.
+            from arm64_signals import deliver_pending
+            deliver_pending(self)
         if getattr(self.current, 'suspend_count', 0):
             self.switch()
             return
         now = guest_time.monotonic_ns()
         if getattr(self,'deadline_preempt',False) and now>=getattr(self,'deadline_checked_at',0):
-            self.deadline_checked_at=now+1_000_000
+            self.deadline_checked_at=now+1_000_000;self.expired_at=now
             awakened=self.expire_due(now)
             if awakened:
                 # A real timed wait must not sit behind the rest of a 500 ms
@@ -228,8 +253,15 @@ class ThreadedMachVM(MachVM):
                 self.deadline_preemptions+=1
                 self.switch()
                 return
-        if now - self.slice_started < self.SLICE_NS: return
-        self.slice_started = now
+        if now - self.slice_started < self.SLICE_NS:
+            # switch() starts a new slice, so threads that keep handing the CPU to each other never reach the end of one, and
+            # timed waits, timers and other tasks' messages went unserved for as long as they did. Serve them once a slice of
+            # real time anyway. Nothing is preempted: what wakes joins the end of the run queue.
+            if now - self.__dict__.setdefault('expired_at', now) >= self.SLICE_NS:
+                self.expired_at = now
+                self.expire_due(now)
+            return
+        self.slice_started = self.expired_at = now
         self.expire_due(now)
         if any(t.runnable() for t in self.run_queue):
             self.preemptions += 1
@@ -266,7 +298,7 @@ class ThreadedMachVM(MachVM):
 
     def expire_earliest_deadline(self):
         """No thread can run. Real time passes until the earliest timed wait expires; without one, stop."""
-        timed = [t for t in self.threads.values() if t.state == 'blocked' and t.deadline is not None]
+        timed = self.timed_threads()
         if not timed:
             raise ValueError('Every guest thread is blocked and none has a timeout; no wakeup was synthesized: ' +
                              repr([t.describe() for t in self.threads.values() if t.state != 'exited']))
@@ -279,6 +311,9 @@ class ThreadedMachVM(MachVM):
         """Block the current thread inside a call whose PC is pc. Its result is set when it is woken."""
         thread = self.current
         thread.state = 'blocked'; thread.wait = wait; thread.deadline = deadline; thread.on_timeout = on_timeout
+        if deadline is not None:
+            if self.__dict__.get('timed_waits') is None: self.timed_threads()
+            self.timed_waits[thread.ident] = thread
         thread.blocked_event = self.active_event
         self.machine.reg_write(regs.UC_ARM64_REG_PC, pc + 4)
         self.save(thread)
@@ -365,9 +400,14 @@ class ThreadedMachVM(MachVM):
         self.current.signals_disabled = True
         self.bsd_return(pc, event, 0)
 
+    def guest_thread_id(self, thread):
+        # Scheduler ordinals are local to an image. LLDB's RPC peers share
+        # the same thread ID space for calls in both directions. Keep the
+        # scheduler's trace IDs small but namespace public IDs by guest PID.
+        return self.thread_id_for_slot(thread.ident)
+
     def thread_selfid(self, args, pc, event):
-        # The calling thread's unique ID. This kernel numbers threads from 1 and never reuses a number.
-        self.bsd_return(pc, event, self.current.ident)
+        self.bsd_return(pc, event, self.guest_thread_id(self.current))
 
     def bsdthread_register(self, args, pc, event):
         threadstart, wqthread, size, data, data_size, dispatch_offset = args[0], args[1], args[2] & 0xffffffff, args[3], args[4], args[5]
@@ -456,7 +496,14 @@ class ThreadedMachVM(MachVM):
         self.release_ulock_ownership(thread)
         if semaphore:
             port = self.ports.get(semaphore)
-            if port is not None and port['kind'] == 'semaphore': self.signal_port(port, None, False)
+            if port is not None and port['kind'] == 'semaphore':
+                if port.get('link') is not None:
+                    from arm64_semaphore_link import for_kernel
+                    # bsdthread_terminate does not return to this thread. The
+                    # owner still performs the actual signal and reports failure.
+                    for_kernel(self).request(port,'signal',(None,False,True),lambda:None,
+                        lambda result:self.record(dict(kind='semaphore',action='thread exit signal',result=result)))
+                else: self.signal_port(port, None, False)
         if kport: self.port_deallocate(self.SELF, kport)
         event.update(terminatedThread=thread.ident)
         self.record(dict(kind='thread', action='exit', thread=thread.ident))
@@ -527,13 +574,25 @@ class ThreadedMachVM(MachVM):
             thread = self.current; workloop = getattr(thread, 'workloop', None)
             if thread.kind != 'workqueue' or workloop is None: return self.bsd_return(pc, event, 0, EINVAL)
             if signed(arg2) > 0:
-                noutputs, error = workloop.process_changes(item, signed(arg2), 0, 0, event)
-                if error: raise ValueError(f'workloop return changes failed with errno {error}; not handled')
+                # As in kevent_workq_internal, parking provides the worker's
+                # stack event list for receipts and errors (including ESTALE).
+                # If any were emitted, keep the binding and re-enter pthread
+                # without scanning other knotes or consuming another request.
+                out = thread.pthread - WQ_KEVENT_LIST_LEN * KEVENT_QOS_SIZE
+                count, error = workloop.process_changes(item, signed(arg2), out, WQ_KEVENT_LIST_LEN, event)
+                if error: return self.bsd_return(pc, event, 0, error)
+                if count:
+                    request = dict(qos=thread.qos, overcommit=thread.overcommit, workloop=workloop)
+                    self.workq_setup(thread, request, first_use=False, receipts=count)
+                    self.load(thread)
+                    event.update(reused=True, receipts=count)
+                    return
             workloop.servicer = None; thread.workloop = None  # unbind
             if any(kn.active and not kn.disabled and not (kn.filter == -17 and workloop.owner is not None)
                    for kn in workloop.knotes.values()):
                 workloop.request_pending = True
                 wq['requests'].appendleft(dict(qos=workloop.request_qos or THREAD_QOS_LEGACY, overcommit=False, workloop=workloop))
+            workloop.reap_released_workloop()
             return self.workq_thread_return(pc, event)
         if options == WQOPS_THREAD_KEVENT_RETURN:
             thread=self.current;queue=getattr(thread,'kevent_queue',None)
@@ -612,7 +671,7 @@ class ThreadedMachVM(MachVM):
         self.run_queue.append(thread)
         self.record(dict(kind='thread', action='create', thread=thread.ident, port=hex(port), workqueue=True, qos=request['qos']))
 
-    def workq_setup(self, thread, request, first_use):
+    def workq_setup(self, thread, request, first_use, receipts=0):
         """workq_set_register_state: enter start_wqthread(self, kport, stack_bottom, kevent_list, flags, nkevents)
         with the pthread_t 12 KiB below the top of the allocation and the stack just under it."""
         manager = bool(request.get('manager'))
@@ -632,11 +691,14 @@ class ThreadedMachVM(MachVM):
             source=workloop if workloop is not None else queue
             if manager: source.manager_pending = False; source.manager_servicer = thread
             else: source.request_pending = False; source.servicer = thread
-            events = source.workloop_events() if workloop is not None else source.workloop_events(manager)
             event_list = thread.pthread - WQ_KEVENT_LIST_LEN * KEVENT_QOS_SIZE
-            if events: self.machine.mem_write(event_list, b''.join(events))
+            event_count = receipts
+            if not receipts:
+                events = source.workloop_events() if workloop is not None else source.workloop_events(manager)
+                if events: self.machine.mem_write(event_list, b''.join(events))
+                event_count = len(events)
             self.machine.mem_write(event_list - 8, struct.pack('<Q', workloop.workloop_id if workloop is not None else 0))
-            event_count = len(events); stack_top = (event_list - 8) & ~15
+            stack_top = (event_list - 8) & ~15
             # kern_support.c workq_kevent preserves this pointer on success,
             # including zero events. Libpthread reads the workloop id at -8;
             # NULL here makes its callback dereference address -8.
@@ -676,13 +738,18 @@ class ThreadedMachVM(MachVM):
         data = bytes(self.read(params, size)); ident = struct.unpack_from('<Q', data, 8)[0]
         event.update(command=command, params=data.hex(), workloop=hex(ident), note='scheduling parameters recorded, not applied')
         if command == 1:
-            error, _ = self.kqueue.workloop(ident, KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST)
+            error, created = self.kqueue.workloop(ident, KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST)
+            if not error:created.explicit_workloop_hold=True
             return self.bsd_return(pc, event, 0, error)
         if command == 2:
             found = self.kqueue.workloops.get(ident)
             if found is None: return self.bsd_return(pc, event, 0, ENOENT)
-            if found.knotes or found.servicer is not None or found.request_pending: raise ValueError(f'kqueue_workloop_ctl destroying busy workloop {ident:#x} is not implemented')
-            del self.kqueue.workloops[ident]
+            # XNU KQ_WORKLOOP_DESTROY releases the creator's scheduling-parameter retain.
+            # Knotes, the owner and a pending/bound servicer keep it alive until they drain.
+            # Releasing the same creator retain again is EINVAL while those users remain.
+            if not found.explicit_workloop_hold:return self.bsd_return(pc,event,0,EINVAL)
+            found.explicit_workloop_hold=False;found.explicit_workloop_released=True
+            found.reap_released_workloop()
             return self.bsd_return(pc, event, 0, 0)
         raise ValueError(f'kqueue_workloop_ctl command {command} is not implemented')
     def kqueue_call(self, number, args, pc, event):
@@ -732,6 +799,8 @@ class ThreadedMachVM(MachVM):
     def descriptor_kevent_handled(self, number, args, pc, event):
         """kevent and kevent64 on a kqueue descriptor, for what real callers have asked: EVFILT_VNODE on a descriptor in this read-only view. The watch is
         registered and truly never fires, because nothing here can change a file. Other filters, flags and a wait that nothing could end stop by name."""
+        from arm64_descriptor_kqueue import handled
+        if handled(self,number,args,pc,event):return True
         entry = self.files.get(args[0] & 0xffffffff)
         if entry is None: self.bsd_return(pc, event, 0, 9); return True # xnu kevent_get_kq: not a descriptor at all, EBADF.
         if not entry.get('kqueue'): self.bsd_return(pc, event, 0, 9); return True # Not a kqueue: fp_get_ftype fails with EBADF.
@@ -950,20 +1019,34 @@ class ThreadedMachVM(MachVM):
         port.setdefault('waiters', collections.deque()); port.setdefault('active', True)
         return port, KERN_SUCCESS
 
-    def signal_port(self, port, thread, everyone):
+    def semaphore_wake(self, thread, result):
+        completion = getattr(thread, 'semaphore_completion', None)
+        if completion is not None: completion(result)
+        else: self.wake(thread, result)
+
+    def destroy_semaphore(self, port):
+        port['active'] = False
+        waiters = port.setdefault('waiters', collections.deque())
+        while waiters: self.semaphore_wake(waiters.popleft(), KERN_TERMINATED)
+
+    def signal_port(self, port, thread, everyone, prepost=True):
         """semaphore_signal_internal with SEMAPHORE_SIGNAL_PREPOST; returns a kern_return_t."""
         if not port['active']: return KERN_TERMINATED
         waiters = port['waiters']
         if thread is not None:
+            if isinstance(thread, tuple):
+                thread = next((w for w in waiters if getattr(w, 'identity', (self.guest_pid, getattr(w, 'ident', None))) == thread), None)
+                if thread is None: return KERN_NOT_WAITING
             if thread not in waiters: return KERN_NOT_WAITING
-            waiters.remove(thread); self.wake(thread, KERN_SUCCESS); return KERN_SUCCESS
+            waiters.remove(thread); self.semaphore_wake(thread, KERN_SUCCESS); return KERN_SUCCESS
         if everyone:
-            if not waiters: port['value'] += 1; return KERN_SUCCESS
-            while waiters: self.wake(waiters.popleft(), KERN_SUCCESS)
+            while waiters: self.semaphore_wake(waiters.popleft(), KERN_SUCCESS)
             return KERN_SUCCESS
-        if waiters: self.wake(waiters.popleft(), KERN_SUCCESS); return KERN_SUCCESS
-        port['value'] += 1
-        return KERN_SUCCESS  # KERN_NOT_WAITING is reported as success by the signal traps
+        if waiters: self.semaphore_wake(waiters.popleft(), KERN_SUCCESS); return KERN_SUCCESS
+        if prepost:
+            port['value'] += 1
+            return KERN_SUCCESS
+        return KERN_NOT_WAITING
 
     def semaphore_signal(self, pc, event, name, thread_name, everyone):
         port, kr = self.semaphore_port(name)
@@ -972,7 +1055,11 @@ class ThreadedMachVM(MachVM):
         if thread_name:
             thread = self.threads.get(thread_name)
             if thread is None: return self.mach_return(pc, event, KERN_INVALID_ARGUMENT)
-        kr = self.signal_port(port, thread, everyone)
+        prepost = thread_name is None and not everyone
+        if port.get('link') is not None:
+            from arm64_semaphore_link import for_kernel
+            return for_kernel(self).signal(pc, event, port, thread, everyone, prepost)
+        kr = self.signal_port(port, thread, everyone, prepost=prepost)
         self.mach_return(pc, event, kr)
 
     def semaphore_wait(self, pc, event, name, signal_name, timeout):
@@ -988,12 +1075,19 @@ class ThreadedMachVM(MachVM):
         if signal_name is not None:
             signal, kr = self.semaphore_port(signal_name)
             if kr: return self.mach_return(pc, event, kr)
+        if port.get('link') is not None or (signal is not None and signal.get('link') is not None):
+            from arm64_semaphore_link import for_kernel
+            return for_kernel(self).wait(pc, event, port, signal, deadline, noblock)
         if not port['active']: result = KERN_TERMINATED
         elif port['value'] > 0: port['value'] -= 1; result = KERN_SUCCESS
         elif noblock: result = KERN_OPERATION_TIMED_OUT
         else: result = None
         if signal is not None:
-            signalled = self.signal_port(signal, None, False)
+            if signal is port and result is None and not port['waiters']:
+                # Assert this wait before signalling the same semaphore.
+                result = KERN_SUCCESS
+                signalled = KERN_SUCCESS
+            else: signalled = self.signal_port(signal, None, False)
             if signalled == KERN_TERMINATED and result is None: result = KERN_TERMINATED
         if result is not None: return self.mach_return(pc, event, result)
         thread = self.current; port['waiters'].append(thread)
@@ -1038,6 +1132,19 @@ class ThreadedMachVM(MachVM):
         if port['kind'] == 'thread' and message == 3612:  # thread_info(thread, flavor, &out[], &count), numbers from memory of thread_act.defs and thread_info.h. Measured asker: real caulk under real audio HAL start, r70.
             if len(body) != 16: raise ValueError('Malformed thread_info request')
             flavor, count = struct.unpack_from('<iI', body, 8)
+            if flavor == 4:  # THREAD_IDENTIFIER_INFO, three uint64_t fields
+                thread = self.threads.get(name)
+                if count < 6 or thread is None or thread.state == 'exited':
+                    return False, body[:8] + struct.pack('<i', KERN_INVALID_ARGUMENT)
+                register = regs.UC_ARM64_REG_TPIDRRO_EL0
+                if thread is self.current:
+                    handle = self.machine.reg_read(register)
+                else:
+                    handle = thread.context[CONTEXT.index(register)]
+                handle &= ~7
+                offset = (self.registration or {}).get('dispatchOffset', 0)
+                queue = handle + offset if handle and offset else 0
+                return False, body[:8] + struct.pack('<iI3Q', 0, 6, self.guest_thread_id(thread), handle, queue)
             if flavor == 10 and count >= 5:
                 # THREAD_SCHED_TIMESHARE_INFO, from memory: max, base and current priority, depressed, depress priority. Measured asker: real HALSystem::InitializeShell, r70. Inferred, stated: an ordinary user thread's 63, 31, 31. This scheduler has no priorities to report.
                 return False, body[:8] + struct.pack('<iI5i', 0, 5, 63, 31, 31, 0, 0)
@@ -1091,8 +1198,7 @@ class ThreadedMachVM(MachVM):
             ndr = bytes((0, 0, 0, 0, 1, 0, 0, 0)); target = struct.unpack_from('<I', body, 4)[0]
             semaphore, kr = self.semaphore_port(target)
             if kr: return False, ndr + struct.pack('<i', KERN_INVALID_ARGUMENT)
-            semaphore['active'] = False
-            while semaphore['waiters']: self.wake(semaphore['waiters'].popleft(), KERN_TERMINATED)
+            if not semaphore.get('link'): self.destroy_semaphore(semaphore)
             self.remove_port(target, semaphore)
             return False, ndr + struct.pack('<i', KERN_SUCCESS)
         return super().kernel_rpc(port, name, message, bits, body)

@@ -338,7 +338,8 @@ class Psynch:
             self.set_owner(kwq, self.kernel.current); release(); return 0, updatebits
         # Owner hint: only a turnstile inheritor in xnu. Keep the kernel's view unless the hint names a live thread.
         if tid not in (0, PTHREAD_MTX_TID_SWITCHING) and not (kwq.lastunlockseq != PTHRW_RWL_INIT and is_seqlower(ugen, kwq.lastunlockseq)):
-            hinted = next((t for t in self.kernel.threads.values() if t.ident == tid and t.state != 'exited'), None)
+            hinted = next((t for t in self.kernel.threads.values()
+                           if t.state != 'exited' and self.kernel.guest_thread_id(t) == tid), None)
             if hinted is not None: self.set_owner(kwq, hinted)
 
         def resume(kwe, error):  # psynch_mtxcontinue

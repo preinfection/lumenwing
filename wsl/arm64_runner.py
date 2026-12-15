@@ -75,7 +75,15 @@ class Runner:
                 engine=getattr(self.machine,'exception_delivery',None)
                 if engine is not None:engine.begin_emulation()
                 self.in_emulation=True
-                try: self.machine.emu_start(current,sentinel,timeout=0,count=remaining if self.use_count else 0)
+                debug_step=getattr(self.machine,'debug_step',None)
+                try:
+                    self.machine.emu_start(current,sentinel,timeout=0,count=1 if debug_step else remaining if self.use_count else 0)
+                    if debug_step and self.pending is None and not self.watchdog_stopped:
+                        from unicorn.arm64_const import UC_ARM64_REG_PC
+                        from arm64_debug_task import stop_at
+                        self.machine.debug_step=None
+                        self.retry_safe=False
+                        self.pending=lambda:stop_at(debug_step,self.machine.reg_read(UC_ARM64_REG_PC),stepped=True)
                 except Exception as fault:
                     # arm64_fast_memory: no fault hooks inside Unicorn, so an unmapped access ends emu_start here, at a known instruction with
                     # nothing half done (tests/arm64-fast-memory-test.py). A handler that maps the page lets the same instruction run again.

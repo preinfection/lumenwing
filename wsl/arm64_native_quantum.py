@@ -5,6 +5,8 @@ import time
 from unicorn import UC_HOOK_BLOCK
 from unicorn.unicorn_py3.unicorn import uclib
 
+DEFAULT_QUANTUM_NS = 4_000_000
+
 
 class State(c.Structure):
     _fields_ = [('stop', c.c_void_p), ('deadline', c.c_uint64),
@@ -14,7 +16,7 @@ class State(c.Structure):
 
 
 class NativeQuantum:
-    def __init__(self, machine, path, service, quantum_ns=2_000_000):
+    def __init__(self, machine, path, service, quantum_ns=DEFAULT_QUANTUM_NS):
         if not 1_000 <= quantum_ns <= 1_000_000_000:
             raise ValueError('Invalid native scheduling quantum')
         self.machine, self.service, self.quantum_ns = machine, service, quantum_ns

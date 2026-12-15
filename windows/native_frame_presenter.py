@@ -145,6 +145,8 @@ class NativePresenter:
                         source_commit=metadata['source_commit'],source_epoch_verified=metadata.get('source_epoch_verified',False),
                         drawn_qpc_ns=receipt.drawn,composition_barrier_return_qpc_ns=receipt.completed,physical_scanout_verified=False,
                         source=metadata['source'],source_alive=metadata.get('source_alive'),presentation_pixels_crossed_wsl=False)
+                    if self.tiled:
+                        row['tile_windows'] = [tile['window'] for tile in metadata['window_tiles']]
                     if self.gpu_enabled:
                         row.update(receipt_hash_origin='same-source-texture diagnostic readback',
                             independent_presented_image_hash=False,presentation_image_uploaded_from_cpu=False)

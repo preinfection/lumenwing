@@ -5,7 +5,13 @@ __pycache__/
 .claude/
 *.whl
 tests/.fixture-cache/
-tests/fixtures/
+
+# Local agent transcripts, patch workspaces and captured run data
+/*-local-command-caveat*.txt
+/tools/claude-*-1213/
+/tools/claude-parallel-*/
+tests/fixtures/*
+!tests/fixtures/xcode-keyboard.json
 .ruff_cache/
 
 # Apple software is never committed: bring your own Xcode and macOS files.

@@ -4,6 +4,46 @@ from unicorn import UcError
 from arm64_bridge import HostBridge
 from arm64_heap import GuestHeap,EINVAL,ENOMEM,QUANTUM
 
+from bisect import bisect_right
+
+class _SegmentIndex:
+    """Read-only Mach-O segments in loader order. Unlike mappings they never move.
+
+    The loader appends images after parsing their load commands. Rebuild lazily
+    after a load. A page boundary can match two segments for a zero-byte
+    range, so keep the first fully covering segment in original load order.
+    """
+    def __init__(self, images):
+        self.images = images
+        self.count = len(images)
+        entries = []
+        for image in images:
+            slide = getattr(image, 'slide', 0)
+            for vm, size, _, _, prot in getattr(image, 'segments', ()):
+                start = vm + slide
+                entries.append((start, start + size, len(entries), int(not prot & 2)))
+        entries.sort()
+        self.entries = entries
+        self.starts = []
+        self.max_end = []
+        high = -1
+        for start, end, _, _ in entries:
+            high = max(high, end)
+            self.starts.append(start)
+            self.max_end.append(high)
+
+    def immutable(self, address, length):
+        end = address + length
+        i = bisect_right(self.starts, address) - 1
+        answer = 0
+        best = len(self.entries)
+        while i >= 0 and self.max_end[i] >= end:
+            _, limit, order, value = self.entries[i]
+            if limit >= end and order < best:
+                best, answer = order, value
+            i -= 1
+        return answer
+
 class CoreExports:
     """Unknown core functions are explicit traps; data comes from the real cache.
 
@@ -77,7 +117,8 @@ class CacheBridge(HostBridge):
         '_dyld_program_sdk_at_least','_dyld_program_minos_at_least','_dyld_get_sdk_version','_dyld_get_min_os_version','_dyld_get_program_sdk_version',
         '_dyld_get_program_min_os_version','__dyld_call_with_writable_tpro_memory','__dyld_get_image_slide','__dyld_lazy_load','__dyld_stack_range','__dyld_images_for_addresses','__dyld_find_unwind_sections','__dyld_shared_cache_contains_path','_dlopen_preflight','__dyld_get_dlopen_image_header','_NSVersionOfRunTimeLibrary','_dlclose','_dladdr','_dyld_image_header_containing_address','_dyld_get_image_versions',
         '__dyld_get_swift_prespecialized_data','__dyld_find_pointer_hash_table_entry','__dyld_find_protocol_conformance','__dyld_find_foreign_type_protocol_conformance',
-        '__dyld_swift_optimizations_version','__dyld_has_preoptimized_swift_protocol_conformances','__dyld_find_protocol_conformance_on_disk','__dyld_find_foreign_type_protocol_conformance_on_disk','__dyld_launch_mode'))
+        '__dyld_swift_optimizations_version','__dyld_has_preoptimized_swift_protocol_conformances','__dyld_find_protocol_conformance_on_disk','__dyld_find_foreign_type_protocol_conformance_on_disk','__dyld_launch_mode',
+        '__dyld_atfork_prepare','__dyld_atfork_parent','__dyld_fork_child','__dyld_dlopen_atfork_prepare','__dyld_dlopen_atfork_parent','__dyld_dlopen_atfork_child'))
     HEAP_LIMIT=1024*1024 # Upper bound on the heap's share of the bridge data mapping.
     VM_PAGE_SIZE=16384 # Darwin arm64 vm_page_size; valloc alignment.
     def __init__(self,machine,streams,cache,pager,environment=None,heap_region=None,native_runtime=False):
@@ -677,11 +718,12 @@ class CacheBridge(HostBridge):
             try: mapping=self.cache.mapping(a)
             except ValueError: mapping=None
             if mapping is not None: return int(a+b<=mapping.address+mapping.size and not mapping.protection&2)
-            for image in (self.loader.images if self.loader is not None else ()):
-                for vm,size,_,_,prot in getattr(image,'segments',()):
-                    start=vm+getattr(image,'slide',0)
-                    if start<=a and a+b<=start+size: return int(not prot&2)
-            return 0
+            if self.loader is None: return 0
+            images=self.loader.images
+            segments=getattr(self,'_immutable_segments',None)
+            if segments is None or segments.images is not images or segments.count!=len(images):
+                segments=self._immutable_segments=_SegmentIndex(images)
+            return segments.immutable(a,b)
         if name=='_NSVersionOfRunTimeLibrary':
             # dyld APIs::NSVersionOfRunTimeLibrary: the first loaded image whose install name matches, else -1. An image waiting to load is not loaded.
             label=self.cstring(a).decode('utf8'); event.update(library=label)
@@ -720,6 +762,12 @@ class CacheBridge(HostBridge):
                 for image in self.loader.images:
                     if getattr(image,'slide',0) and any(off==0 and vm+image.slide==a for vm,size,off,length,prot in getattr(image,'segments',())):
                         return image.slide
+            return 0
+        if name in ('__dyld_atfork_prepare','__dyld_atfork_parent','__dyld_fork_child','__dyld_dlopen_atfork_prepare','__dyld_dlopen_atfork_parent','__dyld_dlopen_atfork_child'):
+            # libSystem's fork() brackets __fork with these (Libc fork.c, libSystem init.c). Real dyld takes its loader and dlopen locks in prepare and
+            # drops or resets them in parent and child. Here the Loader stands in for dyld and holds its state only inside one bridge call, never across
+            # guest code, so no lock is held at a fork; the child's Loader is the parent's, copied by the host fork. Nothing is left to do.
+            # Measured asker 2026-12-12: real git's run-command (fork, then exec) after every commit and merge.
             return 0
         if name=='__dyld_call_with_writable_tpro_memory':
             # Unlocks hardware-protected memory around fn(ctx). This CPU has no such
@@ -959,6 +1007,127 @@ class CacheBridge(HostBridge):
             return heap.allocate(a,api,alignment=self.VM_PAGE_SIZE) or fail()
         raise ValueError(f'Allocator entry point is not implemented: {name}')
     def invoke(self,name,a,b,c,event):
+        if hasattr(self,'debug_kernel') and (name.startswith('__dyld_process_info_') or name.startswith('_dyld_process_')):
+            foreign=self.__dict__.setdefault('foreign_snapshots',{})
+            if name in ('_dyld_process_create_for_task','__dyld_process_info_create'):
+                from arm64_debug_task import images_for_task
+                info=images_for_task(self,a)
+                error=b if name=='_dyld_process_create_for_task' else c
+                if error:self.write(error,struct.pack('<i',0 if info else 46))
+                if not info:return 0
+                handle=self.alloc(bytes(8));foreign[handle]=info
+                return handle
+            if a in foreign:
+                images,running=foreign[a]
+                if name=='_dyld_process_snapshot_create_for_process':
+                    handle=self.alloc(bytes(8));foreign[handle]=foreign[a]
+                    if b:self.write(b,bytes(4))
+                    return handle
+                if name in ('_dyld_process_dispose','_dyld_process_snapshot_dispose','__dyld_process_info_release'):
+                    del foreign[a]
+                    return 0
+                if name=='__dyld_process_info_get_state':
+                    self.write(b,struct.pack('<QIIB7x',len(images),len(images),len(images),0x50 if running else 0x10))
+                    return 0
+                if name=='__dyld_process_info_get_platform':return 1
+                if name=='__dyld_process_info_get_cache':
+                    self.write(b,struct.pack('<16sQ8x',bytes(self.cache.read(self.cache.base+88,16)),self.cache.base))
+                    return 0
+                if name=='_dyld_process_snapshot_get_shared_cache':return self.cache.base
+                if name in ('_dyld_process_snapshot_for_each_image','__dyld_process_info_for_each_image'):
+                    from arm64_callbacks import Invocation,Sequence
+                    invoke=struct.unpack('<Q',self.read(b+16,8))[0]
+                    calls=[]
+                    for address,uuid,path in images:
+                        if name=='_dyld_process_snapshot_for_each_image':
+                            self.__dict__.setdefault('introspection_images',{})[address]=(bytes(self.read(uuid,16)),path)
+                            args=(b,address)
+                        else:args=(b,address,uuid,path)
+                        calls.append(Invocation(invoke,args,label=name))
+                    return Sequence(calls,result=0)
+        if name=='_dyld_process_create_for_task':
+            # A foreign process has no published dyld_all_image_infos yet.
+            if b:self.write(b,struct.pack('<i',46))
+            return 0
+        if name in ('_dyld_process_create_for_current_task','_dyld_process_snapshot_create_for_process',
+                    '_dyld_process_dispose','_dyld_process_snapshot_dispose','_dyld_process_snapshot_get_shared_cache'):
+            # The cache mapping is immutable over the lifetime of the current task.
+            handles=self.__dict__.setdefault('introspection_handles',{})
+            if name=='_dyld_process_create_for_current_task':
+                handle=self.alloc(bytes(8))
+                handles[handle]='process'
+                return handle
+            expected='snapshot' if name in ('_dyld_process_snapshot_dispose','_dyld_process_snapshot_get_shared_cache') else 'process'
+            if handles.get(a)!=expected:raise ValueError('Invalid dyld '+expected+' handle')
+            if name.endswith('_dispose'):
+                del handles[a]
+                return 0
+            if name=='_dyld_process_snapshot_get_shared_cache':return self.cache.base
+            handle=self.alloc(bytes(8))
+            handles[handle]='snapshot'
+            if b:self.write(b,bytes(4))
+            return handle
+        if name=='_dyld_shared_cache_get_mapped_size' and a==self.cache.base:return self.cache.region_size
+        if name=='_dyld_shared_cache_get_base_address' and a==self.cache.base:return a
+        if name=='_dyld_shared_cache_is_mapped_private' and a==self.cache.base:return 0
+        if name=='_dyld_shared_cache_for_each_file' and a==self.cache.base:
+            from arm64_callbacks import Invocation,Sequence
+            invoke=struct.unpack('<Q',self.read(b+16,8))[0]
+            calls=[]
+            for file in self.cache.files:
+                path=os.fsdecode(file.name)
+                if path not in self.path_strings:self.path_strings[path]=self.alloc(path.encode()+b'\0')
+                calls.append(Invocation(invoke,(b,self.path_strings[path]),label=name))
+            return Sequence(calls,result=0)
+        if name=='_dyld_image_get_file_path' and a in getattr(self,'introspection_images',{}):
+            return self.introspection_images[a][1]
+        if name=='_dyld_shared_cache_copy_uuid' and a==self.cache.base:
+            self.write(b,self.cache.read(a+88,16))
+            return 0
+        if name=='_dyld_shared_cache_for_each_image' and a==self.cache.base:
+            from arm64_callbacks import Invocation,LazyCalls,Sequence
+            offset,count=struct.unpack('<QQ',self.cache.read(a+136,16))
+            if count>32768:raise ValueError('Cache text-image table exceeds budget')
+            rows=self.cache.read(a+offset,32*count)
+            invoke=struct.unpack('<Q',self.read(b+16,8))[0]
+            images=self.__dict__.setdefault('introspection_images',{})
+            def reached(index):
+                uuid,address,size,path=struct.unpack_from('<16sQII',rows,32*index)
+                images[address]=(uuid,a+path)
+                return Invocation(invoke,(b,address),label=name)
+            sequence=Sequence([],result=0)
+            sequence.calls=LazyCalls(count,reached)
+            return sequence
+        if name in ('_dyld_image_copy_uuid','_dyld_image_get_installname','_dyld_image_for_each_segment_info'):
+            from arm64_callbacks import Invocation,Sequence
+            uuid,path=self.introspection_images[a]
+            if name=='_dyld_image_get_installname':return path
+            if name=='_dyld_image_copy_uuid':
+                self.write(b,uuid)
+                return 1
+            invoke=struct.unpack('<Q',self.read(b+16,8))[0]
+            count,size=struct.unpack('<II',self.cache.read(a+16,8))
+            if size>16777216 or count>size//8:return 0
+            commands=self.cache.read(a+32,size)
+            pos=0
+            calls=[]
+            names=self.__dict__.setdefault('segment_names',{})
+            for _ in range(count):
+                cmd,length=struct.unpack_from('<II',commands,pos)
+                if length<8 or pos+length>size:return 0
+                if cmd==0x19:
+                    if length<72:return 0
+                    segment,vmaddr,vmsize,prot=struct.unpack_from('<16sQQ20xI',commands,pos+8)
+                    if segment not in names:names[segment]=self.alloc(segment+b'\0')
+                    calls.append(Invocation(invoke,(b,names[segment],vmaddr,vmsize,prot),label=name))
+                pos+=length
+            return Sequence(calls,result=1) if calls else 1
+        if name=='_NSModuleForSymbol':
+            image=self.loader.image_containing(a&((1<<48)-1))
+            return self.image_header(image) if image is not None else 0
+        if name=='_NSLibraryNameForModule':
+            image=self.image_at_header(a)
+            return self.image_path(image) if image is not None else 0
         if name=='@dyld_mark_image_mutable':
             scope=self.__dict__.get('objc_mutable_batches',{}).get(a);index=b&0xffffffff
             if scope is None or index>=len(scope['images']):raise ValueError('ObjC mutable-image request outside its notification')

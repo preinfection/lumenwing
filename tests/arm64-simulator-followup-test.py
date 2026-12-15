@@ -79,6 +79,12 @@ int main(void) {
  unsigned int legacy=0;
  length=4;
  if(numbered(mib,2,&legacy,&length,0,0)||length!=4||legacy!=EXPECTED) return 92;
+ length=0;
+ if(byname("hw.perflevel0.l2cachesize",0,&length,0,0)||length!=4)return 93;
+ unsigned int group=0;
+ if(byname("hw.perflevel0.l2cachesize",&group,&length,0,0)||length!=4||group!=legacy)return 94;
+ if(byname("hw.perflevel0.cpusperl2",&group,&length,0,0)||length!=4||group!=1)return 95;
+ if(byname("hw.perflevel1.l2cachesize",&group,&length,0,0)!=-1)return 96;
  return 42;
 }'''
   r=native.NativeRuntimeTests().guest(source,('_sysctlbyname','_sysctl'))

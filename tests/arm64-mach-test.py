@@ -4,6 +4,89 @@ from pathlib import Path
 spec=importlib.util.spec_from_file_location('experiment',Path(__file__).resolve().parents[1]/'wsl/arm64-experiment.py')
 runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
 class MachTests(unittest.TestCase):
+    def test_sandbox_profile_installation_can_report_unsupported_to_children(self):
+        from arm64_mach import MachVM
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        finished=[]
+        kernel=SimpleNamespace(machine=SimpleNamespace(),files={},record=lambda event:None,file_call=lambda *a:None,
+            c_string=lambda a:'Sandbox',bsd_finish=lambda pc,value,failed:finished.append((value,failed)))
+        with patch('arm64_mach.read_x',return_value=(0x1000,0,0x2000,0,0,0,0,0)),patch.dict('os.environ',
+                {'LUMENWING_CHILD_TASK':'1','LUMENWING_SIM_PROCESSES':'0','LUMENWING_FILE_EXTENSIONS':'0',
+                 'LUMENWING_SANDBOX_UNSANDBOXED':'1','LUMENWING_REJECT_UNSUPPORTED_SANDBOX':'0'}):
+            MachVM.bsd_trap(kernel,381,0)
+            self.assertEqual(finished.pop(),(0,False))
+            with patch.dict('os.environ',{'LUMENWING_REJECT_UNSUPPORTED_SANDBOX':'1','LUMENWING_FILE_EXTENSIONS':'1'}):
+                MachVM.bsd_trap(kernel,381,0)
+            self.assertEqual(finished.pop(),(103,True))
+
+    def test_unsandboxed_query_writes_native_decision_and_validates_output(self):
+        from arm64_mach import MachVM
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        block=struct.pack('<3Q',0x3000,123,0x4000)
+        writes=[];finished=[]
+        kernel=SimpleNamespace(machine=SimpleNamespace(mem_write=lambda a,b:writes.append((a,bytes(b)))),
+            files={},record=lambda event:None,file_call=lambda *a:None,
+            c_string=lambda a:'Sandbox' if a==0x1000 else 'user-preference-read',
+            read=lambda a,n:block,writable_pointer=lambda a,n:(a,n)==(0x3000,8),
+            bsd_finish=lambda pc,value,failed:finished.append((value,failed)))
+        with patch('arm64_mach.read_x',return_value=(0x1000,2,0x2000,0,0,0,0,0)),patch.dict('os.environ',
+                {'LUMENWING_SANDBOX_UNSANDBOXED':'1','LUMENWING_SIM_PROCESSES':'0','LUMENWING_FILE_EXTENSIONS':'0'}):
+            MachVM.bsd_trap(kernel,381,0)
+            self.assertEqual(writes,[(0x3000,bytes(8))]);self.assertEqual(finished.pop(),(0,False))
+            writes.clear();kernel.writable_pointer=lambda *a:False
+            MachVM.bsd_trap(kernel,381,0)
+            self.assertFalse(writes);self.assertEqual(finished.pop(),(14,True))
+            with patch.dict('os.environ',{'LUMENWING_SANDBOX_UNSANDBOXED':'0'}):
+                MachVM.bsd_trap(kernel,381,0)
+            self.assertFalse(writes);self.assertEqual(finished.pop(),(103,True))
+
+    def test_simulator_preference_file_parent_access_stays_in_the_writable_view(self):
+        self.check_preference_parent_access({'LUMENWING_SIM_PROCESSES':'1','LUMENWING_SANDBOX_UNSANDBOXED':'0'})
+
+    def test_native_preference_file_parent_access_stays_in_the_writable_view(self):
+        self.check_preference_parent_access({'LUMENWING_SIM_PROCESSES':'0','LUMENWING_SANDBOX_UNSANDBOXED':'1'})
+
+    def check_preference_parent_access(self,environment):
+        from arm64_mach import MachVM
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve()
+            writable=root/'home'
+            directory=writable/'private/var/root/Library/Preferences'
+            directory.mkdir(parents=True)
+            preference=directory/'com.apple.mobilemail.plist'
+            preference.touch()
+            readonly=root/'runtime.plist'
+            readonly.touch()
+            block=struct.pack('<qQ',5,0x102)
+            arguments=(0x1000,12,0x2000,0,0,0,0,0)
+            finished=[]
+            entry=dict(path='/var/root/Library/Preferences/com.apple.mobilemail.plist',
+                       host=str(preference),directory=False)
+            kernel=SimpleNamespace(machine=None,files={5:entry},writable_root=str(writable),
+                c_string=lambda address:'Sandbox',read=lambda address,size:block,record=lambda event:None,
+                file_call=lambda *args:None,writable_host=lambda guest:str(preference) if guest==entry['path'] else None,
+                bsd_return=lambda pc,event,value,error:finished.append((value,error)),
+                bsd_finish=lambda pc,value,failed:finished.append((value,failed)))
+            with preference.open('rb') as handle, patch('arm64_mach.read_x',return_value=arguments), patch.dict('os.environ',{**environment,'LUMENWING_FILE_EXTENSIONS':'0'}):
+                entry['handle']=handle
+                MachVM.bsd_trap(kernel,381,0)
+                self.assertEqual(finished.pop(),(0,0))
+                preference.rename(directory/'old.plist')
+                preference.touch()
+                MachVM.bsd_trap(kernel,381,0)
+                self.assertEqual(finished.pop(),(0,70))
+                entry['host']=str(readonly)
+                MachVM.bsd_trap(kernel,381,0)
+                self.assertEqual(finished.pop(),(0,30))
+                kernel.files.clear()
+                MachVM.bsd_trap(kernel,381,0)
+                self.assertEqual(finished.pop(),(0,9))
+
     def test_mincore_residency_holes_and_full_large_vector(self):
         from arm64_mach import MachVM
         from types import SimpleNamespace
@@ -75,6 +158,53 @@ class MachTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Unmapped'):
             MachVM.c_string(SimpleNamespace(read=lambda address,length:read(address, length).replace(b'\0',b'_')),4096-201)
 
+    def test_empty_pathname_is_enoent_not_the_working_directory(self):
+        import os
+        from arm64_mach import MachVM
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            root=os.path.realpath(folder);os.makedirs(os.path.join(root,'var/root/dev/Hello'))
+            kernel=SimpleNamespace(files={},main_path=None,working_directory='/var/root/dev/Hello',file_roots=([root],None),
+                                   view_allowed=[root],view_bundles=lambda:[],writable_root=root)
+            kernel.view_candidates=lambda path:MachVM.view_candidates(kernel,path)
+            kernel.absolute_link_target=lambda path:None;kernel.bundle_child=lambda path:None
+            self.assertEqual(MachVM.host_path(kernel,'.'),os.path.join(root,'var/root/dev/Hello'))
+            self.assertIsNone(MachVM.host_path(kernel,''))
+            self.assertIsNone(MachVM.writable_host(kernel,''))
+    def test_getpgrp_answers_the_guest_group_kept_by_setsid(self):
+        from arm64_mach import MachVM
+        from types import SimpleNamespace
+        finished=[]
+        kernel=SimpleNamespace(task_identity=(700,600,650),record=lambda event:None,file_call=lambda *a:None,
+            machine=SimpleNamespace(reg_read=lambda r:0),
+            bsd_finish=lambda pc,value,failed=False:finished.append((value,failed)))
+        kernel.guest_identity=lambda:MachVM.guest_identity(kernel)
+        kernel.guest_pgid=650
+        self.assertIn(81,MachVM.BSD_SYSCALLS)
+        MachVM.bsd_trap(kernel,81,0)
+        self.assertEqual(finished.pop(),(650,False))
+        MachVM.bsd_trap(kernel,147,0) # setsid: leader of a new group, which getpgrp then reports.
+        self.assertEqual(finished.pop(),(700,False))
+        kernel.guest_pgid=kernel.task_identity[2]
+        MachVM.bsd_trap(kernel,81,0)
+        self.assertEqual(finished.pop(),(700,False))
+    def test_getrlimit_nproc_reports_the_kernels_process_limits(self):
+        from arm64_mach import MachVM
+        from types import SimpleNamespace
+        from unicorn import arm64_const as regs
+        arguments=[7,0x5000,0,0,0,0,0,0];writes=[];finished=[]
+        kernel=SimpleNamespace(record=lambda event:None,file_call=lambda *a:None,MAXPROC=MachVM.MAXPROC,MAXPROCPERUID=MachVM.MAXPROCPERUID,
+            machine=SimpleNamespace(reg_read=lambda r:arguments[r-regs.UC_ARM64_REG_X0],mem_write=lambda a,b:writes.append((a,bytes(b)))),
+            writable_pointer=lambda a,n:a==0x5000,bsd_finish=lambda pc,value,failed=False:finished.append((value,failed)))
+        MachVM.bsd_trap(kernel,194,0)
+        self.assertEqual(finished.pop(),(0,False))
+        self.assertEqual(writes.pop(),(0x5000,struct.pack('<QQ',5333,8000)))
+        arguments[0]=7|0x1000 # _RLIMIT_POSIX_FLAG is stripped.
+        MachVM.bsd_trap(kernel,194,0)
+        self.assertEqual(finished.pop(),(0,False));self.assertEqual(len(writes),1)
+        arguments[1]=0x6000
+        MachVM.bsd_trap(kernel,194,0)
+        self.assertEqual(finished.pop(),(14,True));self.assertEqual(len(writes),1)
     def test_inaccessible_reservation_has_separate_budget_and_backed_overwrite_is_charged(self):
         from arm64_mach import MachVM
         from arm64_memory import Budget
@@ -147,7 +277,7 @@ ret''')
             thread=execution.call('/usr/lib/libSystem.B.dylib','_pthread_self')
             self.assertEqual(thread,kernel.thread_address)
             self.assertEqual(execution.call('/usr/lib/libSystem.B.dylib','_pthread_mach_thread_np',[thread]),kernel.THREAD)
-    def native_guest(self,source,symbols=(),**kwargs):
+    def native_guest(self,source,symbols=(),*,executable='main',**kwargs):
         """Compile C against real cache addresses (macro N<symbol>) and run it through full startup."""
         path=Path('/root/macrun-tools/runtime-assets/dyld-cache/dyld_shared_cache_arm64e')
         if not path.exists():self.skipTest('Apple cache not provisioned')
@@ -155,7 +285,8 @@ ret''')
         with Cache(path) as cache:
             defines=''.join(f'#define N{name} {cache.lookup("/usr/lib/libSystem.B.dylib",name):#x}ULL\n' for name in symbols)
         with tempfile.TemporaryDirectory() as folder:
-            root=Path(folder);file=root/'main.c';binary=root/'main';file.write_text(defines+source)
+            root=Path(folder);file=root/'main.c';binary=root/executable;file.write_text(defines+source)
+            binary.parent.mkdir(parents=True,exist_ok=True)
             try:subprocess.run(['clang-15','-target','arm64-apple-macos11','-nostdlib','-fuse-ld=lld','-O1','-fno-stack-protector','-Wl,-e,_main',str(file),'-o',str(binary)],check=True,capture_output=True,text=True)
             except subprocess.CalledProcessError as error:raise AssertionError(f'Native fixture compilation failed: {error.stderr}') from error
             return runtime.run_image(binary,library_root=root,host_bridge=True,shared_cache=str(path),unsigned_pac=True,instructions=5000000,timeout_us=30000000,memory_mb=64,guest_heap_mb=4,**kwargs)
@@ -190,6 +321,48 @@ int main(void){
     return 42;
 }''',['___cxa_atexit','___cxa_finalize'])
         self.assertEqual(result['exitCode'],42)
+    def test_host_statistics_reject_task_port_without_writing_vm_data(self):
+        result=self.native_guest(r'''
+int main(void){
+    unsigned task=*(unsigned*)N_mach_task_self_,count=104;
+    int data[104]={123};
+    int (*stats64)(unsigned,int,int*,unsigned*)=(void*)N_host_statistics64;
+    int (*stats)(unsigned,int,int*,unsigned*)=(void*)N_host_statistics;
+    if(stats64(task,4,data,&count)!=22||data[0]!=123||count!=104)return 90;
+    if(stats(task,3,data,&count)!=22||data[0]!=123||count!=104)return 91;
+    if(stats(((unsigned(*)(void))N_mach_host_self)(),3,data,&count)||count!=4)return 92;
+    return 42;
+}''',['_host_statistics64','_host_statistics','_mach_task_self_','_mach_host_self'])
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+    def test_purgeable_vm_info_rejects_short_buffer_and_reports_absent_ledgers(self):
+        result=self.native_guest(r'''
+int main(void){
+    unsigned task=*(unsigned*)N_mach_task_self_,count=35;
+    int data[93]={123};
+    int (*info)(unsigned,int,int*,unsigned*)=(void*)N_task_info;
+    if(info(task,23,data,&count)!=4||data[0]!=123)return 90;
+    count=93;
+    if(info(task,23,data,&count)!=46||data[0]!=123)return 91;
+    count=7;
+    if(info(task,1,data,&count)!=4||data[0]!=123)return 92;
+    count=8;
+    if(info(task,1,data,&count)!=46||data[0]!=123)return 93;
+    return 42;
+}''',['_task_info','_mach_task_self_'])
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+    def test_processor_load_info_returns_one_guest_cpu_and_owned_array(self):
+        result=self.native_guest(r'''
+int main(void){
+    unsigned task=*(unsigned*)N_mach_task_self_,n=0,count=0,*data=0;
+    unsigned host=((unsigned(*)(void))N_mach_host_self)();
+    int (*info)(unsigned,int,unsigned*,unsigned**,unsigned*)=(void*)N_host_processor_info;
+    if(info(host,2,&n,&data,&count)||n!=1||count!=4||!data)return 90;
+    if(!(data[0]|data[1]|data[2]|data[3]))return 91;
+    if(((int(*)(unsigned,void*,unsigned long))N_mach_vm_deallocate)(task,data,16))return 92;
+    if(info(host,999,&n,&data,&count)!=4)return 93;
+    return 42;
+}''',['_host_processor_info','_mach_vm_deallocate','_mach_task_self_','_mach_host_self'])
+        self.assertEqual(result['exitCode'],42,result.get('error'))
     def test_native_mach_rpcs_return_real_rights_and_real_errors(self):
         result=self.native_guest(r'''
 int main(void){
@@ -220,6 +393,21 @@ static long sys(long n,long a,long b,long c,long d,long e,long f,int*failed){
     *failed=(int)carry;return x0;
 }
 '''
+    def test_getlogin_copies_bounded_guest_session_field(self):
+        result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0; char name[256];
+    for(int i=0;i<256;i++)name[i]='!';
+    if(sys(49,0,0,0,0,0,0,&failed)||failed)return 90;
+    if(sys(49,0,1,0,0,0,0,&failed)!=14||!failed)return 91;
+    if(sys(49,(long)name,2,0,0,0,0,&failed)||failed)return 92;
+    if(name[0]!='r'||name[1]!='o'||name[2]!='!')return 93;
+    if(sys(49,(long)name,256,0,0,0,0,&failed)||failed)return 94;
+    if(name[2]!='o'||name[3]!='t'||name[255]!='!')return 95;
+    for(int i=4;i<255;i++)if(name[i])return 96;
+    return 42;
+}''',environment={'USER':'untrusted'})
+        self.assertEqual(result['exitCode'],42,result.get('error'))
     def test_raw_syscall_results_and_error_flags(self):
         result=self.native_guest(self.RAW_SYSCALL+r'''
 int main(void){
@@ -238,6 +426,86 @@ int main(void){
 }''')
         self.assertEqual(result['exitCode'],42)
         self.assertIn(dict(policy='Sandbox',call=2),[{k:t.get(k) for k in('policy','call')} for t in result['machTraps'] if t['number']==381])
+    def test_native_preference_parent_check_uses_the_open_file(self):
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as home:
+            directory=Path(home)/'private/var/root/Library/Preferences'
+            directory.mkdir(parents=True)
+            with patch.dict(os.environ,{'LUMENWING_SIM_PROCESSES':'1','LUMENWING_WRITABLE_ROOT':home,
+                                        'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;
+    long directory=sys(5,(long)"/private/var/root/Library/Preferences",0x40100000,0,0,0,0,&failed);
+    if(failed)return 90;
+    long fd=sys(463,directory,(long)"example.plist",0x200,0600,0,0,&failed);
+    if(failed)return 91;
+    long check[2]={fd,0x102};
+    if(sys(381,(long)"Sandbox",12,(long)check,0,0,0,&failed)||failed)return 92;
+    if(sys(6,fd,0,0,0,0,0,&failed)||failed)return 93;
+    fd=sys(463,directory,(long)"example.plist",2,0,0,0,&failed);
+    if(failed)return 94;
+    if(sys(4,fd,(long)"saved",5,0,0,0,&failed)!=5||failed)return 95;
+    return 42;
+}''')
+            self.assertEqual(result['exitCode'],42,result.get('machTraps',[])[-8:])
+            self.assertEqual((directory/'example.plist').read_bytes(),b'saved')
+
+    def test_native_simulator_ocsp_cache_is_writable_only_for_trustd(self):
+        self.check_native_ocsp_cache({'LUMENWING_SIM_PROCESSES':'1','LUMENWING_NATIVE_TRUST_CACHE':'0'})
+
+    def test_native_host_ocsp_cache_is_writable_only_for_trustd(self):
+        self.check_native_ocsp_cache({'LUMENWING_SIM_PROCESSES':'0','LUMENWING_NATIVE_TRUST_CACHE':'1'})
+
+    def check_native_ocsp_cache(self,environment):
+        import os
+        from unittest.mock import patch
+        from arm64_mach import MachVM
+
+        with tempfile.TemporaryDirectory() as home:
+            private=Path(home)/MachVM.OCSP_CACHE_DIRECTORY.lstrip('/')
+            (Path(home)/'var').symlink_to('private/var')
+            outside=Path(home)/'outside'
+            outside.touch()
+            with patch.dict(os.environ,{**environment,'LUMENWING_WRITABLE_ROOT':home,
+                                        'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                ordinary=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;
+    long result=sys(5,(long)"/var/protected/trustd/private/FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000/ocspcache.sqlite3",0x202,0600,0,0,0,&failed);
+    return result==30&&failed ? 42 : 90;
+}''')
+                self.assertFalse(private.exists())
+                trust=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;
+    const char* directory="/var/protected/trustd/private/FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000";
+    long dir=sys(5,(long)directory,0x40100000,0,0,0,0,&failed);
+    if(failed)return 90;
+    long fd=sys(463,dir,(long)"ocspcache.sqlite3",0x202,0600,0,0,&failed);
+    if(failed)return 91;
+    if(sys(4,fd,(long)"cache",5,0,0,0,&failed)!=5||failed)return 92;
+    fd=sys(463,dir,(long)"ocspcache.sqlite3-wal",0x202,0600,0,0,&failed);
+    if(failed)return 93;
+    if(sys(463,dir,(long)"TrustSettings.plist",0x202,0600,0,0,&failed)!=30||!failed)return 94;
+    return 42;
+}''',executable='usr/libexec/trustd')
+                (private/'ocspcache.sqlite3-shm').symlink_to(outside)
+                symlink_probe=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;
+    long result=sys(5,(long)"/var/protected/trustd/private/FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000/ocspcache.sqlite3-shm",0x402,0600,0,0,0,&failed);
+    return result==30&&failed ? 42 : 90;
+}''',executable='usr/libexec/trustd')
+            self.assertEqual(ordinary['exitCode'],42,ordinary.get('machTraps',[])[-8:])
+            self.assertEqual(trust['exitCode'],42,trust.get('machTraps',[])[-8:])
+            self.assertEqual(symlink_probe['exitCode'],42,symlink_probe.get('machTraps',[])[-8:])
+            self.assertEqual((private/'ocspcache.sqlite3').read_bytes(),b'cache')
+            self.assertTrue((private/'ocspcache.sqlite3-wal').is_file())
+            self.assertEqual(outside.read_bytes(),b'')
+
     def test_unsupported_requests_block_by_name(self):
         for body,message in (('sys(54,1,0x7777,0,0,0,0,&failed)','ioctl request 0x7777'),
                              ('sys(266,(long)"x",0x200,0,0,0,0,&failed)',"shm_open creating 'x'"),
@@ -263,6 +531,101 @@ int main(void){
         self.assertEqual(result['exitCode'],42)
         with self.assertRaisesRegex(runtime.ExecutionBlocked,r'sysctl \[6, 9999\] is not implemented; no value was synthesized'):
             self.native_guest(self.RAW_SYSCALL+'int main(void){int failed=0,mib[2]={6,9999};long length=8,value;sys(202,(long)mib,2,(long)&value,(long)&length,0,0,&failed);return 42;}')
+    def test_native_entropy_telemetry_is_absent_through_both_sysctl_apis(self):
+        # Security's entropy-health analytics returns on the first unavailable
+        # sysctl. No Apple health measurements exist in this host-backed RNG.
+        result=self.native_guest(self.RAW_SYSCALL+r'''
+static unsigned long count(const char*s){unsigned long n=0;while(s[n])n++;return n;}
+int main(void){
+    const char*names[]={"kern.entropy.health.startup_done",
+        "kern.entropy.health.adaptive_proportion_test.failure_count",
+        "kern.entropy.health.adaptive_proportion_test.max_observation_count",
+        "kern.entropy.health.adaptive_proportion_test.reset_count",
+        "kern.entropy.health.repetition_count_test.failure_count",
+        "kern.entropy.health.repetition_count_test.max_observation_count",
+        "kern.entropy.health.repetition_count_test.reset_count",
+        "kern.entropy.filter.accepted_sample_count",
+        "kern.entropy.filter.rejected_sample_count",
+        "kern.entropy.filter.total_sample_count"};
+    for(unsigned i=0;i<sizeof(names)/sizeof(*names);i++){
+        unsigned long value=0x1122334455667788UL,length=sizeof(value);
+        int failed=0,mib[2]={0,3};volatile int oid[8];for(int j=0;j<8;j++)oid[j]=55;
+        unsigned long oid_length=sizeof(oid);
+        if(sys(202,(long)mib,2,(long)oid,(long)&oid_length,(long)names[i],count(names[i]),&failed)!=2||!failed)return 90;
+        if(oid_length!=sizeof(oid))return 91;
+        for(int j=0;j<8;j++)if(oid[j]!=55)return 92;
+        failed=0;
+        if(sys(274,(long)names[i],count(names[i]),(long)&value,(long)&length,0,0,&failed)!=2||!failed)return 93;
+        if(value!=0x1122334455667788UL||length!=sizeof(value))return 94;
+        failed=0;
+        if(sys(274,(long)names[i],count(names[i]),0,(long)&length,0,0,&failed)!=2||!failed||length!=sizeof(value))return 95;
+        failed=0;
+        if(sys(274,(long)names[i],count(names[i]),0,0,(long)&value,sizeof(value),&failed)!=2||!failed)return 96;
+        if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)(names[i],&value,&length,0,0)!=-1||*((int*(*)(void))N___error)()!=2)return 97;
+        if(value!=0x1122334455667788UL||length!=sizeof(value))return 98;
+    }
+    return 42;
+}''',['_sysctlbyname','___error'],native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+        calls=[e for e in result['machTraps'] if e.get('number')==274 and e.get('name','').startswith('kern.entropy.')]
+        self.assertGreaterEqual(len(calls),30)
+        self.assertTrue(all(e.get('returnValue')==2 for e in calls),calls)
+
+    def test_native_security_entropy_analytics_returns_without_measurements(self):
+        from dyld_cache import Cache
+        path=Path('/root/macrun-tools/runtime-assets/dyld-cache/dyld_shared_cache_arm64e')
+        if not path.exists():self.skipTest('Apple cache not provisioned')
+        with Cache(path) as cache:
+            security='/System/Library/Frameworks/Security.framework/Versions/A/Security'
+            analytics=cache.lookup(security,'_SecCoreAnalyticsSendKernEntropyAnalytics')
+            random=cache.lookup(security,'_SecRandomCopyBytes')
+        result=self.native_guest(r'''
+int main(void){
+    ((void(*)(void))ANALYTICS)();
+    volatile unsigned char data[18];for(int i=0;i<18;i++)data[i]=0xa5;
+    if(((int(*)(void*,unsigned long,void*))RANDOM)(0,16,(void*)(data+1)))return 90;
+    if(data[0]!=0xa5||data[17]!=0xa5)return 91;
+    int changed=0;for(int i=1;i<17;i++)changed|=data[i]!=0xa5;
+    return changed?42:92;
+}'''.replace('ANALYTICS',hex(analytics)+'ULL').replace('RANDOM',hex(random)+'ULL'),native_runtime=True)
+        self.assertEqual(result['exitCode'],42,result.get('error'))
+        unavailable=[e for e in result['machTraps'] if e.get('number')==202 and e.get('mib')==[0,3] and e.get('returnValue')==2]
+        self.assertGreaterEqual(len(unavailable),2) # Real health + filter analytics returned on absent counters.
+
+    def test_unknown_entropy_sysctls_still_block(self):
+        for number in (202,274):
+            with self.subTest(number=number),self.assertRaisesRegex(runtime.ExecutionBlocked,'kern.entropy.health.unimplemented'):
+                self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0,mib[2]={0,3};unsigned long length=8,value=55;
+    const char*name="kern.entropy.health.unimplemented";
+    unsigned long size=0;while(name[size])size++;
+    if(NUMBER==202)sys(202,(long)mib,2,(long)&value,(long)&length,(long)name,size,&failed);
+    else sys(274,(long)name,size,(long)&value,(long)&length,0,0,&failed);
+    return 42;
+}'''.replace('NUMBER',str(number)))
+
+    def test_procargs2_reports_current_guest_exec_strings(self):
+        result=self.native_guest(r'''
+int main(void){
+    int(*query)(int*,unsigned,void*,unsigned long*,const void*,unsigned long)=(void*)N_sysctl;
+    int mib[]={1,49,((int(*)(void))N_getpid)()};
+    unsigned long n=0;
+    if(query(mib,3,0,&n,0,0)||n<20||n>2048)return 91;
+    char buf[2048];unsigned long capacity=n;
+    if(query(mib,3,buf,&capacity,0,0)||capacity!=n||*(int*)buf!=3)return 92;
+    char *p=buf+4;
+    while(*p)p++;
+    p++;
+    for(char *q=buf+4;*q;q++)if(*p++!=*q)return 93;
+    const char expected[]="\0two words\0\0GUEST=value\0";
+    for(unsigned i=0;i<sizeof(expected);i++)if(*p++!=expected[i])return 94;
+    if(p!=buf+n)return 95;
+    capacity=4;
+    if(query(mib,3,buf,&capacity,0,0)!=-1)return 96;
+    return 42;
+}''',['_sysctl','_getpid'],arguments=['two words',''],environment={'GUEST':'value'})
+        self.assertEqual(result['exitCode'],42,result.get('error'))
     def test_native_sysctl_procname_stores_name_truncates_reads_and_bounds_writes(self):
         result=self.native_guest(r'''
 int main(void){
@@ -284,6 +647,21 @@ int main(void){
         self.assertEqual(result['exitCode'],42,[e for e in result.get('machTraps',[]) if e.get('number')==202][-8:])
         oversized=[e for e in result['machTraps'] if e.get('number')==202 and e.get('arguments',[None]*6)[5]=='0x21']
         self.assertEqual([e['returnValue'] for e in oversized],[22])
+
+    def test_debugger_guest_cpu_queries(self):
+        result=self.native_guest(r'''
+int main(void){
+    const char *names[]={"hw.cpu64bit_capable","sysctl.proc_translated","sysctl.proc_cputype","machdep.virtual_address_size"};
+    int expected[]={1,0,0x0100000c,48};
+    for(int i=0;i<4;i++){
+        int value=-1;
+        unsigned long length=sizeof(value);
+        if(((int(*)(const char*,void*,unsigned long*,const void*,unsigned long))N_sysctlbyname)(names[i],&value,&length,0,0))return 90+i;
+        if(length!=4||value!=expected[i])return 94+i;
+    }
+    return 42;
+}''',['_sysctlbyname'])
+        self.assertEqual(result['exitCode'],42,result.get('error'))
 
     def test_native_sysctl_osenvironment_without_device_tree_has_no_data(self):
         result=self.native_guest(r'''
@@ -488,6 +866,35 @@ int main(void){
     return ((int(*)(int))N_close)(fd)?95:42;
 }''',['_open','_mmap','_munmap','_close'],native_runtime=True)
             self.assertEqual(result['exitCode'],42,result.get('error'))
+
+    def test_native_strip_private_writable_file_mapping(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home:
+            path=Path(home)/'private/tmp/strip-map';path.parent.mkdir(parents=True)
+            source=bytes(16384)+b'object!'
+            path.write_bytes(source)
+            with patch.dict(os.environ,{'LUMENWING_WRITABLE_ROOT':home,'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;
+    long fd=sys(5,(long)"/private/tmp/strip-map",0,0,0,0,0,&failed);if(failed)return 90;
+    long a=sys(197,0,7,3,0x42002,fd,16384,&failed);if(failed)return 91;
+    long b=sys(197,0,7,3,0x42002,fd,16384,&failed);if(failed||a==b)return 92;
+    if(sys(6,fd,0,0,0,0,0,&failed)||failed)return 93;
+    volatile unsigned char* p=(void*)a;volatile unsigned char* q=(void*)b;
+    if(p[0]!='o'||q[6]!='!'||p[7]||q[16383])return 94;
+    p[0]='X';p[7]=13;p[16383]=17;q[6]='Y';
+    if(q[0]!='o'||q[7]||q[16383]||p[6]!='!'||p[0]!='X'||q[6]!='Y')return 95;
+    if(sys(73,a,16384,0,0,0,0,&failed)||failed)return 96;
+    if(sys(73,b,16384,0,0,0,0,&failed)||failed)return 97;
+    fd=sys(5,(long)"/private/tmp/strip-map",1,0,0,0,0,&failed);if(failed)return 98;
+    if(sys(197,0,7,3,0x42002,fd,16384,&failed)!=13||!failed)return 99;
+    if(sys(6,fd,0,0,0,0,0,&failed)||failed)return 100;
+    return 42;
+}''')
+            self.assertEqual(result['exitCode'],42,result.get('error'))
+            self.assertEqual(path.read_bytes(),source)
 
     def test_native_msync_flushes_real_shared_file_after_fd_close(self):
         import os
@@ -757,6 +1164,86 @@ int main(void){
     return 42;
 }''')
         self.assertEqual(result['exitCode'],42)
+
+    def test_native_hard_link_save_backup_shares_inode_and_stays_inside_writable_home(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            home=Path(folder);directory=home/'private/var/root/dev/Hello/Hello';directory.mkdir(parents=True)
+            source=directory/'main.swift';source.write_bytes(b'original source')
+            (home/'var').symlink_to('private/var')
+            with patch.dict(os.environ,{'LUMENWING_WRITABLE_ROOT':str(home),'LUMENWING_WRITABLE_ROOT_SHARED':'1'}):
+                result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;
+    const char*source="/var/root/dev/Hello/Hello/main.swift";
+    const char*backup="/private/var/root/dev/Hello/Hello/main~.swift";
+    if(sys(9,(long)source,(long)backup,0,0,0,0,&failed)||failed)return 90;
+    if(sys(9,(long)source,(long)backup,0,0,0,0,&failed)!=17||!failed)return 91;
+    if(sys(9,(long)"/var/root/missing",(long)"/var/root/new",0,0,0,0,&failed)!=2||!failed)return 92;
+    if(sys(9,(long)source,(long)"/outside",0,0,0,0,&failed)!=30||!failed)return 93;
+    if(sys(9,(long)"/main",(long)"/var/root/runtime-alias",0,0,0,0,&failed)!=18||!failed)return 94;
+    failed=0;
+    if(sys(57,(long)source,(long)"/var/root/source-link",0,0,0,0,&failed)||failed)return 95;
+    if(sys(9,(long)"/var/root/source-link",(long)"/var/root/followed-link",0,0,0,0,&failed)||failed)return 96;
+    if(sys(57,(long)"/main",(long)"/var/root/runtime-link",0,0,0,0,&failed)||failed)return 97;
+    if(sys(9,(long)"/var/root/runtime-link",(long)"/var/root/runtime-escape",0,0,0,0,&failed)!=18||!failed)return 98;
+    return 42;
+}''')
+            self.assertEqual(result['exitCode'],42,result.get('machTraps',[])[-8:])
+            backup=directory/'main~.swift';followed=home/'private/var/root/followed-link'
+            self.assertEqual(source.stat().st_ino,backup.stat().st_ino)
+            self.assertEqual(source.stat().st_ino,followed.stat().st_ino)
+            self.assertFalse(followed.is_symlink())
+            self.assertEqual(source.stat().st_nlink,3)
+            source.unlink()
+            self.assertEqual(backup.read_bytes(),b'original source')
+            self.assertEqual(backup.stat().st_nlink,2)
+            self.assertFalse((home/'private/var/root/runtime-alias').exists())
+            self.assertFalse((home/'private/var/root/runtime-escape').exists())
+
+    def test_file_materialization_policy_cannot_be_changed_by_another_thread(self):
+        from arm64_mach import MachVM
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        block=bytearray(12);finished=[];events=[]
+        def write(address,data):
+            self.assertEqual(address,0x2008);block[8:12]=data
+        kernel=SimpleNamespace(machine=SimpleNamespace(mem_write=write),files={},current=SimpleNamespace(ident=1),
+            record=events.append,file_call=lambda *a:None,read=lambda a,n:bytes(block),
+            writable_pointer=lambda a,n:(a,n)==(0x2000,12),bsd_finish=lambda pc,value,failed:finished.append((value,failed)))
+        def call(command,scope,kind,policy):
+            block[:]=struct.pack('<iii',scope,kind,policy)
+            with patch('arm64_mach.read_x',return_value=(command,0x2000,0,0,0,0,0,0)):
+                MachVM.bsd_trap(kernel,322,0)
+            self.assertEqual(finished.pop(),(0,False))
+            return struct.unpack('<iii',block)[2]
+        with patch.dict('os.environ',{'LUMENWING_FILE_EXTENSIONS':'0'}):
+            call(2,1,3,1) # Main thread disables materialization while coordinating a save.
+            kernel.current.ident=2
+            self.assertEqual(call(1,1,3,99),0)
+            call(2,1,3,2)
+            kernel.current.ident=1
+            self.assertEqual(call(1,1,3,99),1)
+            call(2,0,9,1) # Process policy is still shared.
+            kernel.current.ident=2
+            self.assertEqual(call(1,0,9,99),1)
+            call(2,1,3,0) # Background thread restores its own default.
+            kernel.current.ident=1
+            self.assertEqual(call(1,1,3,99),1)
+        self.assertEqual(events[-1]['io_type'],3)
+        self.assertEqual(events[-1]['kind'],'bsd')
+
+    def test_dataless_resolver_node_is_absent_without_creating_a_registration(self):
+        result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0,mib[2]={0,3},output[4]={11,22,33,44};unsigned long length=sizeof output;
+    long error=sys(202,(long)mib,2,(long)output,(long)&length,(long)"vfs.nspace.resolver",19,&failed);
+    if(error!=2||!failed||length!=sizeof output||output[0]!=11||output[3]!=44)return 90;
+    return 42;
+}''')
+        self.assertEqual(result['exitCode'],42)
+
     def test_what_real_xcodes_workspace_window_asks_this_kernel(self):
         # r73, real Xcode's workspace window and chooser: each answer is honest about this kernel, and no network family opens.
         result=self.native_guest(self.RAW_SYSCALL+r'''
@@ -767,7 +1254,9 @@ int main(void){
     if(sys(501,0,0,0,0,0,0,&failed)!=45||!failed)return 91;  /* necp_open: ENOTSUP. */
     if(sys(165,0,0,0,0,0,0,&failed)!=45||!failed)return 165;  /* quotactl: ENOTSUP. */
     failed=0;
-    if(sys(336,1,1,0,0,0,0,&failed)!=4||failed)return 92;    /* All pids, size only: this process. */
+    /* A size query reserves 20 additional PID slots. The filled buffer
+       below must still return just the one actual guest PID. */
+    if(sys(336,1,1,0,0,0,0,&failed)!=(1+20)*sizeof(pid)||failed)return 92;
     if(sys(336,1,1,0,0,(long)&pid,4,&failed)!=4||failed)return 93;
     if(pid!=sys(20,0,0,0,0,0,0,&failed))return 94;
     if(sys(202,(long)mib,2,(long)text,(long)&length,0,0,&failed)||failed)return 95;
@@ -923,6 +1412,9 @@ int main(void){
     unsigned value=7;unsigned long length=4;
     if(((int(*)(const char*,void*,unsigned long*,void*,unsigned long))N_sysctlbyname)("hw.cpufamily",&value,&length,0,0))return 90;
     if(value!=0||length!=4)return 91;
+    value=7;length=4;
+    if(((int(*)(const char*,void*,unsigned long*,void*,unsigned long))N_sysctlbyname)("hw.cpusubfamily",&value,&length,0,0))return 94;
+    if(value!=0||length!=4)return 95;
     int packages=7;length=4;
     if(((int(*)(const char*,void*,unsigned long*,void*,unsigned long))N_sysctlbyname)("hw.packages",&packages,&length,0,0))return 92;
     return packages==1?42:93;
@@ -957,7 +1449,7 @@ int main(void){
     def test_an_explicit_workloop_is_made_once_and_can_be_destroyed(self):
         result=self.native_guest(self.RAW_SYSCALL+r'''
 int main(void){
-    int failed=0;struct{int version,flags;unsigned long id;int rest[5];} p={1,0,0x4180,{0,0,0,0,0}};
+    int failed=0;struct{int version,flags;unsigned long id;int rest[5];} p={36,1,0x4180,{20,0,0,0,0}};
     if(sys(530,1,0,(long)&p,36,0,0,&failed)||failed)return 90;
     if(sys(530,1,0,(long)&p,36,0,0,&failed)!=17||!failed)return 91; /* EEXIST. */
     failed=0;if(sys(530,2,0,(long)&p,36,0,0,&failed)||failed)return 92;
@@ -965,6 +1457,25 @@ int main(void){
     return 42;
 }''')
         self.assertEqual(result['exitCode'],42)
+    def test_native_busy_workloop_release_preserves_knote_until_its_real_delete(self):
+        result=self.native_guest(self.RAW_SYSCALL+r'''
+int main(void){
+    int failed=0;struct{int version,flags;unsigned long id;int rest[5];} p={36,1,0x4180,{20,0,0,0,0}};
+    struct{unsigned long ident;short filter;unsigned short flags;unsigned qos;unsigned long udata;unsigned fflags,xflags;long data;unsigned long ext[4];} ev={7,-10,0x21,0x1900,0,0,0,0,{0,0,0,0}};
+    int(*kevent)(unsigned long,void*,int,void*,int,void*,void*,unsigned)=(void*)N_kevent_id;
+    if(sys(530,1,0,(long)&p,36,0,0,&failed)||failed)return 90;
+    if(kevent(p.id,&ev,1,0,0,0,0,0x20402))return 91;
+    if(sys(530,2,0,(long)&p,36,0,0,&failed)||failed)return 92;
+    if(kevent(p.id,0,0,0,0,0,0,0x20402))return 93; /* knote still retains workloop */
+    if(sys(530,2,0,(long)&p,36,0,0,&failed)!=22||!failed)return 94;
+    ev.flags=2;
+    if(kevent(p.id,&ev,1,0,0,0,0,0x20402))return 95;
+    if(kevent(p.id,0,0,0,0,0,0,0x20402)!=-1)return 96;
+    failed=0;
+    if(sys(530,1,0,(long)&p,36,0,0,&failed)||failed)return 97; /* id reusable */
+    return 42;
+}''',['_kevent_id'])
+        self.assertEqual(result['exitCode'],42,result.get('machTraps',[])[-8:])
     def test_real_thread_info_describes_the_running_thread(self):
         # Through real thread_info, as real caulk calls it.
         result=self.native_guest(r'''

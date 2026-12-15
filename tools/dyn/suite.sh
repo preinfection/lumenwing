@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every tests/arm64*.py once per emulator library; records exit code + last line. Usage: suite.sh <label> <LIBUNICORN_PATH>
 label=$1; lib=$2
-cd /mnt/c/Users/ekfb2/projects/macrun
+cd "$(dirname "$0")/../.." || exit 1
 export PYTHONPATH=/root/macrun-tools/arm64-deps PYTHONDONTWRITEBYTECODE=1 LIBUNICORN_PATH=$lib LUMENWING_FAST_MEMORY=${FAST:-0}
 out=/root/macrun-prof/suite-$label; mkdir -p $out; : > $out/summary.tsv
 for t in ${LIST:-tests/arm64*.py}; do

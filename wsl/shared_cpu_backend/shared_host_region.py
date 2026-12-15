@@ -28,6 +28,9 @@ def provider_class(base):
         def zero(self,offset,size):
             if self._backing is None:raise ValueError('Shared host region has retired')
             self._backing.zero(offset,size)
+        def write(self,offset,data):
+            if self._backing is None:raise ValueError('Shared host region has retired')
+            self._backing.write(offset,data)
         def __del__(self):
             # SharedBacking owns the FD/mapping. Live guest aliases retain it.
             self.anchor=None;self.region=None;self.shared_fd=None;self._backing=None

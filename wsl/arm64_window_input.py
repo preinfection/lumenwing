@@ -6,22 +6,12 @@ import json
 import os
 import pathlib
 import time
+from arm64_keyboard import KEY_TYPES, MAC_KEYCODES, translate_key
 from arm64_source_identity import source_token
 from arm64_window_input_fast import is_inotify_available, poll_input_fast
 
 MOUSE_TYPES = {'left-down': 1, 'left-up': 2, 'right-down': 3, 'right-up': 4, 'mouse-moved': 5, 'left-dragged': 6}
-KEY_TYPES = {'key-down': 10, 'key-up': 11}  # kCGEventKeyDown, kCGEventKeyUp
 DISPLAY_WINDOW = 0x7fffffff  # input from a whole-display compositor (arm64_ca_companion --context 0): hit-tested by route_display_input
-# Windows virtual key -> Mac virtual key code. Mac values from the real SDK header (MacOSX27.2.sdk HIToolbox Events.h, kVK_*),
-# Windows values from the public Win32 VK_* constants. Letters and digits are kVK_ANSI_* (US layout positions).
-_LETTERS = dict(zip('ASDFHGZXCVBQWERYT', (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11)))
-_LETTERS.update(dict(zip('OUIPLJKNM', (0x1F, 0x20, 0x22, 0x23, 0x25, 0x26, 0x28, 0x2D, 0x2E))))
-_DIGITS = {'1': 0x12, '2': 0x13, '3': 0x14, '4': 0x15, '6': 0x16, '5': 0x17, '9': 0x19, '7': 0x1A, '8': 0x1C, '0': 0x1D}
-MAC_KEYCODES = {ord(k): v for k, v in {**_LETTERS, **_DIGITS}.items()}
-MAC_KEYCODES.update({0x0D: 0x24, 0x09: 0x30, 0x20: 0x31, 0x08: 0x33, 0x1B: 0x35, 0x10: 0x38, 0x11: 0x3B, 0x12: 0x3A, 0x14: 0x39,
-                     0x25: 0x7B, 0x27: 0x7C, 0x28: 0x7D, 0x26: 0x7E, 0x2E: 0x75, 0x24: 0x73, 0x23: 0x77, 0x21: 0x74, 0x22: 0x79,
-                     0xBA: 0x29, 0xBB: 0x18, 0xBC: 0x2B, 0xBD: 0x1B, 0xBE: 0x2F, 0xBF: 0x2C, 0xC0: 0x32, 0xDB: 0x21, 0xDC: 0x2A,
-                     0xDD: 0x1E, 0xDE: 0x27})
 # A real Mac queues events while an app is busy. Here the guest polls only when it reaches the kernel, so a busy main thread or a stop can take minutes: at 10 s, real clicks on r72 were lost (19:10, 19:14). An old run's clicks are still refused by token and epoch.
 STALE_SECONDS = 300
 LOG_NAME = 'input-log.jsonl'  # Not *.json, so the mailbox never reads it as input.
@@ -90,7 +80,12 @@ TRACED_METHODS = ('-[NSApplication(NSEventRouting) sendEvent:]', '-[NSWindow(NSE
                   '-[NSControl mouseDown:]', '-[NSButton mouseDown:]', '-[NSCell trackMouse:inRect:ofView:untilMouseUp:]',
                   '-[NSWindow makeKeyWindow]', '-[NSWindow becomeKeyWindow]', '-[NSApplication(NSEventRouting) _handleMouseDown:]',
                   '-[NSWindow(NSEventRouting) _handleMouseDownEvent:isDelayedEvent:]', '-[NSWindow acceptsMouseMovedEvents]',
-                  '-[NSApplication(NSEventRouting) nextEventMatchingMask:untilDate:inMode:dequeue:]')
+                  '-[NSApplication(NSEventRouting) nextEventMatchingMask:untilDate:inMode:dequeue:]',
+                  '-[NSApplication _obtainKeyFocus]', '-[NSApplication _setHasKeyFocus:]', '-[NSApplication _hasKeyFocus]',
+                  '-[NSApplication _handleKeyFocusNotification:withEvent:]', '-[NSApplication _stealKeyFocusWithOptions:]',
+                  '-[NSApplication _setKeyWindow:]', '-[_NSGestureEnvironmentBase hasDelayedEvents]',
+                  '-[NSGestureRecognizer _enqueueDelayedEventsToSend]', '+[NSEvent _delayedEventMatchingMask:pull:]',
+                  '____NSGestureRecognizerSortAndSendDelayedEvents_block_invoke')
 TRACE_LIMIT = 2000
 
 
@@ -257,18 +252,53 @@ def _handle_requests_fast(kernel, folder, watcher):
         arm64_guest_watch.poll(kernel, folder)
 
 
+def _unique_fields(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError('duplicate input field')
+    return record
+
+
+def _read_record(path):
+    # Bound the existing read, including escaped UTF-16 and JSON framing.
+    # A bad record must not strand later names already taken by inotify.
+    with path.open('rb') as stream:
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        return None
+    try:
+        item = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return None
+    if type(item) is dict and type(item.get('event')) is str:
+        return item
+    return None
+
+
+def _valid_key_envelope(item):
+    window = item.get('window')
+    at = item.get('at')
+    return (type(window) is int and 0 <= window <= 0xffffffff
+            and type(at) in (float, int) and 0 <= at <= time.time() + STALE_SECONDS
+            and ('source_epoch' not in item or type(item['source_epoch']) is int)
+            and ('source_token' not in item or type(item['source_token']) is str))
+
+
 def _deliver_paths(kernel, folder, names):
     delivered = 0
     for number, path in enumerate(names):
         try:
-            click = json.loads(path.read_text())
+            click = _read_record(path)
             path.unlink()
         except FileNotFoundError:
+            continue
+        if click is None:
+            log_input(kernel, folder, action='dropped malformed input')
             continue
         # A slow guest need not replay every position a pointer passed through: only the last of a run of moves matters, as on a real Mac.
         if click.get('event') == 'mouse-moved' and number + 1 < len(names):
             try:
-                if json.loads(names[number + 1].read_text()).get('event') == 'mouse-moved':
+                if (_read_record(names[number + 1]) or {}).get('event') == 'mouse-moved':
                     continue
             except FileNotFoundError:
                 pass
@@ -296,7 +326,11 @@ def _deliver_paths(kernel, folder, names):
         if close:
             kernel.window_close_asked_at = time.time()  # a window the user closed is not brought back (reopen_when_windowless)
         if event is None and key is None and not wheel and not close:
-            raise ValueError(f'Viewer input has an unknown event: {click}')
+            log_input(kernel, folder, action='dropped unknown input event')
+            continue
+        if key is not None and not _valid_key_envelope(click):
+            log_input(kernel, folder, action='dropped key: invalid routing fields')
+            continue
         queued_at = click['at']
         if time.time() - queued_at > STALE_SECONDS:  # Older than any busy spell here: not a click the user still means.
             log_input(kernel, folder, action='dropped stale click', event=click['event'], queued_at=queued_at)
@@ -317,7 +351,13 @@ def _deliver_paths(kernel, folder, names):
         if window is None:
             log_input(kernel, folder, action='dropped click: no such window yet', window=click['window'], queued_at=queued_at)
             continue
-        owner = next((name for name, connection in server.connections.items() if window['endpoint'] in connection['endpoints']), None)
+        endpoint = window.get('endpoint')
+        owners = (name for name, connection in server.connections.items()
+                  if endpoint is not None and endpoint in connection['endpoints'])
+        owner = next(owners, None)
+        if key is not None and (owner is None or next(owners, None) is not None):
+            log_input(kernel, folder, action='dropped key: no unique connection', window=click['window'], queued_at=queued_at)
+            continue
         if owner is None:
             raise ValueError(f"Viewer click for window {click['window']} with no connection")
         if close:
@@ -335,12 +375,17 @@ def _deliver_paths(kernel, folder, names):
             server.post_scroll_event(owner, click['window'], click['x'], click['y'], lines)
             log_input(kernel, folder, action='delivered', event='scroll-wheel', x=click['x'], y=click['y'], window=click['window'], lines=lines, queued_at=queued_at)
         elif key is not None:
-            code = MAC_KEYCODES.get(click.get('vk'))
-            if code is None:
-                log_input(kernel, folder, action='dropped key: no Mac key code for Windows key', vk=click.get('vk'), queued_at=queued_at)
+            try:
+                translated = translate_key(click)
+            except ValueError as error:
+                vk = click.get('vk')
+                log_input(kernel, folder, action=f'dropped key: {error}', window=click['window'],
+                          vk=vk if type(vk) is int and 0 <= vk <= 255 else None, queued_at=queued_at)
                 continue
-            server.post_key_event(owner, key, code, click.get('chars', ''), click['window'], flags=click.get('flags', 0))
-            log_input(kernel, folder, action='delivered', event=click['event'], code=code, window=click['window'], queued_at=queued_at)
+            server.post_key_event(owner, translated.event_type, translated.code, translated.chars,
+                                  click['window'], flags=translated.flags)
+            log_input(kernel, folder, action='delivered', event=click['event'], code=translated.code,
+                      window=click['window'], queued_at=queued_at)
         else:
             extra = {}
             if event == 5:

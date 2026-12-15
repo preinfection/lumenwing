@@ -20,7 +20,13 @@ class BootstrapGrace:
     def tick(self):
         if not self.seconds or self.applied:return
         kernel=self.timers.kernel
-        if Path(kernel.main_path or '').name!='com.apple.CoreSimulator.CoreSimulatorService':return
+        path=kernel.main_path
+        # All processes reach this from timer polling. Their executable path
+        # is stable between execs; parse it only when that actual path changes.
+        role=self.__dict__.get('image_role')
+        if role is None or role[0]!=path:
+            role=self.image_role=(path,Path(path or '').name=='com.apple.CoreSimulator.CoreSimulatorService')
+        if not role[1]:return
         now=guest_time.monotonic_ns()
         if now<self.next_scan:return
         self.next_scan=now+100_000_000

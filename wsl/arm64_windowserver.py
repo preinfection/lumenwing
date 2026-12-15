@@ -21,6 +21,7 @@ class WindowServer:
         self.event_number=0
         self.mouse_presses={}
         self.hid_buttons=bytearray(32)
+        self.cursor_position=(0.0,0.0)
         # This server hosts one ordinary desktop on its one display. Space IDs
         # are server-owned identities; ordering adds a window to that desktop.
         self.desktop_space=1;self.desktop_members=set()
@@ -200,6 +201,18 @@ class WindowServer:
         out+=u32(64,0)+u32(65,first)+u32(66,other_psn[0])+u32(67,other_psn[1])
         for ident in range(68,76):out+=u32(ident,0)
         return out
+    def publish_pointer_position(self,point):
+        """Keep SkyLight's shared position in sync with the event's display point.
+
+        SLSCurrentInputPointerPosition (0x1826f0b28) widens two floats at
+        the start of the first 32006 mapping. SLSGetWindowMouseLocation
+        (0x1829b8ae8) subtracts the window origin from that global point.
+        """
+        self.cursor_position=point
+        pages=getattr(self,'shared_state',())
+        if pages and self.memory_alive(pages[:1]):
+            self.kernel.ports[pages[0]]['region'].write(0,struct.pack('<ff',*point))
+
     def post_mouse_event(self,owner,event_type,x,y,window,button=0,click_state=1,flags=0):
         """A real mouse event for connection `owner`, as event datagram type 0 (event_datagram_handler 0x1827f6afc accepts
         only type 0), at window-relative point (x, y) in points, top-left origin. Only called when a viewer asks for a
@@ -207,11 +220,10 @@ class WindowServer:
         CGSEventRecord). Returns the event number."""
         if event_type not in self.MOUSE_EVENT_TYPES:raise ValueError(f'Mouse event type {event_type} is not a mouse type')
         if window not in self.windows:raise ValueError(f'Mouse event for unknown window {window}')
-        glass=self.__dict__.get('carried_by',{}).get(window)
-        if glass in self.windows and self.windows[glass].get('origin') and self.windows[window].get('origin'):
-            # A drawn content window (publish_layout): its glass window takes the events, at the same screen point.
-            x+=self.windows[window]['origin'][0]-self.windows[glass]['origin'][0];y+=self.windows[window]['origin'][1]-self.windows[glass]['origin'][1]
-            window=glass
+        # publish_layout may draw a panel in its glass/shadow window's stacking
+        # position. That rendering relationship does not transfer event ownership.
+        # Live Xcode's _NSAlertPanel owns its buttons; redirecting its clicks to
+        # _NSGlassEffectWindow sends them to an unrelated background NSView.
         origin=self.windows[window].get('origin')
         if origin is None:raise ValueError(f'Mouse event for window {window} with no known position')
         pressed=event_type in (1,3,25)
@@ -230,13 +242,15 @@ class WindowServer:
         elif released:self.mouse_presses.pop(key,None)
         if (pressed or released) and 0<=button<len(self.hid_buttons):
             self.hid_buttons[button]=int(pressed)
-            if hasattr(self,'shared_state') and self.memory_alive(self.shared_state):
-                hid_page=self.kernel.ports[self.shared_state[1]]['region'].region
-                hid_page[self.HID_BUTTON_STATE_OFFSET+button]=self.hid_buttons[button]
+            if hasattr(self,'shared_state') and self.memory_alive(self.shared_state[1:]):
+                hid_page=self.kernel.ports[self.shared_state[1]]['region']
+                hid_page.write(self.HID_BUTTON_STATE_OFFSET+button,bytes((self.hid_buttons[button],)))
         number,click_state=sequence
         # 60 is read from the same record slot as 0 (+138, ldrsh in the encoder).
         mouse={0:number,60:number,1:click_state,2:255 if pressed or dragged else 0,3:button,91:window,92:window}
-        payload=self.encode_event_record(event_type,(origin[0]+x,origin[1]+y),(x,y),guest_time.mach_ticks(),flags,window,owner,mouse)
+        point=(origin[0]+x,origin[1]+y)
+        payload=self.encode_event_record(event_type,point,(x,y),guest_time.mach_ticks(),flags,window,owner,mouse)
+        self.publish_pointer_position(point)
         self.queue_datagram(owner,0,payload)
         self.kernel.record(dict(kind='input',action='mouse',type=event_type,window=window,x=x,y=y,button=button,event_number=number))
         return number
@@ -265,9 +279,19 @@ class WindowServer:
         sends a key the user pressed: this server never invents input. Key code: Mac kVK_* value; chars: the typed text."""
         if event_type not in self.KEY_EVENT_TYPES:raise ValueError(f'Key event type {event_type} is not a key type')
         if window not in self.windows:raise ValueError(f'Key event for unknown window {window}')
-        import time as _time
+        # A host-provided printable character sets the CGEvent Unicode override.
+        # With that override AppKit misses Command key equivalents (verified
+        # with Command-U and Command-1). Let the guest derive the character
+        # from the key code and modifiers in both phases of an ASCII chord.
+        # F1 through F20 also represent key equivalents, with a private-use
+        # character generated by the translator, never typed host text.
+        if len(chars) == 1 and ((flags & 0x100000 and ' ' <= chars <= '~')
+                                or (flags & 0x800000 and '\uf704' <= chars <= '\uf717')):
+            chars = ''
         self.queue_datagram(owner,0,self.encode_key_record(event_type,guest_time.mach_ticks(),flags,window,owner,keycode,chars))
-        self.kernel.record(dict(kind='input',action='key',type=event_type,window=window,keycode=keycode,chars=chars))
+        # Keep typed text in the event only, out of long-lived guest reports.
+        self.kernel.record(dict(kind='input',action='key',type=event_type,window=window,
+                                owner=owner,keycode=keycode,flags=flags,has_text=bool(chars)))
     SCROLL_WHEEL_EVENT_TYPE=22
     @staticmethod
     def scroll_fields(delta,unit):
@@ -306,7 +330,9 @@ class WindowServer:
         if origin is None:raise ValueError(f'Scroll event for window {window} with no known position')
         fields=self.scroll_fields(delta,unit)
         import time as _time
-        payload=self.encode_scroll_record(guest_time.mach_ticks(),flags,window,owner,(origin[0]+x,origin[1]+y),(x,y),fields)
+        point=(origin[0]+x,origin[1]+y)
+        payload=self.encode_scroll_record(guest_time.mach_ticks(),flags,window,owner,point,(x,y),fields)
+        self.publish_pointer_position(point)
         self.queue_datagram(owner,0,payload)
         self.kernel.record(dict(kind='input',action='scroll',window=window,x=x,y=y,delta=delta,unit=unit))
     @staticmethod
@@ -418,7 +444,8 @@ class WindowServer:
                 self.ca_transactions[(self.connections[connection]['endpoints'][0],transaction)]=bytes(uc.mem_read(data,length))
             except Exception as problem:self.ca_transaction_errors=getattr(self,'ca_transaction_errors',[])[-15:]+[repr(problem)] # Never disturb the guest from a hook.
         self.ca_transaction_hook=machine.hook_add(UC_HOOK_CODE,entered,begin=self.CA_COMMIT_ENTRY,end=self.CA_COMMIT_ENTRY)
-        machine.ctl_flush_tb() # A hook misses code already translated.
+        if not getattr(machine,'macrun_shared_backend',False):
+            machine.ctl_flush_tb() # Unicorn hooks miss previously translated code.
     def apply_ca_transaction(self,local,transaction):
         """The stream sls_transaction_commit_ca dropped (see CA_COMMIT_ENTRY), applied as 30429 applies one. None if there is none."""
         payload=getattr(self,'ca_transactions',{}).pop((local,transaction),None)
@@ -493,7 +520,8 @@ class WindowServer:
         # SetWindowOriginRelativeToWindow, but sends no order for 8, so the items never showed. Alerts and sheets are built the same way.
         # INFERRED, drawn only (AppKit is told nothing, so no visibility notice): such a content window is drawn in its own frame, in the
         # glass window's place in the stack, instead of the glass window (whose shadow margin would draw as an opaque box on a tile).
-        # The glass window takes the menu's events (CaptureOnlyEventRegion), so post_mouse_event sends events for 8 to 9, offset.
+        # Input keeps the published content window's identity and coordinates;
+        # the separate glass window supplies its stacking position only.
         carried={}
         for ident in stack:
             window=self.windows.get(ident) or {}
@@ -775,10 +803,15 @@ class WindowServer:
                 # (0x1826f0864), which reads one byte per button from the HID
                 # mapping. The real CGXUpdateScoreboard writes 0 on release
                 # (0x18274bd80) and 1 on press (0x18274bdb4).
-                self.shared_state=(self.new_memory(1040,'server state'),self.new_memory(968,'server state extension'))
-                hid_page=self.kernel.ports[self.shared_state[1]]['region'].region
-                start=self.HID_BUTTON_STATE_OFFSET
-                hid_page[start:start+len(self.hid_buttons)]=self.hid_buttons
+                # Replacing a single expired port must not strand the other
+                # page in a reader that still has it mapped.
+                state,hid=getattr(self,'shared_state',(None,None))
+                if not self.memory_alive((state,)):state=self.new_memory(1040,'server state')
+                if not self.memory_alive((hid,)):hid=self.new_memory(968,'server state extension')
+                self.shared_state=(state,hid)
+                self.publish_pointer_position(self.cursor_position)
+                hid_page=self.kernel.ports[self.shared_state[1]]['region']
+                hid_page.write(self.HID_BUTTON_STATE_OFFSET,self.hid_buttons)
             return dict(id=32106,body=b'',descriptors=[dict(name=name,disposition=20) for name in self.shared_state])
         if message['id']==34006:
             if message['body'] or message['descriptors']:raise ValueError('Malformed WindowServer state-table request')
@@ -1215,6 +1248,20 @@ class WindowServer:
             else:region.update(zip(fields,struct.unpack_from(form,body,16)))
             self.kernel.record(dict(kind='tracking-region',action=f"request {message['id']}",id=ident))
             return None
+        if message['id']==30225:
+            # SLSSetWindowEventShape 0x1829ac664, block 0x1829ac700..7b4 (Xcode's toolbar popover):
+            # MACH_SEND_MSG only, 60 bytes including one OOL descriptor. NDR, window ID, region byte count.
+            # Use the same window-region state as the transaction form, preserving the complete CGRegion.
+            body=message['body'];descriptors=message['descriptors']
+            if (len(body)!=16 or body[:8]!=bytes((0,0,0,0,1,0,0,0)) or message.get('remote')
+                    or len(descriptors)!=1 or descriptors[0].get('kind')!='ool'):
+                raise ValueError('Malformed WindowServer window-event-shape update')
+            ident,count=struct.unpack_from('<II',body,8);region=bytes(descriptors[0]['data'])
+            if count!=len(region) or count>1024*1024:
+                raise ValueError('Window event-shape byte count differs from its descriptor')
+            self.apply_transaction_operation('SetWindowEventShape',dict(window=ident,region=region))
+            self.kernel.record(dict(kind='window',action='set-event-shape',id=ident,bytes=count))
+            return None
         if message['id']==30226:
             # SLSSetKeyTranslationTableFromPtr 0x1829cb34c, block 0x1829cb4a8 (r52, real HIToolbox _ISSendWindowServerKeyboardLayoutUpdate): one-way, 56 bytes, one OOL block; body NDR + u32 size. Real __XSetKeyTranslationTable 0x182b3fdbc.
             # The layout bytes are kept as sent. Nothing translates keys through them here yet.
@@ -1501,7 +1548,7 @@ class WindowServer:
                     from arm64_display_timing import fixed_rate_page
                     region=(self.kernel.ports.get(self.refresh_timing_memory) or {}).get('region')
                     if region is not None:
-                        region.region[:144]=fixed_rate_page(dict(phase=0,period=round(1_000_000_000/self.DISPLAY['refresh'])))
+                        region.write(0,fixed_rate_page(dict(phase=0,period=round(1_000_000_000/self.DISPLAY['refresh']))))
                         self.kernel.record(dict(kind='display',action='nominal-refresh-page',display=ident,period=round(1_000_000_000/self.DISPLAY['refresh'])))
             if os.environ.get('LUMENWING_HOST_VBLANK_PAGE')=='1':
                 from arm64_display_timing import poll_refresh_page
@@ -1577,21 +1624,30 @@ class WindowServer:
             #    here (inferred: activation-dependent owners are not modelled).
             #  - outer CFDictionary: "WindowID" = CFNumber SInt32 of the window id (window+0), "Routing Records" = the array;
             #    serialized (CGSPropertyListCreateSerializedBytes) into the OOL reply above.
-            # Limits, stopped by name: overlapping ordered windows (no z-order is kept here) and a window without a known owner.
+            # Use the same level, sublevel and stack as publish_layout. A stack
+            # entry can represent the content carried by a glass window.
             # The real hit test also weighs the window's shape, alpha and event masks; this one uses SetWindowShape bounds.
             if len(message['body'])!=16 or message['descriptors']:raise ValueError('Malformed WindowServer routing-records query')
             x,y=struct.unpack_from('<ii',message['body'],8);hits=[]
-            for ident,window in sorted(self.windows.items()):
-                if not window.get('ordered'):continue
+            stack={ident:i for i,ident in enumerate(getattr(self,'stack',()))}
+            carried={glass:content for content,glass in getattr(self,'carried_by',{}).items()}
+            for ordered,outer in self.windows.items():
+                if not outer.get('ordered'):continue
+                ident=carried.get(ordered,ordered)
+                window=self.windows.get(ident)
+                if not window:continue
                 bounds=self.region_bounds(window.get('regions',{}).get('SetWindowShape',b''))
                 if bounds is None or window.get('origin') is None:continue # no geometry yet (see the window query above): it cannot be under the point
                 ox,oy=window['origin']
-                if ox<=x<ox+bounds[2] and oy<=y<oy+bounds[3]:hits.append((ident,window,ox,oy))
+                if ox<=x<ox+bounds[2] and oy<=y<oy+bounds[3]:
+                    order=(outer.get('level',0),outer.get('sublevel',0),stack.get(ordered))
+                    hits.append((order,ident,window,ox,oy))
             if not hits:
                 self.kernel.record(dict(kind='window',action='routing-records',x=x,y=y,hit=None))
                 return dict(id=30504,body=bytes((0,0,0,0,1,0,0,0))+struct.pack('<i',1000),descriptors=[])
-            if len(hits)>1:raise ValueError(f'Routing-records query at ({x},{y}) hits windows {[h[0] for h in hits]}; no window z-order is kept to pick the front one')
-            ident,window,ox,oy=hits[0]
+            if len(hits)>1 and any(h[0][2] is None for h in hits):
+                raise ValueError(f'Routing-records query at ({x},{y}) hits windows {[h[1] for h in hits]} with incomplete z-order')
+            _,ident,window,ox,oy=max(hits,key=lambda hit:hit[0])
             owner=next((n for n,c in self.connections.items() if window['endpoint'] in c['endpoints']),None)
             if owner is None:raise ValueError(f'Routing-records query at ({x},{y}) hits window {ident}, whose owning connection is not known')
             local=dict(X=float(x-ox),Y=float(y-oy))

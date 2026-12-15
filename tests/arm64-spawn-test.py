@@ -40,6 +40,52 @@ static int same(const char*a,const char*b){while(*b)if(*a++!=*b++)return 0;retur
 ProcessSupport=base.ProcessSupport;run=base.run;compile_guest=base.compile_guest
 
 class SpawnTests(unittest.TestCase):
+    def test_cancel_separate_preview_group(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as name,tempfile.TemporaryDirectory() as registry:
+            root=self.folder(name)
+            compile_guest(root,'Compiler',r"""int main(void){
+                unsigned long long started=NOW();
+                if(WRITE(8,"r",1)!=1)return 1;
+                while(NOW()-started<480000000ULL)GETPID();
+                return 2;
+            }""")
+            source=r"""int main(void){
+                int pid=-1,status=-1,fds[2];void *attr=0,*fa=0;char c=0;
+                char *argv[]={"compiler",0},*env[]={0};
+                if(PIPE(fds)||INIT(&attr)||FLAGS(&attr,2))return 80;
+                if(FA_INIT(&fa)||FA_DUP2(&fa,fds[1],8))return 81;
+                if(PSPAWN(&pid,"CHILD",&fa,&attr,argv,env))return 82;
+                CLOSE(fds[1]);
+                if(READ(fds[0],&c,1)!=1||c!='r')return 83;
+                if(KILL(-pid,0)||KILL(-pid,15))return 84;
+                if(WAIT(pid,&status,0)!=pid||status!=15)return 85;
+                if(KILL(-pid,0)!=-1||ERRNO!=3)return 86;
+                return 42;
+            }""".replace('CHILD',str(root/'Compiler'))
+            with patch.dict(os.environ,LUMENWING_PROC_REGISTRY=registry):
+                result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            self.assertEqual(result['exitCode'],42,result.get('stderr'))
+            self.assertEqual(result['childProcesses'][0]['signal'],15)
+
+    def test_start_suspended_until_parent_continues(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=self.folder(name)
+            compile_guest(root,'Child','int main(void){return 42;}')
+            source=r'''int main(void){
+                void *attr=0;
+                char *argv[]={"child",0},*env[]={0};
+                int pid=-1,status=-1;
+                if(INIT(&attr)||FLAGS(&attr,0x4180))return 1;
+                if(PSPAWN(&pid,"CHILD",0,&attr,argv,env))return 2;
+                if(WAIT(pid,&status,1)!=0)return 3;
+                if(KILL(pid,19))return 4;
+                if(WAIT(pid,&status,0)!=pid)return 5;
+                return status==(42<<8)?42:6;
+            }'''.replace('CHILD',str(root/'Child'))
+            result=run(compile_guest(root,'Parent',source),root,ProcessSupport(spawn_children=True))
+            self.assertEqual(result['exitCode'],42,result.get('error'))
+
     def folder(self,name):
         root=pathlib.Path(name)/'Test.app/Contents/MacOS';root.mkdir(parents=True);return root
     def test_fileport_dup2_inherits_the_open_file_and_rejects_other_ports(self):

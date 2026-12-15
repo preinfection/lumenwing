@@ -79,7 +79,7 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     render_seed_mode=int(os.environ.get('LUMENWING_CA_RENDER_SEED_MODE','0'))
     if render_seed_mode not in (0,1,2):p.error('Render seed mode must be 0 (original), 1 (track completion), or 2 (observe)')
     if clear_target and prepare_driver is None:p.error('Native transparent target initialization requires the Metal companion')
-    if not 1<=coalesce<=8:p.error('coalesced transaction bound must be 1–8')
+    if not 1<=coalesce<=32:p.error('coalesced transaction bound must be 1–32')
     if not 0<=args.context<=0xffffffff or args.window<1 or not 1<=args.width<=4096 or not 1<=args.height<=4096:p.error('context/window/dimensions out of bounds')
     if args.source_pid<0 or args.max_commits<0 or args.idle_seconds<0 or args.wall_seconds<1:p.error('PID/count/idle/wall limit out of bounds')
     if args.source_pid and args.apply_future_commits_now:p.error('saved-commit clock rebasing cannot be used with a live source PID')
@@ -174,7 +174,10 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     defines+=f'#define DISPLAY_MODE {int(args.context==0)}\n'
     atlas=args.context==0 and os.environ.get('LUMENWING_NATIVE_WINDOWS')=='1'
     defines+=f'#define DISPLAY_ATLAS {int(atlas)}\n'
-    background=float(os.environ.get('LUMENWING_DISPLAY_BACKGROUND','0.12'))
+    # Atlas tiles are separate opaque Windows surfaces. A translucent
+    # AppKit panel needs an appearance-matched backing behind its glyphs.
+    backing='0.925' if atlas and os.environ.get('LUMENWING_XCODE_APPEARANCE')=='Light' else '0.12'
+    background=float(os.environ.get('LUMENWING_DISPLAY_BACKGROUND',backing))
     if not 0<=background<=1:p.error('LUMENWING_DISPLAY_BACKGROUND must be 0..1')
     defines+=f'#define DISPLAY_BACKGROUND {background}\n'
     defines+=f'#define CLEAR_NATIVE_TARGET {int(clear_target)}\n'
@@ -187,6 +190,12 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
     skip_hidden=os.environ.get('LUMENWING_CA_SKIP_HIDDEN')=='1'
     if skip_hidden and not (args.context==0 and args.damage_only):p.error('LUMENWING_CA_SKIP_HIDDEN requires display mode (--context 0) and --damage-only')
     defines+=f'#define SKIP_HIDDEN_DRAWS {int(skip_hidden)}\n'
+    catchup=int(os.environ.get('LUMENWING_CA_CATCHUP_BEFORE') or 0)
+    if catchup:
+        captured=json.loads((args.source/'capture-format.json').read_bytes())
+        if not (args.context==0 and 0<catchup<captured['valid_count'] and captured['source_epoch']==args.source_pid):
+            p.error('Display catch-up requires an existing commit in the same live source')
+    defines+=f'#define CATCHUP_BEFORE {catchup}\n'
     defines+=f'#define PARTIAL_NATIVE_CLEAR {int(partial_clear)}\n'
     defines+=f'#define REPLAY_RECORDED_FRAME_TIME {int(replay_frame_time)}\n'
     defines+=f'#define RENDER_SEED_MODE {render_seed_mode}\n'
@@ -388,15 +397,21 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
             source_received_ns=S['inflight'].get('source_received_ns')
             source_to_publish=(published_ns-source_received_ns if meta['source_epoch_verified']
                                and type(source_received_ns) is int and 0<source_received_ns<=published_ns else None)
+            # With async readback the receipt may wait for the next frame.
+            # The marker ends renderer work. Only Windows can time the draw.
+            source_to_marker=(S['render_complete_ns']-source_received_ns
+                              if source_to_publish is not None and source_received_ns<=S['render_complete_ns'] else None)
             alpha_nonzero=pixels.alpha_nonzero if native_frame else args.width*args.height-pixels[3::4].count(0)
             nonzero=pixels.nonzero if native_frame else len(pixels)-pixels.count(0)
             previous_sha256=digest or hashlib.sha256(pixels).hexdigest()
             receipt=dict(meta,frame=name,sha256=previous_sha256,nonzero=nonzero,
+                         deferred_readback=S['deferred_readback'],
                          alpha_nonzero=alpha_nonzero,rgb_nonzero_bytes=nonzero-alpha_nonzero,inputs=S['inflight']['parts'],
                          timing_ns=dict(stage_to_apply=S['applied_ns']-S['staged_ns'] if S['applied_ns'] is not None and S['staged_ns'] is not None else None,
                                         apply_to_render=S['render_start_ns']-S['applied_ns'] if S['render_start_ns'] is not None and S['applied_ns'] is not None else None,
                                         render_to_marker=S['render_complete_ns']-S['render_start_ns'] if S['render_start_ns'] is not None else None,
                                         render_thread_cpu=S['render_cpu_elapsed'],
+                                        source_to_render_marker=source_to_marker,
                                         marker_to_publish=published_ns-S['render_complete_ns'],
                                         source_to_publish=source_to_publish,
                                         publish_interval=published_ns-previous_publish_ns if previous_publish_ns is not None else None))
@@ -424,7 +439,13 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                 with (args.out/'native.log').open('a') as log:log.write(text+'\n')
                 if text.startswith('LIVE_APPLIED='):
                     if atlas and feed.inflight:
-                        applied_contexts.add(feed.inflight['context'])
+                        # A mapped popup can precede the first commit with a
+                        # root layer. Avoid presenting its empty backing tile.
+                        context=feed.inflight['context']
+                        if text.rsplit(',',2)[-2]=='1':
+                            applied_contexts.add(context)
+                        else:
+                            applied_contexts.discard(context)
                     applied_ns=time.monotonic_ns()
                     render_start_ns=None
                     render_thread_cpu=None
@@ -462,7 +483,8 @@ def main(argv=None, *, prepare_driver=None, read_frame=None, renderer='software'
                                   render_cpu_elapsed=render_cpu_elapsed,render_calls=last_render_calls,commit_retimed=commit_retimed,
                                   coalesced=list(coalesced_indices),bounds=state.get('native_root_bounds'))
                     coalesced_indices.clear()
-                    if getattr(pixels,'deferred',False):deferred_frames.append((snapshot,pixels));continue
+                    snapshot['deferred_readback']=bool(getattr(pixels,'deferred',False))
+                    if snapshot['deferred_readback']:deferred_frames.append((snapshot,pixels));continue
                     publish_frame(snapshot,pixels)
         kernel.open_path=open_path;kernel.record=record
     arm64_ipc.IPCKernel.__init__=install

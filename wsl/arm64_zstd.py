@@ -1,5 +1,23 @@
 """Byte-exact in-memory Zstandard compression for local graphics transport."""
 import ctypes as c
+import sys
+
+try:
+    _uninitialized = c.pythonapi.PyByteArray_FromStringAndSize if sys.implementation.name == 'cpython' else None
+    if _uninitialized is not None:
+        _uninitialized.argtypes = [c.c_void_p, c.c_ssize_t]
+        _uninitialized.restype = c.py_object
+except AttributeError:
+    _uninitialized = None
+
+
+def _output_buffer(size):
+    if not 0 <= size < sys.maxsize:
+        raise ValueError('Graphics output buffer size is invalid')
+    # CPython's stable C API accepts NULL to allocate without a source copy.
+    # Only fully written bytes may escape: compression trims before exporting,
+    # and decompression requires an exact successful output length.
+    return _uninitialized(None, size) if _uninitialized is not None else bytearray(size)
 
 
 class Zstandard:
@@ -24,14 +42,15 @@ class Zstandard:
         return (c.c_ubyte * len(view)).from_buffer(view)
 
     def compress(self, data):
-        output = bytearray(self.bound(len(data)))
+        output = _output_buffer(self.bound(len(data)))
         written = self.encode(self.pointer(output), len(output), self.pointer(data), len(data), -3)
-        if self.is_error(written):
+        if self.is_error(written) or written > len(output):
             raise ValueError('Could not compress graphics payload')
-        return memoryview(output)[:written]
+        del output[written:]
+        return memoryview(output)
 
     def decompress(self, data, size):
-        output = bytearray(size)
+        output = _output_buffer(size)
         written = self.decode(self.pointer(output), size, self.pointer(data), len(data))
         if self.is_error(written) or written != size:
             raise ValueError('Compressed graphics payload does not match its declared size')

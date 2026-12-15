@@ -42,6 +42,19 @@ static int sync_port(u32 task,u32*port,void*lib){
  if(!allocate||!insert||allocate(task,1,port)||insert(task,*port,*port,21))return 121;
  return 0;
 }
+/* A captured context client port is an endpoint identity, not pixel storage.
+ * Register a real receive/send endpoint on the corresponding native context,
+ * using the same 40205 setup message sent by the source's QuartzCore. */
+static int context_client_port(u32 task,u32 server,u32*port,void*lib){
+ int(*allocate)(u32,int,u32*)=need(lib,"mach_port_allocate");int(*insert)(u32,u32,u32,u32)=need(lib,"mach_port_insert_right");
+ int(*task_name)(u32,int,u32*)=need(lib,"task_name_for_pid");int(*getpid_)(void)=need(lib,"getpid");
+ int(*mach)(void*,int,u32,u32,u32,u32,u32)=need(lib,"mach_msg");
+ u32 name=0;if(!allocate||!insert||!task_name||!getpid_||!mach)return 140;
+ if(allocate(task,1,port)||insert(task,*port,*port,20)||task_name(task,getpid_(),&name))return 141;
+ u32 message[16]={0x80000013u,64,server,0,0,40205,3,name,0,19u<<16,*port,0,19u<<16,0,0,19u<<16};
+ if(mach(message,1,64,0,0,0,0))return 142;
+ return 0;
+}
 static int surface_port(unsigned char*record,u64 size,void*(*copy)(void*,const void*,u64),u32*port){
  u32*f=(u32*)record;if(size<24||f[5]!=size-24||f[0]==0||f[1]==0)return 117;
  void*(*make)(void*,long,void*,void*)=need(cf_lib,"CFDictionaryCreateMutable");void*keys=need(cf_lib,"kCFTypeDictionaryKeyCallBacks"),*values=need(cf_lib,"kCFTypeDictionaryValueCallBacks");
@@ -61,12 +74,14 @@ static int surface_port(unsigned char*record,u64 size,void*(*copy)(void*,const v
 #endif
 #if DISPLAY_MODE
 #define DRAW_CONTEXT display_native
+#define CLIENT_PORT(src,e) do{int ck;FIND_CONTEXT(src,ck);if(!nclient[ck]){int stop=context_client_port(*task,nport[ck],&nclient[ck],lib);if(stop)return stop;}e=nclient[ck];}while(0)
 /* The native context for one source window context: an existing one, the first (unassigned) slot, or a new native context with its own port. */
 #define FIND_CONTEXT(src,k) do{k=-1;for(int i_=0;i_<ncount;i_++)if(nsrc[i_]==(src)){k=i_;break;} \
   if(k<0){if(ncount==1&&nsrc[0]==0)k=0;else{if(ncount>=64)return 128;void*c_=newctx(0);if(!c_)return 128;u32 p_=ctxport(c_);if(!p_||insert(*task,p_,p_,20))return 128; \
    nctx[ncount]=c_;nport[ncount]=p_;k=ncount++;}nsrc[k]=(src);}}while(0)
 #else
 #define DRAW_CONTEXT ctx
+#define CLIENT_PORT(src,e) do{if((src)!=source_context)return 143;if(!single_client){int stop=context_client_port(*task,port,&single_client,lib);if(stop)return stop;}e=single_client;}while(0)
 #endif
 int main(void){
  void *(*dlopen_)(const char*,int)=(void*)N_dlopen;sym=(void*)N_dlsym;
@@ -156,9 +171,11 @@ int main(void){
   * display draw. Measured 2026-12-06 on live Xcode: 4 of every 5 transactions were empty commits to unordered windows,
   * each costing a ~95 ms draw and readback, so the renderer fell up to 21 s behind and a click showed 14 s late. */
  u32 shown[64];u32 shown_n=0;int layout_dirty=1;int last_animating=1;
+ int pending_visible=0;
  double(*hidden_next_time)(void*)=need(qc,"CARenderUpdateGetNextTime");if(!hidden_next_time)return 129;
 #endif
 #endif
+ u32 nclient[64]={0},single_client=0;
  value("LIVE_NATIVE_CONTEXT=",ctxid(ctx));say("LIVE_READY\n");u32 expected=1,source_context=0;u64 retained_source_bytes=0;
  unsigned packet_wait=POLL_PACKET_US;
  unsigned group_count=0;double group_started=0;
@@ -208,7 +225,7 @@ int main(void){
 #endif
   u64 addr[128],size[128];u32 kind[128];int inline_in_message=0;int content_update=0;
   for(u32 i=0;i<h[7];i++){
-   u32 item[2];if(read_(fd,item,8)!=8||item[0]>5||!item[1]||item[1]>64*1024*1024)return 100;
+   u32 item[2];if(read_(fd,item,8)!=8||item[0]>6||!item[1]||item[1]>64*1024*1024)return 100;
    if(item[0]==0||item[0]==3)content_update=1; /* new backing-store or surface pixels: invisible to CA damage */
    if(item[0]==0||item[0]==3){retained_source_bytes+=(item[1]+16383u)&~16383u;if(retained_source_bytes>512ul*1024*1024){say("LIVE_RETAINED_MEMORY_LIMIT\n");return 110;}}
    kind[i]=item[0];size[i]=item[1];addr[i]=0;
@@ -261,6 +278,7 @@ int main(void){
      else if(kind[i]==3){u32 e=0;int stop=surface_port((unsigned char*)addr[i],size[i],copy_,&e);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
      else if(kind[i]==4){u32 e=0;int stop=sync_port(*task,&e,lib);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=18u<<16;d+=12;}
      else if(kind[i]==5){*(u32*)d=0;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;} /* MACH_PORT_NULL, as the source commit sent it */
+     else if(kind[i]==6){if(size[i]!=4||!*(u32*)addr[i])return 144;u32 e;CLIENT_PORT(*(u32*)addr[i],e);*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=19u<<16;d+=12;}
      else return 106;
     }
    }
@@ -275,6 +293,7 @@ int main(void){
     else if(kind[i]==3){u32 e=0;int stop=surface_port((unsigned char*)addr[i],size[i],copy_,&e);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;}
     else if(kind[i]==4){u32 e=0;int stop=sync_port(*task,&e,lib);if(stop)return stop;*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=18u<<16;d+=12;}
      else if(kind[i]==5){*(u32*)d=0;*(u32*)(d+4)=0;*(u32*)(d+8)=17u<<16;d+=12;} /* MACH_PORT_NULL, as the source commit sent it */
+     else if(kind[i]==6){if(size[i]!=4||!*(u32*)addr[i])return 144;u32 e;CLIENT_PORT(*(u32*)addr[i],e);*(u32*)d=e;*(u32*)(d+4)=0;*(u32*)(d+8)=19u<<16;d+=12;}
     else return 106;
    }
   }
@@ -293,12 +312,18 @@ int main(void){
   if(current==previous){say("LIVE_COMMIT_TIMEOUT\n");return 108;}
   say("LIVE_APPLIED=");number(h[2]);say(",");number(h[3]);say(",");number(source_context);say(",");number(current);say(",");number(root(ctx)!=0);say(",");number(retimed);say("\n");
   int draw_now=1;
+#if CATCHUP_BEFORE > 0
+  /* Restore the same source's full layer state after a viewer restart.
+   * Only the historical presentations are suppressed, never the commits. */
+  if(h[3]<CATCHUP_BEFORE)draw_now=0;
+#endif
 #if COALESCE_COMMITS > 1
-  /* Apply every message in order. Only drawing may be combined, with at most
-   * COALESCE_COMMITS transactions and 16.67 ms of transaction application.
-   * No sleep, fabricated frame, or source timestamp change is involved. */
+  /* Always apply in order. A popup can enqueue eight contexts per update.
+   * For larger opt-in batches allow up to 180 ms of application work before
+   * drawing. An empty queue always flushes immediately. No waiting for input. */
+  const double batch_seconds = COALESCE_COMMITS > 8 ? 0.180 : 0.016666667;
   if(!group_count)group_started=now();group_count++;
-  if(root(DRAW_CONTEXT)&&group_count<COALESCE_COMMITS&&now()-group_started<0.016666667){
+  if(root(DRAW_CONTEXT)&&group_count<COALESCE_COMMITS&&now()-group_started<batch_seconds){
    int policy=open_("/codex-live/render-policy",0);u32 ready=0;
    if(policy>=0){long count=read_(policy,&ready,4);close_(policy);if(count!=4)return 122;}
    if(ready)draw_now=0;
@@ -308,8 +333,11 @@ int main(void){
   /* Not shown, layout unchanged since the last draw: skip this draw when nothing on screen is animating (the pixels
    * would be identical) or when the next transaction is already queued (a draw follows at once). Otherwise draw, so a
    * displayed animation keeps advancing while the source commits only to hidden windows. */
-  if(draw_now&&drawn_once&&!layout_dirty){
-   int visible=0;for(u32 i=0;i<shown_n;i++)if(shown[i]==h[4])visible=1;
+  /* A visible transaction may have deferred its draw to this commit.
+   * A trailing hidden commit must flush it even when nothing animates. */
+  int visible=0;for(u32 i=0;i<shown_n;i++)if(shown[i]==h[4])visible=1;
+  if(!draw_now&&visible)pending_visible=1;
+  if(draw_now&&drawn_once&&!layout_dirty&&!pending_visible){
    if(!visible){
     u32 ready=0;
     if(last_animating){int policy=open_("/codex-live/render-policy",0);
@@ -317,6 +345,7 @@ int main(void){
     if(!last_animating||ready){draw_now=0;say("LIVE_HIDDEN_SKIP\n");}
    }
   }
+  if(draw_now)pending_visible=0;
 #endif
   if(!draw_now){say("LIVE_COALESCED=");number(h[2]);say("\n");}
   if(draw_now&&root(DRAW_CONTEXT)){

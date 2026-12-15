@@ -158,7 +158,7 @@ const only = process.argv[2];
   } else {
     const wr = require('child_process').spawnSync('wsl.exe', ['-e', 'bash', testShWsl], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
     const wout = (wr.stdout || '') + (wr.stderr || '');
-    check(/STEP1_OK/.test(wout), 'darling-additions: apply-darling-additions.sh --no-build patches all 17 components', wout);
+    check(/STEP1_OK/.test(wout), 'darling-additions: apply-darling-additions.sh --no-build patches all 19 components', wout);
     check(/STEP2_OK/.test(wout), 'darling-additions: re-running is idempotent and preserves .macrun-orig backups', wout);
     check(/STEP3_OK/.test(wout), 'darling-additions: build/install loop writes outputs and keeps .bak-macrun once', wout);
     check(wr.status === 0 && /STEP4_OK/.test(wout), 'darling-additions: C stubs (xar_get_safe_path, AX trust, hot-key stack, CATransform3D, drbg, os_log)', wout);
@@ -260,7 +260,8 @@ const only = process.argv[2];
       '    subprocess.run(["bash", str(REPO / "wsl/apply-darling-additions.sh"), "--manifest-only"], env=env_m, check=True)',
       '    manifest = json.loads((add_tmp / "manifest.json").read_text())',
       '    comps = {s["component"]: s for s in manifest["stubs"]}',
-      '    assert len(comps) == 17 and "_xar_get_safe_path" in comps["xar"]["symbols"] and "_OBJC_CLASS_$_SMAppService" in comps["ServiceManagement"]["symbols"], manifest',
+      '    assert len(comps) == 19 and "_xar_get_safe_path" in comps["xar"]["symbols"] and "_OBJC_CLASS_$_SMAppService" in comps["ServiceManagement"]["symbols"], manifest',
+      '    assert "CoreVideo" in comps and "_OBJC_CLASS_$_CoreThemeDocument" in comps["CoreThemeDefinition"]["symbols"], manifest',
       '    print("UILAT_4_OK")',
       '',
       '    # 5. framework_warm_load background worker + warm ExportTrie O(1) hits',
@@ -278,7 +279,7 @@ const only = process.argv[2];
       '    os.environ["LUMENWING_DARLING_MANIFEST"] = str(add_tmp / "manifest.json")',
       '    os.environ["LUMENWING_XCODE_FRAMEWORKS"] = str(tmp / "Frameworks")',
       '    st = fwl.wait_until_warm(10.0)',
-      '    assert st["completed"] and st["xcode_frameworks_warmed"] == 1 and st["darling_components"] == 17, st',
+      '    assert st["completed"] and st["xcode_frameworks_warmed"] == 1 and st["darling_components"] == len(comps), st',
       '    assert fwl.lookup_warm_path_symbol(fw_bin, "_warm_toolbar_symbol") == (0, 0x200, None)',
       '    padded_trie = trie + bytes(64)',
       '    et = dyld_cache.ExportTrie(padded_trie, 0x100000)',
@@ -296,7 +297,7 @@ const only = process.argv[2];
       '    # 6. arm64-experiment.py LUMENWING_WARM_FRAMEWORKS=1 default-on and =0 disable toggle',
       '    exp_path = str(REPO / "wsl/arm64-experiment.py")',
       '    for env_val, expected in ((None, True), ("0", False)):',
-      '        sub_env = dict(os.environ, LUMENWING_XCODE_FRAMEWORKS=str(tmp / "Frameworks"), LUMENWING_DARLING_MANIFEST=str(add_tmp / "manifest.json"))',
+      '        sub_env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(REPO / "wsl"), os.environ.get("PYTHONPATH", "")]), LUMENWING_XCODE_FRAMEWORKS=str(tmp / "Frameworks"), LUMENWING_DARLING_MANIFEST=str(add_tmp / "manifest.json"))',
       '        if env_val is None: sub_env.pop("LUMENWING_WARM_FRAMEWORKS", None)',
       '        else: sub_env["LUMENWING_WARM_FRAMEWORKS"] = env_val',
       '        out = subprocess.check_output(["python3", "-c", "import importlib.util, sys; s=importlib.util.spec_from_file_location(\'exp\', sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.WARM_FRAMEWORKS)", exp_path], env=sub_env, text=True).strip()',

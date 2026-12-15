@@ -15,7 +15,13 @@ import array,json,os,pickle,select,socket,struct,time
 SHARED_ENTRY_BOUND=4<<30 # memory entries shared from other tasks, mapped at once in one task (see the shared-memory-fd form)
 from arm64_ipc import Message,Right
 try:
-    from arm64_task_link_native_v2 import sweep_iter as _sweep_candidates
+    if os.environ.get('LUMENWING_CACHED_TASK_LINK_SWEEP')=='1':
+        try:
+            from arm64_task_link_sweep_cache import sweep_iter as _sweep_candidates
+        except ImportError:
+            from arm64_task_link_native_v2 import sweep_iter as _sweep_candidates
+    else:
+        from arm64_task_link_native_v2 import sweep_iter as _sweep_candidates
 except ImportError:
     _sweep_candidates=None
 
@@ -226,6 +232,9 @@ class Link:
             pid=port['pid'];port['transit_refs']=port.get('transit_refs',0)-1;port['send_transit']=port.get('send_transit',0)-1
             if port['urefs']<=0 and port['transit_refs']<=0 and k.__dict__.get('task_name_port')!=name:k.remove_port(name,port)
             return ('task_name',pid)
+        if port['kind']=='semaphore' and right.kind==17:
+            self.exported.setdefault(name,[0,0])[0]+=1
+            return ('semaphore',name,17)
         if port['kind'] not in ('guest','service'):raise ValueError(f"Cross-task transfer of a {port['kind']} right is not implemented, for {name:#x}: role {port.get('role')!r}, size {port.get('size')}, fields {sorted(port)}, kind {right.kind}, sending to {self.label!r}")
         self.exported.setdefault(name,[0,0])[right.kind==18]+=1
         return ('mine',name,right.kind)
@@ -392,6 +401,8 @@ class Link:
                 name=k.new_port('task_name',pid=pid,**({'task':k.SELF} if pid==k.guest_pid else {}));k.ports[name]['urefs']=0
                 if pid==k.guest_pid:k.task_name_port=name
                 else:names[pid]=name
+                if k.__dict__.get('task_metrics_store') is not None:
+                    from arm64_task_measure import bind;bind(k,name,pid)
             port=k.ports[name];port['transit_refs']=port.get('transit_refs',0)+1;port['send_transit']=port.get('send_transit',0)+1
             return Right(name,17,17)
         if form=='memory':
@@ -417,7 +428,7 @@ class Link:
         _,remote,kind=token
         name=self.proxies.get(remote)
         if name is None:
-            name=k.new_port('guest',receive=False,send=False,link=self,remote=remote,link_sends=0,link_onces=0,transit_refs=0,send_transit=0);k.ports[name]['urefs']=0
+            name=k.new_port('semaphore' if form=='semaphore' else 'guest',receive=False,send=False,link=self,remote=remote,link_sends=0,link_onces=0,transit_refs=0,send_transit=0);k.ports[name]['urefs']=0
             k._port(name);self.proxies[remote]=name
         port=k.ports[name]
         port['transit_refs']=port.get('transit_refs',0)+1
@@ -449,6 +460,10 @@ class Link:
         finally:self.arriving=outer
         return Right(name,16,16)
     # ----- wire events ---------------------------------------------------------------------------------
+    def on_semaphore(self,*args):
+        from arm64_semaphore_link import for_kernel
+        for_kernel(self.kernel).dispatch(self,*args)
+
     def on_msg(self,target,fields):
         if self._native_rpc_enabled:
             from arm64_native_rpc_observer import record
@@ -481,6 +496,9 @@ class Link:
         for _ in range(onces):
             k._discard_message(Message(0,0,0,0,0,b'',reply=Right(name,18,18)))
         k._check_no_senders(name)
+        if port['kind']=='semaphore' and not port.get('link'):
+            from arm64_semaphore_link import retire_unused
+            retire_unused(k,port,name)
     def on_bind(self,old,new):
         port=self.kernel.ports.get(old);self.log('bind',old=old,new=new,kind=(port or {}).get('kind'))
         if port is None:return
@@ -506,11 +524,16 @@ class Link:
         """The real port is gone: what this task holds is a dead name, and a dead-name request fires. xnu ipc_port_dnnotify."""
         k=self.kernel;port=k.ports.get(name)
         if port is None:return
+        semaphore=port['kind']=='semaphore'
         for field in ('link','remote','held'):port.pop(field,None)
         # xnu would hand the right to the port-destroyed request when its owner dies. The right, its queue and the request were all in the process that ended, so here it dies. Not measured as needed; recorded where it happens.
         if port.pop('request_moved',None):k.record(dict(kind='task-link',action='moved right with a port-destroyed request died with its task, not handed back',name=hex(name)))
         request=port.pop('request',None);k._mark_dead_name(port)
         if request:k._fire_dead_name(request['right'],name)
+        if semaphore:
+            for link in self.world.links:
+                if name in link.exported:
+                    link.send('dead',name);del link.exported[name]
 
 class TaskWorld:
     """The links of one kernel. Adds polling at trap entry and while every thread is idle; a run with no world pays nothing."""
@@ -525,29 +548,46 @@ class TaskWorld:
         return self.BACKGROUND_IDLE_SLICE
     def __init__(self,kernel):
         self.kernel=kernel;self.links=[];k=kernel
+        self.batch_poll=os.environ.get('LUMENWING_BATCH_TASK_LINK_POLL')=='1'
+        self.sweep_cache=None
+        if os.environ.get('LUMENWING_CACHED_TASK_LINK_SWEEP')=='1':
+            try:
+                from arm64_task_world_sweep_cache import SweepCache
+                self.sweep_cache=SweepCache()
+            except ImportError:pass
         kernel.task_world=self
         expire=k._expire;idle=k.expire_earliest_deadline;remove=k.remove_port
         def poll_then_expire():
             self.poll();expire()
         def poll_when_idle():
-            live=[link for link in self.links if not link.closed]
-            if not live:return idle()
-            # Measured, r78: with a real service alive beside real Xcode, this wait was the only idle path, and a click sat in the input folder unread.
+            # Input remains first: a ready click must not wait behind peer work.
             if os.environ.get('LUMENWING_INPUT_DIR'):
                 from arm64_window_input import poll_input
                 if poll_input(k):return
-            elif os.environ.get('LUMENWING_CHILD_WATCH') and hasattr(k,'poll_child_watch'):k.poll_child_watch()
+            # A send may already have observed EOF while filling buffered
+            # replies. Dispatch those replies and retire closed peers before
+            # deciding that an untimed wait has no possible wakeup.
+            self.poll()
+            if any(t.runnable() for t in getattr(k,'run_queue',())):return
+            live=[link for link in self.links if not link.closed]
+            if not live:return idle()
+            # Measured, r78: with a real service alive beside real Xcode, this wait was the only idle path, and a click sat in the input folder unread.
+            if not os.environ.get('LUMENWING_INPUT_DIR') and os.environ.get('LUMENWING_CHILD_WATCH') and hasattr(k,'poll_child_watch'):k.poll_child_watch()
             support=getattr(k,'__dict__',{}).get('process_support')
             if support is not None:support.poll_kill_request(k.guest_pid)
             now=guest_time.monotonic_ns();waits=[t.deadline for t in k.threads.values() if t.state=='blocked' and t.deadline is not None]
             timer=k.timers.next_deadline()
             if timer is not None:waits.append(timer)
+            semaphores=getattr(self,'semaphores',None)
+            if semaphores is not None:
+                timer=semaphores.next_deadline()
+                if timer is not None:waits.append(timer)
             soonest=min(waits) if waits else None
             if soonest is not None and soonest<=now:
                 # The deadline can belong to a Mach or kqueue timer while
                 # every thread is in an untimed wait. Service actual expiry
                 # before falling back to the thread-only idle path.
-                k.expire_due(now)
+                self.poll();k.expire_due(now)
                 return
             budget=k.idle_budget_end
             if budget is not None and now>budget:raise ValueError('Run time budget ended while every thread was idle, waiting for another task')
@@ -557,10 +597,15 @@ class TaskWorld:
             interval=self.idle_slice()
             pause=interval if soonest is None else min(interval,(soonest-now)/1e9)
             import arm64_sockets
-            _macrun_host_select([link.sock for link in live]+arm64_sockets.descriptors(k),[link.sock for link in live if link.outbox],[],pause)
+            # A parked select, kevent, socket, pipe or wait4 call is looked at
+            # again as soon as its descriptor is ready, not at its next tick.
+            import arm64_ready_wait
+            parked=arm64_ready_wait.waiting(k,now)
+            arm64_ready_wait.recheck(arm64_ready_wait.select_ready(_macrun_host_select,
+                [link.sock for link in live]+arm64_sockets.descriptors(k),[link.sock for link in live if link.outbox],parked,pause))
             self.poll()
         def remove_and_tell(name,port):
-            had_receive=port.get('receive');result=remove(name,port)
+            had_receive=port.get('receive') or (port['kind']=='semaphore' and not port.get('link'));result=remove(name,port)
             # A port-destroyed request kept the port alive: its proxies still lead to it.
             if had_receive and not port.get('in_transit') and not port.get('link'):
                 for link in self.links:
@@ -571,12 +616,29 @@ class TaskWorld:
     def add(self,sock,label):
         link=Link(self,sock,label);self.links.append(link);return link
     def poll(self):
-        for link in list(self.links):
-            link.poll()
-            if not link.closed:link.sweep()
+        semaphores=getattr(self,'semaphores',None)
+        if semaphores is not None:semaphores.poll()
+        links=list(self.links)
+        cache=getattr(self,'sweep_cache',None)
+        sweep_guard=cache.prepare(links,self.kernel.ports) if cache is not None else None
+        readable=None
+        if getattr(self,'batch_poll',False):
+            sockets=[link.sock for link in links if not link.closed]
+            readable=set(_macrun_host_select(sockets,[],[],0)[0]) if sockets else set()
+        for link in links:
+            # One readiness snapshot avoids a host select per idle peer on
+            # every guest trap. Buffered frames, queued writes, retry binds
+            # and EOF still use the ordinary ordered dispatch/disposal path.
+            # Data arriving after the snapshot wakes the next idle wait.
+            if (readable is None or link.closed or link.sock in readable or
+                    link.inbox or link.outbox or link.__dict__.get('retry_binds')):
+                link.poll()
+            if not link.closed and (sweep_guard is None or not sweep_guard.unchanged):link.sweep()
         process=self.kernel.__dict__.get('process_support')
         if process is not None:process.poll_children()
         import arm64_sockets;arm64_sockets.poll(self.kernel)
+        meter=self.kernel.__dict__.get('task_meter')
+        if meter is not None:meter.tick()
         if os.environ.get('LUMENWING_SIM_PROCESSES')=='1':
             import arm64_heap_trim
             try:arm64_heap_trim.poll_idle(self.kernel)
@@ -585,6 +647,10 @@ class TaskWorld:
     def lost(self,link):
         """The other task's process ended: every right into it is dead, and every right it held is released."""
         if link not in self.links:return
+        semaphores=getattr(self,'semaphores',None)
+        if semaphores is not None:semaphores.lost(link)
+        cache=getattr(self,'sweep_cache',None)
+        if cache is not None:cache.invalidate()
         self.links.remove(link);k=self.kernel;link.close_descriptors();link.sock.close()
         for name in list(link.proxies.values()):link.proxy_died(name)
         link.proxies.clear()
@@ -602,12 +668,21 @@ class TaskWorld:
         """
         k=self.kernel
         for name,port in list(k.ports.items()):
+            if k.ports.get(name) is port and port['kind']=='semaphore' and not port.get('link'):
+                k.destroy_semaphore(port)
+                k.remove_port(name,port)
             if k.ports.get(name) is port and port['kind']=='guest' and port.get('receive'):
                 k.remove_port(name,port)
     def carry(self):
         """This task execs in place. As xnu's ipc_task_reset, its port space ends: rights it held are released and ports it received on die, except its
         bootstrap port and the rights only passing through it (a child's inherited bootstrap port is a proxy here). What the next image's kernel needs."""
         k=self.kernel;self.poll()
+        semaphores=getattr(self,'semaphores',None)
+        if semaphores is not None and (semaphores.outgoing or semaphores.incoming or semaphores.waits):
+            raise ValueError('Exec with in-flight cross-task semaphore operations is not implemented')
+        for name,port in list(k.ports.items()):
+            if port['kind']=='semaphore' and not port.get('link'):
+                k.destroy_semaphore(port);k.remove_port(name,port)
         for link in self.links:
             if not link.flush(30):raise ValueError('exec while another task does not read its messages is not implemented')
         bootstrap=k.special_ports.get(4);boot=k.ports.get(bootstrap)
@@ -621,7 +696,7 @@ class TaskWorld:
         links=[];ports={}
         for name in keep:
             port=k.ports[name];sends=sum(l.exported.get(name,[0,0])[0] for l in self.links);onces=sum(l.exported.get(name,[0,0])[1] for l in self.links)
-            ports[name]=dict(owner=self.links.index(port['link']),remote=port['remote'],link_sends=port.get('link_sends',0),link_onces=port.get('link_onces',0),sends=sends,onces=onces)
+            ports[name]=dict(kind=port['kind'],owner=self.links.index(port['link']),remote=port['remote'],link_sends=port.get('link_sends',0),link_onces=port.get('link_onces',0),sends=sends,onces=onces)
         for link in self.links:
             for name in [n for n in link.exported if n not in keep]:
                 link.send('dead',name);del link.exported[name]
@@ -639,13 +714,15 @@ class TaskWorld:
             link=self.add(entry['sock'],entry['label']);link.inbox=entry['inbox'];link.incoming_fds=entry['fds'];link.proxies=entry['proxies'];link.exported=entry['exported'];link.closed=entry['closed']
         for name,entry in state['ports'].items():
             boot=name==state['bootstrap'] or name in state['registered']
-            k.ports[name]=dict(kind='guest',urefs=1 if boot else 0,receive=False,send=boot,link=self.links[entry['owner']],remote=entry['remote'],link_sends=entry['link_sends'],link_onces=entry['link_onces'],
+            k.ports[name]=dict(kind=entry.get('kind','guest'),urefs=1 if boot else 0,receive=False,send=boot,link=self.links[entry['owner']],remote=entry['remote'],link_sends=entry['link_sends'],link_onces=entry['link_onces'],
                                transit_refs=entry['sends']+entry['onces'],send_transit=entry['sends'])
             k._port(name)
         if state['bootstrap']:k.special_ports[4]=state['bootstrap']
         k.registered_ports=state['registered']
     def close_sockets(self):
         """In a forked child: these belong to the parent's kernel."""
+        cache=getattr(self,'sweep_cache',None)
+        if cache is not None:cache.close()
         for link in self.links:link.close_descriptors();link.sock.close()
         self.links=[]
 

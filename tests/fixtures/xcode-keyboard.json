@@ -1,0 +1,205 @@
+{
+  "synthetic": true,
+  "cases": [
+    {
+      "name": "Command+B",
+      "events": [
+        {"event": "key-down", "vk": 66, "flags": 1048576, "chars": "b", "window": 7},
+        {"event": "key-up", "vk": 66, "flags": 1048576, "chars": "b", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 11, "b", 7, 1048576],
+        [3, 11, 11, "b", 7, 1048576]
+      ]
+    },
+    {
+      "name": "Command+R",
+      "events": [
+        {"event": "key-down", "vk": 82, "flags": 1048576, "chars": "r", "window": 7},
+        {"event": "key-up", "vk": 82, "flags": 1048576, "chars": "r", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 15, "r", 7, 1048576],
+        [3, 11, 15, "r", 7, 1048576]
+      ]
+    },
+    {
+      "name": "Command+U",
+      "events": [
+        {"event": "key-down", "vk": 85, "flags": 1048576, "chars": "u", "window": 7},
+        {"event": "key-up", "vk": 85, "flags": 1048576, "chars": "u", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 32, "u", 7, 1048576],
+        [3, 11, 32, "u", 7, 1048576]
+      ]
+    },
+    {
+      "name": "Command+period",
+      "events": [
+        {"event": "key-down", "vk": 190, "flags": 1048576, "chars": ".", "window": 7},
+        {"event": "key-up", "vk": 190, "flags": 1048576, "chars": ".", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 47, ".", 7, 1048576],
+        [3, 11, 47, ".", 7, 1048576]
+      ]
+    },
+    {
+      "name": "Command+Shift+K",
+      "events": [
+        {"event": "key-down", "vk": 75, "flags": 1179648, "chars": "K", "window": 7},
+        {"event": "key-up", "vk": 75, "flags": 1179648, "chars": "K", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 40, "K", 7, 1179648],
+        [3, 11, 40, "K", 7, 1179648]
+      ]
+    },
+    {
+      "name": "Command+backslash",
+      "events": [
+        {"event": "key-down", "vk": 220, "flags": 1048576, "chars": "\\", "window": 7},
+        {"event": "key-up", "vk": 220, "flags": 1048576, "chars": "\\", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 42, "\\", 7, 1048576],
+        [3, 11, 42, "\\", 7, 1048576]
+      ]
+    },
+    {
+      "name": "F6",
+      "events": [
+        {"event": "key-down", "vk": 117, "flags": 0, "chars": "", "window": 7},
+        {"event": "key-up", "vk": 117, "flags": 0, "chars": "", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 97, "\uf709", 7, 8388608],
+        [3, 11, 97, "", 7, 0]
+      ]
+    },
+    {
+      "name": "F7",
+      "events": [
+        {"event": "key-down", "vk": 118, "flags": 0, "chars": "", "window": 7},
+        {"event": "key-up", "vk": 118, "flags": 0, "chars": "", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 98, "\uf70a", 7, 8388608],
+        [3, 11, 98, "", 7, 0]
+      ]
+    },
+    {
+      "name": "F8",
+      "events": [
+        {"event": "key-down", "vk": 119, "flags": 0, "chars": "", "window": 7},
+        {"event": "key-up", "vk": 119, "flags": 0, "chars": "", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 100, "\uf70b", 7, 8388608],
+        [3, 11, 100, "", 7, 0]
+      ]
+    },
+    {
+      "name": "Modified arrows",
+      "events": [
+        {"event": "key-down", "vk": 37, "flags": 1179648, "chars": "", "window": 7},
+        {"event": "key-up", "vk": 37, "flags": 1179648, "chars": "", "window": 7},
+        {"event": "key-down", "vk": 39, "flags": 524288, "chars": "", "window": 7},
+        {"event": "key-up", "vk": 39, "flags": 524288, "chars": "", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 123, "\uf702", 7, 11665408],
+        [3, 11, 123, "", 7, 11665408],
+        [3, 10, 124, "\uf703", 7, 11010048],
+        [3, 11, 124, "", 7, 11010048]
+      ]
+    },
+    {
+      "name": "Escape",
+      "events": [
+        {"event": "key-down", "vk": 27, "flags": 0, "chars": "", "window": 7},
+        {"event": "key-up", "vk": 27, "flags": 0, "chars": "", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 53, "\u001b", 7, 0],
+        [3, 11, 53, "", 7, 0]
+      ]
+    },
+    {
+      "name": "Option+Return",
+      "events": [
+        {"event": "key-down", "vk": 13, "flags": 524288, "chars": "\r", "window": 7},
+        {"event": "key-up", "vk": 13, "flags": 524288, "chars": "", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 36, "\r", 7, 524288],
+        [3, 11, 36, "", 7, 524288]
+      ]
+    },
+    {
+      "name": "Text with emoji",
+      "events": [
+        {"event": "key-down", "vk": 69, "flags": 0, "chars": "\u00e9\ud83d\ude42", "window": 8},
+        {"event": "key-up", "vk": 69, "flags": 0, "chars": "", "window": 8}
+      ],
+      "expected": [
+        [4, 10, 14, "\u00e9\ud83d\ude42", 8, 0],
+        [4, 11, 14, "", 8, 0]
+      ]
+    },
+    {
+      "name": "Repeated A",
+      "events": [
+        {"event": "key-down", "vk": 65, "flags": 0, "chars": "a", "window": 7},
+        {"event": "key-down", "vk": 65, "flags": 0, "chars": "a", "window": 7},
+        {"event": "key-down", "vk": 65, "flags": 0, "chars": "a", "window": 7},
+        {"event": "key-up", "vk": 65, "flags": 0, "chars": "", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 0, "a", 7, 0],
+        [3, 10, 0, "a", 7, 0],
+        [3, 10, 0, "a", 7, 0],
+        [3, 11, 0, "", 7, 0]
+      ]
+    },
+    {
+      "name": "Focus-loss releases",
+      "events": [
+        {"event": "key-down", "vk": 91, "flags": 1048576, "chars": "", "window": 7, "scan": 91},
+        {"event": "key-down", "vk": 16, "flags": 1179648, "chars": "", "window": 7, "scan": 54},
+        {"event": "key-down", "vk": 85, "flags": 1179648, "chars": "U", "window": 7},
+        {"event": "key-up", "vk": 85, "flags": 0, "chars": "", "window": 7},
+        {"event": "key-up", "vk": 16, "flags": 0, "chars": "", "window": 7, "scan": 54},
+        {"event": "key-up", "vk": 91, "flags": 0, "chars": "", "window": 7, "scan": 91}
+      ],
+      "expected": [
+        [3, 10, 55, "", 7, 1048576],
+        [3, 10, 60, "", 7, 1179648],
+        [3, 10, 32, "U", 7, 1179648],
+        [3, 11, 32, "", 7, 0],
+        [3, 11, 60, "", 7, 0],
+        [3, 11, 55, "", 7, 0]
+      ]
+    },
+    {
+      "name": "Control and two windows",
+      "events": [
+        {"event": "key-down", "vk": 17, "flags": 262144, "chars": "", "window": 7},
+        {"event": "key-down", "vk": 85, "flags": 262144, "chars": "\u0015", "window": 7},
+        {"event": "key-down", "vk": 85, "flags": 0, "chars": "u", "window": 8},
+        {"event": "key-up", "vk": 85, "flags": 0, "chars": "", "window": 8},
+        {"event": "key-up", "vk": 85, "flags": 262144, "chars": "", "window": 7},
+        {"event": "key-up", "vk": 17, "flags": 0, "chars": "", "window": 7}
+      ],
+      "expected": [
+        [3, 10, 59, "", 7, 262144],
+        [3, 10, 32, "\u0015", 7, 262144],
+        [4, 10, 32, "u", 8, 0],
+        [4, 11, 32, "", 8, 0],
+        [3, 11, 32, "", 7, 262144],
+        [3, 11, 59, "", 7, 0]
+      ]
+    }
+  ]
+}

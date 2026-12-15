@@ -4,6 +4,7 @@ The handler tests pin the layouts recorded in wsl/arm64_windowserver.py and that
 show that an inferred answer is right. Only the end-to-end test runs Apple's code, and it shows only that SkyLight sent these requests and
 carried on after each reply. No window, display or pixel is involved in any of this.
 """
+import ctypes
 import json
 import os
 import plistlib
@@ -20,7 +21,8 @@ sys.path.insert(0, str(ROOT / 'wsl'))
 from arm64_windowserver import WindowServer
 
 NDR = bytes((0, 0, 0, 0, 1, 0, 0, 0))
-CLIENT = Path('/mnt/c/Users/ekfb2/Documents/Codex/2026-11-03/do/work/claude-3/appkit')
+CLIENT = Path(os.environ.get('LUMENWING_APPKIT_CLIENT', ROOT / 'tests/fixtures/appkit'))
+C15_REQUEST = Path(os.environ.get('LUMENWING_C15_REQUEST', ROOT / 'tests/fixtures/c15-30430-request.json'))
 
 
 class Kernel:
@@ -63,6 +65,11 @@ def connect_body(name=b'org.example.app'):
 
 
 class Handlers(unittest.TestCase):
+    def c15_request(self):
+        if not C15_REQUEST.is_file() and 'LUMENWING_C15_REQUEST' not in os.environ:
+            self.skipTest('Set LUMENWING_C15_REQUEST to the captured c15-30430-request.json')
+        return json.loads(C15_REQUEST.read_text())['request']
+
     def setUp(self):
         self.kernel = Kernel()
         self.server = WindowServer(self.kernel)
@@ -196,7 +203,7 @@ class Handlers(unittest.TestCase):
 
     def test_30430_decodes_and_applies_the_whole_c15_transaction_then_replies(self):
         """c15's exact commit (18 operations ending 0xff): state is applied, the window is ordered front, reply 30530 rc 0."""
-        saved = json.loads(Path('/mnt/c/Users/ekfb2/Documents/Codex/2026-11-03/do/work/claude-3/ws/c15-30430-request.json').read_text())['request']
+        saved = self.c15_request()
         shape = struct.pack('<3I', 0x80000000, 2, 0x7fffffff)
         self.server.handle(request(30263, NDR + struct.pack('<IIIQI', 5, len(shape), 0x10000, 1, 0), [dict(kind='ool', data=shape)]))
         name = b'AppKitClient' + bytes(1)
@@ -284,7 +291,7 @@ class Handlers(unittest.TestCase):
         self.server.apply_transaction_operation('SetWindowOriginRelativeToWindow', dict(window=1, relative=8, x=285, y=286, option=0))
         self.assertEqual((self.server.windows[8]['origin'], self.server.windows[9]['origin']), ((685, 346), (610, 271)))
 
-    def test_a_menus_unordered_content_window_is_drawn_in_its_glass_windows_place_and_clicks_reach_the_glass(self):
+    def test_a_menus_unordered_content_is_drawn_in_its_glass_windows_place_without_redirecting_input(self):
         # New Project's menu (2026-12-07): 9 (glass, shadow) is ordered above 8 (the items), which places it, and 8 is never ordered.
         import json, os, tempfile
         shape = lambda w, h: struct.pack('<II', 0x80000000, 2) + struct.pack('<IIIIII', 0, 4, 0, w, h, 2) + struct.pack('<I', 0x7fffffff)
@@ -304,7 +311,8 @@ class Handlers(unittest.TestCase):
                 del os.environ['LUMENWING_CA_CAPTURE_DIR']
         self.assertEqual([(r['window'], r['context'], r['x'], r['y'], r['width'], r['height'], r['level']) for r in rows], [(8, 10, 685, 346, 152, 141, 101)])
         self.assertFalse(self.server.windows[8]['ordered'])  # drawn only: AppKit is told nothing
-        # A click on the drawn items goes to the glass window, which takes the menu's events, at the same screen point.
+        # Drawing in the glass window's stacking position does not change the
+        # input's target or its coordinates in the published content window.
         recorded = []
         self.server.queue_datagram = lambda *arguments: None
         self.server.encode_event_record = lambda *arguments: b''
@@ -312,7 +320,22 @@ class Handlers(unittest.TestCase):
         self.server.kernel.record = recorded.append
         try:self.server.post_mouse_event(1, 1, 76, 17, 8)
         finally:self.server.kernel.record = original
-        self.assertEqual([(e['window'], e['x'], e['y']) for e in recorded if e.get('action') == 'mouse'], [(9, 151, 92)])
+        self.assertEqual([(e['window'], e['x'], e['y']) for e in recorded if e.get('action') == 'mouse'], [(8, 76, 17)])
+
+    def test_modal_alert_input_keeps_the_panel_as_target_instead_of_its_glass_effect_window(self):
+        # Live Xcode H, 2026-12-09: NSApp's modalWindow is _NSAlertPanel 14;
+        # window 15 is AppKit._NSGlassEffectWindow. Redirecting 14 to 15 sends
+        # OK clicks to NSView/NSResponder mouseDown, never the alert's button.
+        self.server.windows[14] = dict(id=14, origin=(510, 144))
+        self.server.windows[15] = dict(id=15, origin=(435, 69))
+        self.server.carried_by = {14: 15}
+        encoded=[]
+        self.server.encode_event_record = lambda *args: encoded.append(args) or b'event'
+        self.server.queue_datagram = lambda *args: None
+        self.server.post_mouse_event(1, 1, 190, 268, 14)
+        self.assertEqual(encoded[0][1:3], ((700, 412), (190, 268)))
+        self.assertEqual(encoded[0][5], 14)
+        self.assertEqual(encoded[0][-1][91], 14)
 
     def test_set_window_warp_reads_its_mesh_size_from_a_real_dropped_stream(self):
         """Transaction 15 of xcode-wintest3-1207, read at sls_transaction_commit_ca entry: SetWindowWarp 0x11 is window, columns, rows (0x18273d404)."""
@@ -340,6 +363,33 @@ class Handlers(unittest.TestCase):
             self.server.handle(request(30429, bytes(too_long), [dict(kind='ool', data=b'')]))
         with self.assertRaisesRegex(ValueError, 'reply port'):
             self.server.handle(dict(request(30429, body, [dict(kind='ool', data=b'')]), remote=0x99))
+
+    def test_30225_toolbar_popover_preserves_and_replaces_its_event_region_without_reply(self):
+        self.server.windows[17]=dict(id=17)
+        body=bytes.fromhex('00000000010000001100000024000000')
+        region=bytes.fromhex('00000080020000000d000000040000000d000000570000005700000002000000ffffff7f')
+        self.assertIsNone(self.server.handle(request(30225,body,[dict(kind='ool',data=region)])))
+        self.assertEqual(self.server.windows[17]['regions']['SetWindowEventShape'],region)
+        replacement=struct.pack('<9i',-0x80000000,2,0,4,0,10,10,2,0x7fffffff)
+        self.server.handle(request(30225,body,[dict(kind='ool',data=replacement)]))
+        self.assertEqual(self.server.windows[17]['regions']['SetWindowEventShape'],replacement)
+        self.assertFalse(getattr(self.kernel,'enqueued',[]))
+
+    def test_30225_rejects_malformed_or_unknown_window_without_changing_state(self):
+        self.server.windows[17]=dict(id=17)
+        body=NDR+struct.pack('<II',17,4)
+        descriptor=dict(kind='ool',data=bytes(4))
+        bad=[request(30225,body[:-1],[descriptor]),
+             request(30225,bytes(8)+body[8:],[descriptor]),
+             request(30225,body,[]),
+             request(30225,body,[dict(kind='port',name=1)]),
+             request(30225,body,[dict(kind='ool',data=b'')]),
+             dict(request(30225,body,[descriptor]),remote=123),
+             request(30225,NDR+struct.pack('<II',99,4),[descriptor])]
+        for message in bad:
+            with self.subTest(message=message),self.assertRaises(ValueError):
+                self.server.handle(message)
+            self.assertEqual(self.server.windows[17],dict(id=17))
 
     def test_30562_says_no_keyboard_was_used_and_30226_keeps_the_layout(self):
         reply = self.server.handle(request(30562))
@@ -437,7 +487,7 @@ class Handlers(unittest.TestCase):
     def test_ordering_a_window_queues_912_visible_and_30117_delivers_it_once(self):
         """After c15's commit orders window 1, the connection that registered 912 has a record {1, 16, {912, seq, 0, wid}} queued.
         The client takes it by asking with 30117: reply 30217, one OOL buffer, NDR, u32 size (read from SkyLight's CGSSnarfAndDispatchDatagrams)."""
-        saved = json.loads(Path('/mnt/c/Users/ekfb2/Documents/Codex/2026-11-03/do/work/claude-3/ws/c15-30430-request.json').read_text())['request']
+        saved = self.c15_request()
         self.kernel.ports[1] = dict(kind='guest')
         endpoint = self.connect()['descriptors'][0]['name']
         shape = struct.pack('<3I', 0x80000000, 2, 0x7fffffff)
@@ -548,26 +598,69 @@ class Handlers(unittest.TestCase):
         self.assertEqual(post(1, 2, 12, 22, 1), 1)
         self.assertEqual(post(1, 1, 12, 22, 1), 4)
 
+    def test_pointer_matches_delivered_coordinates_before_dispatch(self):
+        self.server.windows[7]={'origin': (0, 24)}
+        name=self.server.handle(request(32006))['descriptors'][0]['name']
+        page=self.kernel.ports[name]['region']
+        page.write(8,b'untouched')
+        seen=[]
+        def receive(owner, kind, payload):
+            # The event token is big-endian. The shared display point is
+            # little-endian, matching SLSCurrentInputPointerPosition.
+            self.assertEqual(struct.unpack_from('>I',payload,28)[0],0x2c038)
+            point=struct.unpack_from('>ff',payload,32)
+            self.assertEqual(struct.unpack('<ff',ctypes.string_at(page.address,8)),point)
+            self.assertEqual(ctypes.string_at(page.address+8,9),b'untouched')
+            seen.append(point)
+        self.server.queue_datagram=receive
+        for event in (5,1,2):self.server.post_mouse_event(1,event,344,757,7)
+        self.server.post_mouse_event(1,6,-2.75,10.5,7)
+        self.server.post_scroll_event(1,7,2.5,13,1)
+        self.assertEqual(seen,[(344,781)]*3+[(-2.75,34.5),(2.5,37)])
+
+    def test_pointer_survives_late_mapping_and_independent_page_replacement(self):
+        self.server.windows[7]={'origin': (-120, 50)}
+        self.server.queue_datagram=lambda *args: None
+        def pages():
+            return [item['name'] for item in self.server.handle(request(32006))['descriptors']]
+        def read(name):
+            return struct.unpack('<ff',ctypes.string_at(self.kernel.ports[name]['region'].address,8))
+        self.server.post_mouse_event(1,5,18.5,8,7)
+        first,hid=pages()
+        self.assertEqual(read(first),(-101.5,58))
+        self.kernel.ports[hid]['kind']='dead'
+        self.server.post_mouse_event(1,1,23,31,7)
+        self.assertEqual(read(first),(-97,81))
+        same,new_hid=pages()
+        self.assertEqual(first,same)
+        self.assertNotEqual(hid,new_hid)
+        self.kernel.ports[first]['kind']='dead'
+        self.server.post_mouse_event(1,2,25,33,7)
+        self.assertEqual(ctypes.string_at(self.kernel.ports[new_hid]['region'].address+0x194,1),b'\x00')
+        replacement,same_hid=pages()
+        self.assertEqual(same_hid,new_hid)
+        self.assertEqual(read(replacement),(-95,83))
+
     def test_hid_button_state_survives_late_mapping_and_tracks_release(self):
         self.server.windows[1]={'origin': (0, 0)}
         self.server.queue_datagram=lambda owner, kind, data: None
         self.server.post_mouse_event(1, 3, 10, 20, 1)
         reply=self.server.handle(request(32006))
         hid_name=reply['descriptors'][1]['name']
-        page=self.kernel.ports[hid_name]['region'].region
-        self.assertEqual(page[0x194:0x196],b'\x00\x01')
+        page=self.kernel.ports[hid_name]['region'].address
+        self.assertEqual(ctypes.string_at(page+0x194,2),b'\x00\x01')
         self.server.post_mouse_event(1, 1, 10, 20, 1)
         self.server.post_mouse_event(1, 6, 12, 22, 1)
-        self.assertEqual(page[0x194:0x196],b'\x01\x01')
+        self.assertEqual(ctypes.string_at(page+0x194,2),b'\x01\x01')
         self.server.post_mouse_event(1, 4, 12, 22, 1)
-        self.assertEqual(page[0x194:0x196],b'\x01\x00')
+        self.assertEqual(ctypes.string_at(page+0x194,2),b'\x01\x00')
         self.kernel.ports[hid_name]['kind']='dead'
         replacement=self.server.handle(request(32006))['descriptors'][1]['name']
         self.assertNotEqual(replacement,hid_name)
-        new_page=self.kernel.ports[replacement]['region'].region
-        self.assertEqual(new_page[0x194:0x196],b'\x01\x00')
+        new_page=self.kernel.ports[replacement]['region'].address
+        self.assertEqual(ctypes.string_at(new_page+0x194,2),b'\x01\x00')
         self.server.post_mouse_event(1, 2, 12, 22, 1)
-        self.assertEqual(new_page[0x194:0x196],b'\x00\x00')
+        self.assertEqual(ctypes.string_at(new_page+0x194,2),b'\x00\x00')
 
     def test_29014_console_devices_is_one_kept_port_and_the_same_devices_dictionary_as_30456(self):
         """_XGetConsoleDevices (0x182b1f450): reply 29114, two descriptors: a send right to one server-kept port (the same
@@ -612,7 +705,7 @@ class Handlers(unittest.TestCase):
         """occl-4's exact query (predicate path, options 0x2a2/0x80007) after c15's commit: reply 30574 = OOL size 0, NDR,
         inline count, blob {offsets 12,-1,-1}; window section count 1 + entry offset; entry decoded field by field in the
         order of the client's decoder 0x182b16f40. Field values beyond the id, owner, pid, PSN and bounds are labelled inferences."""
-        saved = json.loads(Path('/mnt/c/Users/ekfb2/Documents/Codex/2026-11-03/do/work/claude-3/ws/c15-30430-request.json').read_text())['request']
+        saved = self.c15_request()
         self.kernel.ports[1] = dict(kind='guest')
         endpoint = self.connect()['descriptors'][0]['name']
         connection = next(n for n, c in self.server.connections.items() if endpoint in c['endpoints'])
@@ -815,6 +908,29 @@ class Handlers(unittest.TestCase):
         self.routing_setup([(3, (100, 50), (480, 352), 0x50)])
         reply = self.routing_query(99, 300)
         self.assertEqual((reply['id'], reply['body'], reply['descriptors']), (30504, NDR + struct.pack('<i', 1000), []))
+
+    def test_30404_hit_order_matches_display_level_sublevel_then_stack(self):
+        self.routing_setup([(3,(0,0),(700,500),0x50),(4,(10,10),(100,100),0x50)])
+        def hit():return plistlib.loads(self.routing_query(20,20)['descriptors'][0]['data'])['WindowID']
+        self.server.stack=[4,3]
+        self.assertEqual(hit(),3)
+        self.server.windows[4]['sublevel']=2
+        self.assertEqual(hit(),4)
+        self.server.windows[3]['level']=1
+        self.assertEqual(hit(),3)
+        self.server.stack=[3,4]
+        self.assertEqual(hit(),3)
+
+    def test_30404_panel_uses_content_identity_with_glass_stacking(self):
+        self.routing_setup([(3,(0,0),(700,500),0x50),(4,(10,10),(100,100),0x50),(5,(5,5),(110,110),0x50)])
+        self.server.windows[4]['ordered']=False
+        self.server.stack=[3,5]
+        self.server.carried_by={4:5}
+        inside=plistlib.loads(self.routing_query(24,25)['descriptors'][0]['data'])
+        self.assertEqual(inside['WindowID'],4)
+        self.assertEqual(inside['Routing Records'][0]['Location'],{'X':14,'Y':15})
+        outside=plistlib.loads(self.routing_query(8,7)['descriptors'][0]['data'])
+        self.assertEqual(outside['WindowID'],3)
 
     def test_30404_overlapping_windows_or_an_unknown_owner_stop_by_name(self):
         self.routing_setup([(3, (0, 0), (480, 352), 0x50), (4, (10, 10), (100, 100), 0x50)])

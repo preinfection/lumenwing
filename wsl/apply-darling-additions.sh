@@ -8,6 +8,7 @@
 #   components: AE AppKit CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox
 #               HIServices
 #               ServiceManagement Foundation CFNetwork xar corecrypto CloudKit
+#               CoreVideo CoreThemeDefinition
 #               (default: all existing Darling source additions)
 #   gap:<component> builds a standalone experimental gap library in the staging
 #   directory; it never replaces an installed Darling framework.
@@ -29,7 +30,7 @@ while [[ "$1" == --* ]]; do
   esac
 done
 COMPONENTS=("$@")
-[ ${#COMPONENTS[@]} -eq 0 ] && COMPONENTS=(AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit)
+[ ${#COMPONENTS[@]} -eq 0 ] && COMPONENTS=(AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit CoreVideo CoreThemeDefinition)
 
 # fresh LF copy of the additions
 rm -rf "$ADD"; mkdir -p "$ADD"
@@ -65,6 +66,8 @@ TARGETS = {
     'xar': ('src/external/xar/libxar.1.dylib', None, '/usr/lib/libxar.1.dylib'),
     'corecrypto': ('src/external/corecrypto/libcorecrypto.dylib', None, '/usr/lib/system/libcorecrypto.dylib'),
     'CloudKit': ('src/frameworks/CloudKit/CloudKit', None, '/System/Library/Frameworks/CloudKit.framework/Versions/A/CloudKit'),
+    'CoreVideo': ('src/frameworks/CoreVideo/CoreVideo', None, '/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo'),
+    'CoreThemeDefinition': ('src/frameworks/CoreThemeDefinition/CoreThemeDefinition', 'System/Library/PrivateFrameworks/CoreThemeDefinition.framework/Versions/A/CoreThemeDefinition', '/System/Library/PrivateFrameworks/CoreThemeDefinition.framework/Versions/A/CoreThemeDefinition'),
 }
 
 C_FUNC_RE = re.compile(r'^(?:extern\s+(?:"C"\s+)?)?(?:[A-Za-z_][A-Za-z0-9_\s\*]*?\s+)\*?([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{', re.M)
@@ -306,6 +309,8 @@ PY
     # NIBArchive (binary) nib reader
     place AppKit/nib/macrun-nibarchive.m $SRC/external/cocotron/AppKit/nib.subproj
     python3 $ADD/AppKit/nib/patch-nsnib.py $SRC/external/cocotron/AppKit/nib.subproj
+    backup $SRC/external/cocotron/AppKit/NSMenu.subproj/NSMenuItem.m
+    python3 $ADD/AppKit/nib/patch-menu-state.py $SRC/external/cocotron/AppKit/NSMenu.subproj/NSMenuItem.m
     # asset catalog (Assets.car) images for +imageNamed:
     place AppKit/assets/macrun-assetcatalog.m $SRC/external/cocotron/AppKit
     python3 $ADD/AppKit/assets/patch-nsimage.py $SRC/external/cocotron/AppKit
@@ -365,6 +370,34 @@ PY
     include_once $d/CloudKit.m '#include "macrun-constants.m"'
     grep -rq 'CKCurrentUserDefaultName' $d/*.m || include_once $d/macrun-constants.m 'NSString* const CKCurrentUserDefaultName = @"__defaultOwner__";'
     want src/frameworks/CloudKit/CloudKit ;;
+  CoreVideo)
+    d=$SRC/frameworks/CoreVideo
+    backup $d/src/constants.c; backup $d/include/CoreVideo/CVPixelBuffer.h
+    if ! cmp -s "$ADD/CoreVideo/macrun-plane-alignment.c" "$d/src/macrun-plane-alignment.c"; then
+      place CoreVideo/macrun-plane-alignment.c $d/src
+    fi
+    python3 $ADD/CoreVideo/patch-plane-alignment.py $d
+    want src/frameworks/CoreVideo/CoreVideo ;;
+  CoreThemeDefinition)
+    d=$SRC/frameworks/CoreThemeDefinition
+    # Preserve a pre-existing upstream/full implementation instead of replacing it.
+    if [ -f "$d/CMakeLists.txt" ] && ! grep -q 'macrun: loading surface' "$d/CMakeLists.txt"; then
+      echo 'CoreThemeDefinition already provided by Darling; preserving it'
+      continue
+    fi
+    mkdir -p "$d/include/CoreThemeDefinition"
+    for file in CoreThemeDefinition.h CoreThemeDefinition.m CMakeLists.txt; do
+      target=$d
+      [ "$file" != CoreThemeDefinition.h ] || target=$d/include/CoreThemeDefinition
+      if ! cmp -s "$ADD/CoreThemeDefinition/$file" "$target/$file"; then
+        place CoreThemeDefinition/$file $target
+      fi
+    done
+    if ! grep -q 'add_subdirectory(CoreThemeDefinition)' "$SRC/frameworks/CMakeLists.txt"; then
+      backup "$SRC/frameworks/CMakeLists.txt"
+      printf '\n# macrun: CoreThemeDefinition loading surface\nadd_subdirectory(CoreThemeDefinition)\n' >> "$SRC/frameworks/CMakeLists.txt"
+    fi
+    want src/frameworks/CoreThemeDefinition/CoreThemeDefinition System/Library/PrivateFrameworks/CoreThemeDefinition.framework/Versions/A/CoreThemeDefinition ;;
   gap:*|libobjc|libswiftDarwin|SoftLinking|libMobileGestalt|OSLog)
     gap_component="${c#gap:}"
     [[ "$gap_component" =~ ^[A-Za-z0-9_]+$ ]] || { echo "invalid gap component $c"; exit 1; }
@@ -401,8 +434,17 @@ for o in "${OUTPUTS[@]}"; do
   if [ -n "${DEST[$o]}" ]; then dest="$INST/${DEST[$o]}"
   else dest=$(find $INST -name "$name" -type f -not -path '*/Headers/*' | head -1); fi
   [ -z "$dest" ] && { echo "!! no installed copy of $name"; exit 1; }
-  [ -e "$dest.bak-macrun" ] || cp -a "$dest" "$dest.bak-macrun"
+  mkdir -p "$(dirname "$dest")"
+  if [ -e "$dest" ] && [ ! -e "$dest.bak-macrun" ]; then cp -a "$dest" "$dest.bak-macrun"; fi
   cp "$BUILD/$o" "$dest"
   echo "installed $name -> $dest"
+  if [ "$o" = src/frameworks/CoreThemeDefinition/CoreThemeDefinition ]; then
+    framework="$INST/System/Library/PrivateFrameworks/CoreThemeDefinition.framework"
+    mkdir -p "$framework/Versions/A/Headers"
+    cp "$ADD/CoreThemeDefinition/CoreThemeDefinition.h" "$framework/Versions/A/Headers/CoreThemeDefinition.h"
+    [ -e "$framework/Versions/Current" ] || ln -s A "$framework/Versions/Current"
+    [ -e "$framework/CoreThemeDefinition" ] || ln -s Versions/Current/CoreThemeDefinition "$framework/CoreThemeDefinition"
+    [ -e "$framework/Headers" ] || ln -s Versions/Current/Headers "$framework/Headers"
+  fi
 done
 emit_manifest

@@ -1,8 +1,20 @@
 import json,os,subprocess,sys,time
 from pathlib import Path
 root=Path('/root/macrun-prof');source=root/sys.argv[1]/'capture';out=root/sys.argv[2]
+early=all(os.environ.get(key)=='1' for key in ('LUMENWING_PRESTART_RENDERER','LUMENWING_INTERACTIVE',
+                                              'LUMENWING_DISPLAY_COMPOSITE','LUMENWING_NATIVE_WINDOWS'))
 while True:
     try:
+        if early and (source.parent/'renderer-source.json').is_file():
+            # The atlas has a fixed size. No window geometry is required
+            # during setup. CommitFeed still validates the actual source PID.
+            receipt=json.loads((source.parent/'renderer-source.json').read_text())
+            pid=receipt.get('pid')
+            if (type(pid) is int and pid>1 and receipt.get('source')==str(source.resolve())
+                    and Path('/proc',str(pid)).is_dir()):
+                header={'source_epoch':pid}
+                mapping=None
+                break
         header=json.loads((source/'capture-format.json').read_text())
         manifest=json.loads((source/'1-commit.json').read_text());mapping=manifest.get('window_mapping') or {}
         # The scroll benchmark's 480x632 first-launch window; LUMENWING_INTERACTIVE=1 takes Xcode's first ordered window at its own size.
@@ -11,8 +23,9 @@ while True:
                 (os.environ.get('LUMENWING_INTERACTIVE')=='1' and mapping.get('width',0)>=200 and mapping.get('height',0)>=150)):break
     except (OSError,ValueError):pass
     time.sleep(.5)
-print('Attaching verified actual Xcode source to native Windows presenter',header['source_epoch'],flush=True)
-context,size='1',(mapping['width'],mapping['height'])
+print('Preparing native Windows presenter for Xcode process',header['source_epoch'],flush=True)
+if mapping is not None:
+    context,size='1',(mapping['width'],mapping['height'])
 if os.environ.get('LUMENWING_DISPLAY_COMPOSITE')=='1':
     # The whole display (every Xcode window, menu and sheet where the WindowServer places it): arm64_ca_companion --context 0.
     try:display=json.loads((source/'windows.json').read_text())['display']

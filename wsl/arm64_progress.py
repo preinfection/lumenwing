@@ -100,7 +100,18 @@ class Reporter:
     def __init__(self,machine,bridge,live):
         self.machine=machine;self.folder=live.folder;self.kernel=live.kernel;self.result=live.result
         self.symbols=Symbols(bridge.loader) if bridge is not None and getattr(bridge,'loader',None) is not None else None
-        self.last_request=None;self.total_ns=0;self.reports=0;self.seen_events=None
+        self.last_request=None;self.total_ns=0;self.reports=0;self.seen_events=None;self.bridge=bridge
+    def host_calls(self):
+        """Running totals of the bridge's calls. Reports are only written at a stop, so pc is always at a host call: the totals show what is asked
+        often, and together with cpuSeconds whether the process worked or waited between two reports."""
+        bridge=getattr(self,'bridge',None);calls=dict(getattr(bridge,'quiet_counts',None) or {})
+        walk=getattr(bridge,'objc_walk',None)
+        if walk is not None:calls.update({'objc walks in guest code':walk.walks,'objc names not in the cache':walk.absent,'objc walks sent to the bridge':walk.fallbacks})
+        return calls
+    def remember(self,report):
+        """LUMENWING_PROGRESS_HISTORY=1 or a file <LUMENWING_LIVE_DIR>/progress-history-on: every report is also kept, in progress-history.jsonl."""
+        if os.environ.get('LUMENWING_PROGRESS_HISTORY')!='1' and not os.path.exists(os.path.join(self.folder,'progress-history-on')):return
+        with open(os.path.join(self.folder,'progress-history.jsonl'),'a') as stream:stream.write(json.dumps(report)+'\n')
     def frames(self):
         from unicorn import UcError
         from unicorn.arm64_const import UC_ARM64_REG_FP
@@ -135,11 +146,12 @@ class Reporter:
         report=dict(time=time.strftime('%Y-%m-%dT%H:%M:%S%z'),epoch=round(time.time(),3),thread=thread,
                     pc=named(self.machine.reg_read(UC_ARM64_REG_PC)&ADDRESS),lr=named(self.machine.reg_read(UC_ARM64_REG_LR)&ADDRESS),
                     frames=[named(address) for address in self.frames()],
-                    lastWindowServerRequest=self.request(),windowServerRequestCount=sum(row['count'] for row in counts))
+                    lastWindowServerRequest=self.request(),windowServerRequestCount=sum(row['count'] for row in counts),
+                    monotonic=round(time.monotonic(),3),cpuSeconds=round(time.process_time(),3),hostCalls=self.host_calls())
         spent=time.monotonic_ns()-started
         self.reports+=1;self.total_ns+=spent
         report.update(reports=self.reports,costMs=round(spent/1e6,2),totalCostMs=round(self.total_ns/1e6,2),pid=os.getpid())
-        self.write(report)
+        self.write(report);self.remember(report)
         self.total_ns+=time.monotonic_ns()-started-spent
 
 def enabled(folder):

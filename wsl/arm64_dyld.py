@@ -25,6 +25,20 @@ def view_bases(root,depth=5):
     if os.environ.get('LUMENWING_SIM_PROCESSES')!='1' or home and os.path.realpath(key[0])==os.path.realpath(home):return walk_bases(root,depth)
     if key not in _VIEW_BASES:_VIEW_BASES[key]=walk_bases(root,depth)
     return list(_VIEW_BASES[key])
+def directory_link_target(entry):
+    """Resolve a directory symlink without re-statting every ancestor on Linux."""
+    if not hasattr(os,'O_PATH'):
+        return os.path.realpath(entry.path) if entry.is_dir() else None
+    import errno
+    try:fd=os.open(entry.path,os.O_PATH|os.O_DIRECTORY|os.O_CLOEXEC)
+    except OSError as error:
+        if error.errno not in (errno.EINVAL,errno.ENOSYS,errno.ENOTSUP):raise
+        return os.path.realpath(entry.path) if entry.is_dir() else None
+    try:
+        try:return os.readlink(f'/proc/self/fd/{fd}')
+        except OSError:return os.path.realpath(entry.path)
+    finally:os.close(fd)
+
 def walk_bases(root,depth=5):
     """Real directories a library root's view covers: the root, plus targets of symlinks staged inside it near the top, as
     MobileDevice's root has for /Library/Apple/System. Such a link is part of the view, so it may leave the root's own tree."""
@@ -39,10 +53,9 @@ def walk_bases(root,depth=5):
                 for entry in entries:
                     try:
                         if entry.is_symlink():
-                            if entry.is_dir():
-                                target=os.path.realpath(entry.path)
-                                if target!=base and not target.startswith(base+os.sep) and target not in bases:
-                                    bases.append(target)
+                            target=directory_link_target(entry)
+                            if target is not None and target!=base and not target.startswith(base+os.sep) and target not in bases:
+                                bases.append(target)
                         elif entry.is_dir(follow_symlinks=False):
                             directories.append(entry.path)
                     except OSError:continue
@@ -400,6 +413,10 @@ class Loader:
         bundle=apps[-1] if apps else self.main.path.parent
         admitted=tuple(Path(b).resolve() for b in os.environ.get('LUMENWING_VIEW_BUNDLES','').split(':') if b) # the run's admitted bundles, as the file view has them
         self.allowed_roots=(*(Path(base) for root in self.roots for base in view_bases(root)),bundle,*admitted)
+        # Xcode builds bundles after the guest starts. Do not walk symlink
+        # targets in the writable tree or overlay system install names.
+        home=os.environ.get('LUMENWING_WRITABLE_ROOT')
+        self.product_root=Path(home).resolve() if home else None
         self.shared_cache=shared_cache; self.cached_images={}
         self.translation_cache=getattr(machine,'translation_cache',None)
         if self.translation_cache is not None:
@@ -427,6 +444,11 @@ class Loader:
         """Address of the main executable's Mach-O header in guest memory."""
         return min(vm for vm,size,off,length,prot in self.main.segments if off==0 and prot)+self.main.slide
     def resolve(self,name,image):
+        product_root=getattr(self,'product_root',None)
+        if product_root and name.startswith(('/var/root/','/private/var/root/')):
+            product=(product_root/name.lstrip('/')).resolve()
+            if product.is_relative_to(product_root/'private/var/root') and product.is_file():
+                return product
         if name.startswith('@loader_path/'): candidates=[image.path.parent/name[len('@loader_path/'):]]
         elif name.startswith('@executable_path/'): candidates=[self.main.path.parent/name[len('@executable_path/'):]]
         elif name.startswith('@rpath/'):
@@ -459,6 +481,8 @@ class Loader:
                 ident=loaded.install_name() if callable(getattr(loaded,'install_name',None)) else getattr(loaded,'info',{}).get('install_name')
                 if ident==name and getattr(loaded,'path',None) is not None: return loaded.path
         for path in resolved:
+            if product_root and name.startswith(('@loader_path/','@executable_path/','@rpath/')) and path.is_relative_to(product_root/'private/var/root') and path.is_file():
+                return path
             if any(path.is_relative_to(root) for root in self.allowed_roots) and path.is_file(): return path
         return None
     def check_registration(self,image):
@@ -508,8 +532,16 @@ class Loader:
             if proxy is not None:
                 if proxy not in self.images: self.images.append(proxy)
                 image.dependencies.append(proxy); continue
-            if self.shared_cache is not None and dependency['path'].startswith('/') and self.shared_cache.canonical(dependency['path']) in self.shared_cache.images:
-                image.dependencies.append(self.load_cached(self.shared_cache.canonical(dependency['path']))); continue
+            if self.shared_cache is not None and dependency['path'].startswith('/'):
+                # Most edges in a large framework graph name an image already
+                # loaded by its canonical install name. Keep proxy precedence,
+                # then reuse that exact image without resolving its name again.
+                cached=self.cached_images.get(dependency['path'])
+                if cached is not None:
+                    image.dependencies.append(cached);continue
+                canonical=self.shared_cache.canonical(dependency['path'])
+                if canonical in self.shared_cache.images:
+                    image.dependencies.append(self.load_cached(canonical));continue
             path=self.resolve(dependency['path'],image)
             if path is None:
                 if dependency['weak']:
@@ -554,6 +586,9 @@ class Loader:
     @property
     def native_runtime(self): return getattr(self.bridge,'native_runtime',False)
     def initialize(self):
+        from arm64_cache_headers import checked_headers
+        with checked_headers(self.shared_cache):return self._initialize()
+    def _initialize(self):
         self.check_registration(self.main)
         self.load_dependencies(self.main)
         if self.native_runtime and self.SYSTEM not in self.cached_images:
@@ -720,6 +755,45 @@ class Loader:
         # Recorded in the trace: a NULL here may be true, or may be a file this view lacks but a real Mac has.
         self.failed_opens.append(dict(path=name,mode=hex(mode),caller=hex(caller),reason=reason))
         self.last_error=f'dlopen({name}, 0x{mode:04X}): {reason}'; return 0
+    def missing_open_dependency(self,image,seen=None):
+        """Preflight a new dlopen closure before mapping or publishing any image.
+
+        A missing required descendant is an ordinary dlopen failure. Discover it
+        before map_library changes the image list, pager or Objective-C state;
+        a later successful open must not bind against a failed partial load.
+        Existing initialized/fixed images and explicit proxies retain precedence.
+        Unsupported formats and runtime operations still raise normally.
+        """
+        if seen is None:seen=set()
+        key=str(image.path)
+        if key in seen:return None
+        seen.add(key)
+        chain=self.__dict__.setdefault('load_chain',[]);chain.append(image)
+        try:
+            for dependency in image.info['libraries']:
+                name=dependency['path']
+                if self.bridge is not None and self.bridge.library(name) is not None:continue
+                canonical=self.shared_cache.canonical(name) if self.shared_cache is not None and name.startswith('/') else None
+                if canonical is not None and canonical in self.shared_cache.images:
+                    child=self.cached_images.get(canonical)
+                    if child is not None and child.path in self.fixed and child.path not in self.delayed:continue
+                    if child is None:child=self.shared_cache.image(canonical)
+                else:
+                    path=self.resolve(name,image)
+                    if path is None:
+                        if dependency['weak']:continue
+                        return f'Library not loaded: {name} (required by {image.path}); Reason: library not found'
+                    child=self.cache.get(path)
+                    if child is not None and child.path in self.fixed and child.path not in self.delayed:continue
+                    if child is None:
+                        try:child=Image(path,image_slide(len(self.images)),self.allow_arm64e)
+                        except UnavailableArchitecture:
+                            if dependency['weak']:continue
+                            raise
+                missing=self.missing_open_dependency(child,seen)
+                if missing:return missing
+            return None
+        finally:chain.pop()
     def open_native(self,name,caller,mode):
         """dyld's dlopen_from: cached images by install name or alias, then files in the view."""
         if (self.SYSTEM not in self.cached_images or self.cached_images[self.SYSTEM].path not in self.initialized) and not os.environ.get('LUMENWING_SIM_ROOT'):
@@ -733,7 +807,7 @@ class Loader:
                 if self.shared_cache.canonical(full) in self.shared_cache.images or self.resolve(full,self.main) is not None:name=full;break
             else:return self.open_failed(name,mode,caller,'Library not found'),None
         cached=self.shared_cache.canonical(name) if name.startswith('/') else None
-        before=len(self.images)
+        before=len(self.images);preview=None
         if cached in self.shared_cache.images:
             present=self.cached_images.get(cached)
             load=lambda:self.load_cached(cached)
@@ -743,12 +817,17 @@ class Loader:
             present=self.cache.get(path)
             if present is not None and hasattr(present,'sections') and present.path not in self.fixed: present=None
             self.bridge.recent[-1]['resolvedPath']=str(path) # recent also holds quiet calls, which events omits.
-            load=lambda:self.map_library(path)
+            load=lambda:self.map_library(path,preview)
         # dyld's getLoader skips the delayed list for RTLD_NOLOAD, and NOLOAD never activates an image.
         if mode&self.RTLD_NOLOAD:
             if present is None or present.path in self.delayed: return self.open_failed(name,mode,caller,'image not already loaded'),None
             image=present
         else:
+            if present is None or present.path in self.delayed:
+                preview=self.shared_cache.image(cached) if cached in self.shared_cache.images else self.cache.get(path)
+                if preview is None:preview=Image(path,image_slide(len(self.images)),self.allow_arm64e)
+                missing=self.missing_open_dependency(preview)
+                if missing:return self.open_failed(name,mode,caller,missing),None
             image=load()
             unfixed=[i for i in self.images if hasattr(i,'sections') and i.path not in self.fixed]
             self.partition_delay_loads(unfixed or self.images[before:],[image])

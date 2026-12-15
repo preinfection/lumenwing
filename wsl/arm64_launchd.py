@@ -123,6 +123,10 @@ def services_on_disk(path):
             else:raise ValueError(f'XPC service {folder}/{entry} has no Info.plist')
     return found
 SIM_LAUNCHD_NAME='com.apple.xpc.sim.launchd.macrun' # this launchd, as the simulator launchd of runtime daemons (LUMENWING_RUNTIME_DAEMONS)
+# Lookup flags with which libxpc names an instance (xpc_connection_set_instance): 4 measured from the
+# service-launch test's real libxpc client, 0x20 from real xcodebuild's DVTSourceControl Git connections.
+XPC_INSTANCE_LOOKUP_FLAGS=(4,0x20)
+
 class Launchd:
     def __init__(self,kernel):self.kernel=kernel;self.services={};self.requests=[];self.per_pid_services={}
     def calling_xpc_instance(self):
@@ -266,6 +270,15 @@ class Launchd:
                 raise ValueError(f'GetJob of a job this launchd runs ({label!r}) is not implemented')
             self.kernel.record(dict(kind='bootstrap',action='GetJob of an unknown job',label=label))
             return dict(id=0x20000000,body=encode_dictionary({'error':3}))
+        if message['id']==0x40000191:
+            request=decode_dictionary(bytes(message['body']),message['descriptors'])
+            if set(request)=={'stream','name'} and request['stream']=='com.apple.remoted.service':
+                # Local XCTest has no remoted publisher or remote device session.
+                # Explicitly decline this optional event lookup.
+                from arm64_scout import ENOTSUP
+                self.kernel.record(dict(kind='bootstrap',action='remote event unavailable',name=request['name']))
+                return dict(id=0x20000000,body=encode_dictionary({'error':ENOTSUP}))
+            raise ValueError(f'Unsupported launchd event lookup: {request}')
         if message['id'] in (0x40000193,0x10000196):
             # XPC event publisher, read 2026-11-30 from real libxpc _xpc_event_publisher_activate (0x184b89870, 0x184b8995c). Routine 403 (domain 4,
             # {stream}) is answered by the publisher's handler at 0x184b8a0fc, which reads "events" (an array with an even count: pairs of uint64,
@@ -407,6 +420,15 @@ class Launchd:
             if request['name'] in self.__dict__.get('launched_services',{}):raise ValueError(f"xpc_connection_kill of launched service {request['name']!r} is not implemented")
             return dict(id=0x20000000,body=encode_dictionary({'error':3}))
         if message['id']==0x400002c8:
+            if set(request)=={'pid'}:
+                # libxpc __xpc_connection_copy_attrs 0x184b7ed1c: peer PID form, used by
+                # NSFileAccessArbiter. An ordinary client has no launchd job attributes.
+                # The real client explicitly treats error 113 as absent (0x184b7ee84).
+                pid=request['pid']
+                if type(pid) is not int or pid<=0:raise ValueError('Invalid peer PID in launchd attribute query')
+                if any(job.get('pid')==pid for job in self.__dict__.get('launched_services',{}).values()):
+                    raise ValueError(f'Launchd attributes for managed service PID {pid} need implementation')
+                return self.success({'error':113})
             # Routine 712, real libxpc launch_version_for_user_service_4coresim, from real CoreDevice, r70: the version of a service in the user domain. No such service runs here, so the same answer as an absent name in a lookup below. Any other request shape stops by name.
             if set(request)!={'handle','name','type'} or request.get('type')!=2 or request.get('handle')!=0:raise ValueError(f'Launchd routine 712 form {request} is not implemented')
             # Read from real libxpc 0x184b84394..: the reply's "attrs" dictionary, its "version" string, strdup'd for the caller. Real CoreSimulator's
@@ -450,11 +472,15 @@ class Launchd:
             if name in self.services:raise ValueError(f'Second check-in of {name!r} is not implemented')
             port=self.kernel.new_port('guest',receive=True,send=True,checked_in=True);self.kernel._port(port);self.services[name]=port
             return self.success({'error':0,'port':MachRecv(port)},[dict(name=port,disposition=16)])
-        if (message['id']==0x40000324 and request.get('type')==5 and request.get('flags')==4
+        if (message['id']==0x40000324 and request.get('type')==5 and request.get('flags') in XPC_INSTANCE_LOOKUP_FLAGS
                 and isinstance(request.get('name'),str) and isinstance(request.get('instance'),str)
                 and re.fullmatch(r'[0-9a-f]{32}',request['instance'])):
             # Measured from libxpc's xpc_connection_set_instance lookup. The
             # UUID selects an instance of the bundle that declares this name.
+            # Flags 0x20: real xcodebuild -scmProvider xcode (DVTSourceControl) opens two connections to the
+            # _MultipleInstances Git service, each with its own instance (2026-12-12, scm-svc-diag-1212-9JMD).
+            # Served by one by-name child, the createLocalRepository connection died with the instance that
+            # answered operationsFinishedWithReply: and exited, so no package mirror was ever made.
             from arm64_service_launch import launch_xpc_instance
             port=launch_xpc_instance(self,request['name'],request['instance'])
             if port is not None:
@@ -532,6 +558,10 @@ class Launchd:
         self.services.update({key:self.windowserver.port for key in ('com.apple.windowserver.active','com.apple.windowserver')})
         from arm64_launchservices import LaunchServices # Claude 3: XPC peer stand-in; requests stop by name until derived.
         self.launchservices=LaunchServices(self.kernel);self.services[LaunchServices.LABEL]=self.launchservices.port
+        if os.environ.get('LUMENWING_POWER_ASSERTIONS')=='1':
+            from arm64_power import PowerAssertions
+            self.power=PowerAssertions(self.kernel)
+            self.services[self.power.LABEL]=self.power.port
         if os.environ.get('LUMENWING_DISKARBITRATION')=='1': # Opt-in: a DiskArbitration server with no disks (arm64_diskarbitration). Real simdiskimaged stops without one.
             from arm64_diskarbitration import DiskArbitration
             self.diskarbitration=DiskArbitration(self.kernel);self.services[DiskArbitration.LABEL]=self.diskarbitration.port

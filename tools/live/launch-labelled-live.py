@@ -1,5 +1,6 @@
 import fcntl, json, os, signal, subprocess, sys, time
 from pathlib import Path
+from runtime_options import select_runtime
 old=Path('/mnt/c/Users/ekfb2/Documents/Codex/2026-11-26/c/work')
 work=Path(os.environ.get('LUMENWING_LIVE_RUN_DIR') or Path(__file__).parent)  # where the run receipt goes
 repo=Path(__file__).resolve().parents[2]  # this Lumenwing checkout (was the old macrun tree)
@@ -18,6 +19,18 @@ out=prof/(sys.argv[1] if len(sys.argv)>1 else 'xcode-labelled-buffered-live-1')
 stream=sys.argv[2] if len(sys.argv)>2 else 'labelled-buffered-stream.json'
 if out.exists():raise FileExistsError(out)
 processes=[]
+group=None
+parent_group=None
+if env.get('LUMENWING_XCODE_MEMORY_GIB'):
+    memory_gib=int(env['LUMENWING_XCODE_MEMORY_GIB'])
+    if not 4<=memory_gib<=12:raise ValueError('Xcode memory budget must be 4..12 GiB')
+    parent_group=Path('/sys/fs/cgroup')/Path('/proc/self/cgroup').read_text().strip().split('::',1)[1].lstrip('/')
+    group=Path('/sys/fs/cgroup')/('lumenwing-'+out.name)
+    group.mkdir()
+    (group/'memory.high').write_text(str((memory_gib-2)*(1<<30)))
+    (group/'memory.max').write_text(str(memory_gib*(1<<30)))
+    (group/'memory.swap.max').write_text(str(32*(1<<30)))
+    (group/'cgroup.procs').write_text(str(os.getpid()))
 def interrupted(signum,frame):raise KeyboardInterrupt()
 signal.signal(signal.SIGTERM,interrupted)
 try:
@@ -34,11 +47,13 @@ try:
                           LUMENWING_PAC_LIBRARY='/root/macrun-tools/unicorn-fast/libmacrun_pac_service.so',LUMENWING_NATIVE_PAC_INTERRUPT='1',LUMENWING_NATIVE_CLOCK='1')
     if env.get('LUMENWING_TEST_SOURCE_BRANCH_CACHE')=='1':source_env.update(LUMENWING_LAZY_FILL_RESTORE='1',LUMENWING_BTI_FLAGLESS='1',LUMENWING_KEEP_JMP_ON_MAP='1')
     if env.get('LUMENWING_TEST_SOURCE_QUANTUM'):source_env['LUMENWING_NATIVE_QUANTUM']=env['LUMENWING_TEST_SOURCE_QUANTUM']
+    source_env=select_runtime(source_env)
     source=subprocess.Popen([sys.executable,'-u',os.environ.get('LUMENWING_TEST_SOURCE_HARNESS',str(Path(__file__).parent/'capture-profiled-source.py'))],env=source_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,start_new_session=True)
     processes.append(source)
     source_path=Path(source.stdout.readline().strip())
     if source_path.parent!=prof or not source_path.name.startswith('macrun-xcode-scroll-trace-'):raise RuntimeError(str(source_path))
-    receipt=dict(source=str(source_path),output=str(out),launcher_pid=os.getpid(),source_harness_pid=source.pid,stream=str(old/stream))
+    receipt=dict(source=str(source_path),output=str(out),launcher_pid=os.getpid(),source_harness_pid=source.pid,stream=str(old/stream),
+                 cgroup=str(group) if group is not None else None)
     (work/'labelled-live-processes.json').write_text(json.dumps(receipt,indent=2))
     print(json.dumps(receipt),flush=True)
     if env.get('LUMENWING_INPUT_STREAM_DESCRIPTOR'):
@@ -58,6 +73,7 @@ try:
                           LUMENWING_TCG_DYLD='1',LUMENWING_NATIVE_SELECTOR='1',LUMENWING_METAL_MIRROR_DIRTY='1',
                           LUMENWING_TEST_SETTERS='/root/macrun-tools/unicorn-fast/libmacrun_metal_batch_abi6_dirty.so',
                           LUMENWING_METAL_NATIVE_SETTERS='/root/macrun-tools/unicorn-fast/libmacrun_metal_batch_abi6_dirty.so')
+    render_env=select_runtime(render_env)
     renderer=subprocess.Popen([sys.executable,'-u',os.environ.get('LUMENWING_TEST_RENDER_HARNESS',str(old/'render-fixed-scroll.py')),source_path.name,out.name,stream],env=render_env,start_new_session=True)
     processes.append(renderer)
     resume=None
@@ -76,3 +92,12 @@ finally:
             os.killpg(process.pid,signal.SIGTERM)
             try:process.wait(timeout=15)
             except subprocess.TimeoutExpired:os.killpg(process.pid,signal.SIGKILL);process.wait()
+    if group is not None:
+        (parent_group/'cgroup.procs').write_text(str(os.getpid()))
+        # A guest may park on a diagnostic boundary after SIGTERM while its
+        # wrapper exits. The fresh, owned cgroup also contains those descendants.
+        if (group/'cgroup.procs').read_text().strip():
+            (group/'cgroup.kill').write_text('1')
+        for _ in range(50):
+            try:group.rmdir();break
+            except OSError:time.sleep(.1)

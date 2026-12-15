@@ -229,7 +229,10 @@ class IPCKernel(ThreadedMachVM):
             return dict(kind='port',name=name,disposition=PORT_DISPOSITIONS.get(disposition,17),right=None,
                         dead=True,move_dead=name!=0xffffffff and disposition!=19)
         right=self._right(name,disposition)
-        return dict(kind='port',name=name,disposition=right.kind if right else 17,right=right)
+        # A null name transfers no right, but its descriptor still carries the
+        # received type. Native MIG clients validate null RECEIVE/SEND_ONCE
+        # descriptors as strictly as descriptors naming live rights.
+        return dict(kind='port',name=name,disposition=right.kind if right else PORT_DISPOSITIONS.get(disposition,17),right=right)
     def _copyout_descriptor_port(self,descriptor):
         return 0xffffffff if descriptor.get('dead') else self._copyout_right(descriptor['right'])
     def _parse(self,args):
@@ -670,10 +673,23 @@ class IPCKernel(ThreadedMachVM):
         pset['members'].remove(name);port.get('sets',set()).discard(other);return 0
     def trap(self,number,pc):
         self._expire()
+        if number==-45: # task_for_pid
+            from arm64_debug_task import obtain
+            target,pid,pointer=read_x(self.machine,3)
+            pid&=0xffffffff
+            event=dict(kind='mach',number=number,pc=hex(pc),pid=pid);self.record(event)
+            if not self.writable_pointer(pointer,4):return self.mach_return(pc,event,14)
+            name=obtain(self,pid) if target&0xffffffff==self.SELF else 0
+            self.machine.mem_write(pointer,struct.pack('<I',name))
+            event['debugTask']=hex(name)
+            return self.mach_return(pc,event,0 if name else 5)
         if number==-46: # pid_for_task(task,*pid): this task's own process id. Measured asker: real code on r71, for its own task. From memory of xnu: anything else writes -1 and is KERN_FAILURE.
             task,pointer=read_x(self.machine,2);task&=0xffffffff
             event=dict(kind='mach',number=number,pc=hex(pc),arguments=[hex(task),hex(pointer)]);self.record(event)
             if not self.writable_pointer(pointer,4):return self.mach_return(pc,event,14)
+            if self.ports.get(task,{}).get('kind')=='debug_task':
+                self.machine.mem_write(pointer,struct.pack('<i',self.ports[task]['pid']))
+                return self.mach_return(pc,event,0)
             own=task==self.SELF
             self.machine.mem_write(pointer,struct.pack('<i',self.guest_pid if own else -1))
             return self.mach_return(pc,event,0 if own else 5)
@@ -698,6 +714,8 @@ class IPCKernel(ThreadedMachVM):
                     name=self.new_port('task_name',pid=pid,task=self.SELF);self.task_name_port=name
                 else:self.send_right(name)
                 value=0
+            if name and self.__dict__.get('task_metrics_store') is not None:
+                from arm64_task_measure import bind;bind(self,name,pid)
             # xnu ignores copyout's return here, including on the success path.
             if self.writable_pointer(pointer,4):self.machine.mem_write(pointer,struct.pack('<I',name))
             event['taskNamePort']=hex(name)
@@ -853,10 +871,18 @@ class IPCKernel(ThreadedMachVM):
         try:value=self.exchange(args,pc,event)
         except UcError:value=SEND_INVALID_DATA if args[1]&1 else RCV_INVALID_DATA
         if value is not BLOCKED:self.mach_return(pc,event,value)
-    def attribute_payload(self,path,host,info,common,volume,directory,options,name=None,fork=0,file=0):
+    def attribute_payload(self,path,host,info,common,volume,directory,options,name=None,fork=0,file=0,descriptor=None,*,listing_parent=None):
         """The attributes after the length word, for getattrlist and getattrlistbulk; an errno if the host cannot give one. xnu bsd/vfs/vfs_attrlist.c."""
         import stat
+        from arm64_file_identity import capabilities,object_id
+        import arm64_file_metadata as metadata
+        if file&~metadata.FILE:return 22
+        if descriptor is None and (not path.startswith('/') or
+                '/.' in path and any(p in ('.','..') for p in path.split('/'))):
+            path,_,current=metadata.lookup(self,path,options&1)
+            if not os.path.samestat(info,current):return 70
         payload=b'';known=0x2|0x4|0x100|0x200;references=[]
+        if volume&0x20000:known|=capabilities(host,info,descriptor)
         # Layout and order from xnu bsd/vfs/vfs_attrlist.c attr_pack_common. Directory attributes are packed for directories only;
         # ATTR_CMN_ERROR only without RETURNED_ATTRS or with PACK_INVAL. The returned set names what was packed. PACK_INVAL zero-fills
         # attributes a filesystem lacks, and everything accepted here has a real value, so the error word is all it changes.
@@ -867,24 +893,27 @@ class IPCKernel(ThreadedMachVM):
         if error_packed:payload+=bytes(4)
         if common&1:
             # The object's own name: the link itself with NOFOLLOW, else what the path resolves to. The root's vnode has no name here, so "/".
-            if name is None:name=os.path.basename(os.path.normpath(path) if options&1 else os.path.realpath(host)) if os.path.normpath(path)!='/' else '/'
-            references.append((len(payload),name.encode()+b'\0'));payload+=bytes(8)
+            if name is None:name=os.path.basename(path.rstrip('/')) or '/'
+            references.append((len(payload),os.fsencode(name)+b'\0'));payload+=bytes(8)
         if common&2:payload+=struct.pack('<I',info.st_dev&0xffffffff)
         if common&4:payload+=struct.pack('<II',info.st_dev&0x7fffffff,0) # fsid_t, as this view's statfs64 and stat report it. Inferred: val[1], the filesystem type on a Mac, has no Darwin number here.
         if common&8:
             mode=stat.S_IFMT(info.st_mode)
             vtype={stat.S_IFREG:1,stat.S_IFDIR:2,stat.S_IFBLK:3,stat.S_IFCHR:4,stat.S_IFLNK:5,stat.S_IFSOCK:6,stat.S_IFIFO:7}.get(mode,0)
             payload+=struct.pack('<I',vtype)
-        if common&0x20:payload+=struct.pack('<Q',info.st_ino) # 8 bytes either way in xnu: fsobj_id_t with generation 0, or the 64-bit id. That this view is 64-bit is inferred.
-        statx=None
-        if common&(0x200|0x40000):
-            import ctypes
-            statx=ctypes.create_string_buffer(256)
-            rc=ctypes.CDLL(None).statx(-100,ctypes.c_char_p(os.fsencode(host)),0x100 if options&1 else 0,0xfff,statx)
-            if rc:return 45
+        if common&0x20:payload+=struct.pack('<Q',object_id(host,info,not bool(options&1),descriptor))
+        if common&0x40:
+            if not capabilities(host,info,descriptor):return 45
+            payload+=struct.pack('<Q',object_id(host,info,not bool(options&1),descriptor)) # ATTR_CMN_OBJPERMANENTID
+        attributes=None
+        if common&(0x200|0x40000) or volume&0x40000000:
+            attributes=metadata.statx(host,options&1,descriptor)
         if common&0x200:
-            if not struct.unpack_from('<I',statx.raw)[0]&0x800:return 45
-            seconds,nanoseconds=struct.unpack_from('<qI',statx.raw,0x50)
+            birth=attributes
+            if volume and path!='/':
+                birth=metadata.statx(metadata.admitted(self,'/'),False,None)
+            if not birth or not struct.unpack_from('<I',birth)[0]&0x800:return 45
+            seconds,nanoseconds=struct.unpack_from('<qI',birth,0x50)
             payload+=struct.pack('<qq',seconds,nanoseconds)
         if common&0x400:payload+=struct.pack('<qq',*divmod(info.st_mtime_ns,1000000000))
         if common&0x800:payload+=struct.pack('<qq',*divmod(info.st_ctime_ns,1000000000)) # ATTR_CMN_CHGTIME
@@ -895,20 +924,21 @@ class IPCKernel(ThreadedMachVM):
         if common&0x10000:payload+=struct.pack('<I',info.st_gid) # ATTR_CMN_GRPID
         if common&0x20000:payload+=struct.pack('<I',info.st_mode&0xffff) # With S_IFMT: vfs_attr_pack_internal adds the type bits.
         if common&0x40000:
-            linux_flags=struct.unpack_from('<Q',statx.raw,8)[0]
+            if not attributes:return 45
+            linux_flags=struct.unpack_from('<Q',attributes,8)[0]
             darwin_flags=sum(target for source,target in ((4,0x20),(0x10,2),(0x20,4),(0x40,1)) if linux_flags&source)
             payload+=struct.pack('<I',darwin_flags)
         if common&0x200000:
             # ATTR_CMN_USERACCESS, as this view's root really may: reads all, runs what has an execute bit, writes only in the writable home. Real isReadable, isWritable and isExecutable getters need it: measured, r75.
             payload+=struct.pack('<I',4|(1 if stat.S_ISDIR(info.st_mode) or info.st_mode&0o111 else 0)|(2 if self.writable_host(path) is not None else 0))
-        if common&0x02000000:payload+=struct.pack('<Q',info.st_ino) # ATTR_CMN_FILEID
+        if common&0x02000000:payload+=struct.pack('<Q',object_id(host,info,not bool(options&1),descriptor)) # ATTR_CMN_FILEID
         if common&0x04000000: # ATTR_CMN_PARENTID: the root's parent is id 1, as on a Mac.
-            payload+=struct.pack('<Q',1 if os.path.normpath(path)=='/' else os.stat(os.path.dirname(os.path.realpath(host))).st_ino)
+            payload+=struct.pack('<Q',metadata.parent_id(self,path) if listing_parent is None else listing_parent)
         if common&0x08000000:
-            references.append((len(payload),os.path.normpath(path).encode()+b'\0'));payload+=bytes(8)
+            references.append((len(payload),os.fsencode(path)+b'\0'));payload+=bytes(8)
         if common&0x40000000 and options&8:payload+=bytes(4) # Lacking, so zero under PACK_INVAL, and not in the returned set above. Without it: dropped, with no gap (getattrlist_fixupattrs).
-        # xnu getvolattrlist's order. Every value is what this view's statfs64 reports: one read-only volume, not APFS and not pretending, mounted at "/".
-        volume_info=os.statvfs(host) if volume&0x008000fc else None
+        # xnu getvolattrlist's order. Every value is what this view's statfs64 reports: one virtual view mounted at "/".
+        volume_info=(os.fstatvfs(descriptor) if descriptor is not None else os.statvfs(host)) if volume&0x008400fc else None
         volume_block=(volume_info.f_frsize or volume_info.f_bsize) if volume_info else 0
         if volume&1:payload+=struct.pack('<I',0) # ATTR_VOL_FSTYPE: no Darwin filesystem number.
         if volume&2:payload+=struct.pack('<I',0x4244) # XNU's generic filesystem signature when no native signature exists.
@@ -931,14 +961,17 @@ class IPCKernel(ThreadedMachVM):
         if volume&0x40000:
             import uuid
             # UUID of the virtual view's backing volume, not an APFS identity.
-            payload+=uuid.uuid5(uuid.NAMESPACE_OID,f'macrun-view:{os.stat(host).st_dev}:{os.statvfs(host).f_fsid}').bytes
+            payload+=uuid.uuid5(uuid.NAMESPACE_OID,f'macrun-view:{info.st_dev}:{volume_info.f_fsid}').bytes
         if volume&0x80000:payload+=struct.pack('<I',0) # ATTR_VOL_MOUNTEXTFLAGS: none.
         # The virtual mount imposes no per-volume quota or reserved allocation.
         if volume&0x10000000:payload+=struct.pack('<q',0)
         if volume&0x20000000:payload+=struct.pack('<q',0)
         if volume&0x40000000:
             # Supported virtual attributes / no native Darwin driver attributes. Must say all this kernel can answer: real CoreServicesInternal filters its whole request table by this, once per process, and real parseAttributeBuffer only marks a file's attributes valid if name, FSID, type, modify, change, access times, owner, group, mode and flags (0x79c0d) came back. Measured, r74: an answer without the last few made real TFSInfo::Initialize give -43 for "/", and real NSLocalSavePanel crash in real FinderKit.
-            payload+=struct.pack('<10I',0xae27de2f,0xf0fef0ff,4,0x3e2d,0,0,0,0,0,0)
+            common_attributes=0xae27de2f|(0x40 if capabilities(host,info,descriptor) else 0)
+            if not attributes:common_attributes&=~0x40000
+            if not attributes or not struct.unpack_from('<I',attributes)[0]&0x800:common_attributes&=~0x200
+            payload+=struct.pack('<10I',common_attributes,metadata.VOLUME,4,metadata.FILE&~2,0,0,0,0,0,0)
         if volume&0x100000:
             references.append((len(payload),b'macrun\0'));payload+=bytes(8) # ATTR_VOL_FSTYPENAME
         if volume&0x200000:payload+=struct.pack('<I',0) # ATTR_VOL_FSSUBTYPE
@@ -959,7 +992,7 @@ class IPCKernel(ThreadedMachVM):
         if file&0x400:payload+=struct.pack('<q',info.st_blocks*512) # ATTR_FILE_DATAALLOCSIZE
         if file&0x1000:payload+=struct.pack('<q',0) # ATTR_FILE_RSRCLENGTH: no file here has a resource fork.
         if file&0x2000:payload+=struct.pack('<q',0) # ATTR_FILE_RSRCALLOCSIZE
-        if fork&0x20:references.append((len(payload),os.path.normpath(path).encode()+b'\0'));payload+=bytes(8) # ATTR_CMNEXT_NOFIRMLINKPATH: this view has no firmlinks, so the path itself.
+        if fork&0x20:references.append((len(payload),os.fsencode(path)+b'\0'));payload+=bytes(8) # ATTR_CMNEXT_NOFIRMLINKPATH: this view has no firmlinks, so the path itself.
         # The fixed size always counts ATTR_CMN_ERROR (getattrlist_common_tab), packed or not, and the variable part starts after it: a 4-byte gap.
         if common&0x20000000 and not error_packed:payload+=bytes(4)
         for position,text in references:
@@ -968,42 +1001,14 @@ class IPCKernel(ThreadedMachVM):
             payload+=bytes((-len(payload))%4)
         return payload
     def answer_getattrlist(self,pc):
-        """getattrlist on the read-only view, if this form is one answered here: True when answered, False to fall through. A method of its own, as a running process keeps its first bsd_trap (arm64_process binds it at start), and this must be reloadable at a stop."""
+        """Reloadable path entry, also called by the bound MachVM dispatcher."""
         args=read_x(self.machine,5)
-        count,reserved,common,volume,directory,file,fork=struct.unpack('<HHIIIII',bytes(self.read(args[1],24)))
-        # reserved is not read: xnu checks only the count, from memory. Real CarbonCore FSMount::_getattrs passes an attrlist it may not have zeroed, r75.
-        if count==5 and not common&~0xee27de2f and not directory&~0x3f and not file&~0x3e2f and not fork&~0x20 and not volume&~0xf0fef0ff:
-            path=self.c_string(args[0]);event=dict(kind='bsd',number=220,pc=hex(pc),path=path,common=hex(common),volume=hex(volume),directory=hex(directory));self.record(event)
-            host=(self.link_at(path) if args[4]&1 else None) or self.host_path(path) # FSOPT_NOFOLLOW: the link itself, as libc's realpath asks.
-            if host is None:self.bsd_return(pc,event,0,2);return True
-            # FSOPT_NOFOLLOW, NOINMEMUPDATE, REPORT_FULLSIZE, PACK_INVAL_ATTRS, ATTR_CMN_EXTENDED (no extended attribute is accepted above), RETURN_REALDEV
-            # (xnu: the real mount beneath any stacking, and this view has one volume, so the answer is the same). Others stop by name.
-            options=args[4]&0xffffffff
-            if options&~0x22f:raise ValueError(f'getattrlist options {options:#x} are not implemented')
-            # xnu takes a volume request down a separate path (getvolattrlist) whose common attributes differ; only those already derived go there.
-            # PACK_INVAL_ATTRS only adds defaults for attributes a volume lacks, and every one accepted here is answered.
-            if volume and (common&~0x8806860e if common!=0x80000200 else 0):raise ValueError(f'getattrlist volume request common={common:#x} options={options:#x} is not implemented')
-            if options&8 and not common&0x80000000:self.bsd_return(pc,event,0,22);return True # PACK_INVAL requires RETURNED_ATTRS: EINVAL.
-            if volume and fork:raise ValueError(f'getattrlist volume request with extended attributes {fork:#x} is not implemented')
-            if fork and not options&0x20:self.bsd_return(pc,event,0,22);return True # xnu: extended attributes require FSOPT_ATTR_CMN_EXTENDED.
-            # ATTR_CMN_DATA_PROTECT_FLAGS: this view is not APFS and has no protection classes, and xnu answers a filesystem lacking an asked attribute with EINVAL
-            # unless the caller takes RETURNED_ATTRS. Real Foundation reads the failure as "no class". A real Mac's APFS would report one.
-            if common&0x40000000 and not common&0x80000000:self.bsd_return(pc,event,0,22);return True
-            try:
-                info=os.lstat(host) if options&1 else os.stat(host)
-                if volume and common&0x200:info=os.stat(self.host_path('/') or host) # INFERENCE: a volume's creation time is its root folder's. First asked by real CoreData, opening a store.
-                payload=self.attribute_payload(path,host,info,common,volume,directory,options,fork=fork,file=file)
-            except OSError as error:
-                self.bsd_return(pc,event,0,self.DARWIN_ERRNO.get(error.errno,error.errno));return True
-            if isinstance(payload,int):self.bsd_return(pc,event,0,payload);return True
-            # xnu: a buffer under 4 bytes is ERANGE; a short one gets what fits, and the length word says so unless FSOPT_REPORT_FULLSIZE.
-            needed=4+len(payload);fit=min(args[3],needed);error=0
-            data=struct.pack('<I',needed if options&4 else fit)+payload
-            if args[3]<4:error=34
-            elif not self.writable_pointer(args[2],fit):error=14
-            else:self.machine.mem_write(args[2],data[:fit])
-            self.bsd_return(pc,event,0,error);return True
-        return False
+        import arm64_file_metadata as metadata
+        event=dict(kind='bsd',number=220,pc=hex(pc))
+        self.record(event)
+        error=metadata.answer(self,args,event)
+        self.bsd_return(pc,event,0,error)
+        return True
     def bsd_trap(self,number,pc):
         engine=self.__dict__.get('exceptions')
         if engine is not None and engine.software_signal(number,pc):return
@@ -1033,6 +1038,9 @@ class IPCKernel(ThreadedMachVM):
             # (first needed 2026-12-06: dash). Any other form returns from a signal handler, and BSD signals are not delivered here: stop by name.
             uctx,style=read_x(self.machine,2);style&=0xffffffff;thread=self.current
             event=dict(kind='bsd',number=184,pc=hex(pc),uctx=hex(uctx),infostyle=hex(style));self.record(event)
+            if style in (1,30): # UC_TRAD, UC_FLAVOR: the return from a handler arm64_signals.sendsig started. It sets every register, pc included.
+                from arm64_signals import sigreturn
+                token=self.machine.reg_read(regs.UC_ARM64_REG_X2);event.update(token=hex(token));return sigreturn(self,uctx,style,token)
             if style not in (0x40000000,0x80000000):raise ValueError(f'sigreturn with infostyle {style:#x} (a return from a signal handler) is not implemented')
             sp,size,flags=getattr(thread,'sigaltstack',(0,0,4))
             thread.sigaltstack=(sp,size,flags|1 if style==0x40000000 else flags&~1)
@@ -1118,15 +1126,20 @@ class IPCKernel(ThreadedMachVM):
             # consistent with this kernel's disabled kdebug commpage field.
             event=dict(kind='bsd',number=number,pc=hex(pc),indirect=indirect,arguments=[hex(v) for v in args]);self.record(event)
             return self.bsd_return(pc,event,0,0)
-        if number==347: # getfsstat64: this view exposes one local read-only mount at /.
+        if number==347: # getfsstat64: this view exposes one local mount at /.
             buffer,size,flags=read_x(self.machine,3)
             event=dict(kind='bsd',number=347,pc=hex(pc),capacity=size,flags=flags);self.record(event)
             if size&0x80000000:return self.bsd_return(pc,event,0,22)
             if not buffer:return self.bsd_return(pc,event,1,0)
             if size<2168:return self.bsd_return(pc,event,0,0)
             if not self.writable_pointer(buffer,2168):return self.bsd_return(pc,event,0,14)
-            host=self.host_path('/');volume=os.statvfs(host);data=bytearray(2168)
-            struct.pack_into('<IiQQQQQiiIIII',data,0,volume.f_frsize,volume.f_bsize,volume.f_blocks,volume.f_bfree,volume.f_bavail,volume.f_files,volume.f_ffree,os.stat(host).st_dev&0x7fffffff,0,0,0,0x1001,0)
+            import arm64_file_metadata as metadata
+            try:
+                host=metadata.admitted(self,'/')
+                volume=os.statvfs(host);info=os.stat(host)
+            except OSError as exc:return self.bsd_return(pc,event,0,metadata.error_code(self,exc))
+            data=bytearray(2168)
+            struct.pack_into('<IiQQQQQiiIIII',data,0,volume.f_frsize,volume.f_bsize,volume.f_blocks,volume.f_bfree,volume.f_bavail,volume.f_files,volume.f_ffree,info.st_dev&0x7fffffff,0,0,0,self.mount_flags(host),0)
             data[72:78]=b'macrun';data[88:89]=b'/';data[1112:1124]=b'macrun-view\0'
             self.machine.mem_write(buffer,bytes(data));return self.bsd_return(pc,event,1,0)
         if number==191:
@@ -1147,20 +1160,32 @@ class IPCKernel(ThreadedMachVM):
             entry=self.files.get(descriptor)
             if entry is None:return self.bsd_return(pc,event,0,9)
             if not entry['directory']:return self.bsd_return(pc,event,0,20) # ENOTDIR
-            count,reserved,common,volume,directory,file,fork=struct.unpack('<HHIIIII',bytes(self.read(args[1],24)))
+            import arm64_file_metadata as metadata
+            request=metadata.read_request(self,args[1])
+            if request is None:return self.bsd_return(pc,event,0,14)
+            if not metadata.valid(request,options,bulk=True):return self.bsd_return(pc,event,0,22)
+            _,_,common,volume,directory,file,fork=request
             event.update(path=entry['path'],common=hex(common),directory=hex(directory),file=hex(file),fork=hex(fork))
-            if volume or common&0x80000001!=0x80000001:return self.bsd_return(pc,event,0,22) # ATTR_BULK_REQUIRED: the name and the returned set; no volume attributes.
-            if count!=5 or reserved or common&~0xee27de2f or directory&~0x3f or file&~0x3e2f or fork&~0x20 or options&~0x2f:
-                raise ValueError(f"getattrlistbulk common={common:#x} directory={directory:#x} file={file:#x} fork={fork:#x} options={options:#x} is not implemented")
-            if fork and not options&0x20:return self.bsd_return(pc,event,0,22) # FSOPT_ATTR_CMN_EXTENDED required for fork/cmnext attributes.
-            names=self.directory_listing(entry);index=max(entry['position'],2);data=bytearray();packed=0 # ".." and "." are not listed by this call.
+            try:names=self.directory_listing(entry)
+            except OSError as exc:return self.bsd_return(pc,event,0,metadata.error_code(self,exc))
+            index=max(entry['position'],2);data=bytearray();packed=0
             while index<len(names):
-                name=names[index][0];child=entry['children'][name]
-                try:info=os.lstat(child)
-                except OSError:raise ValueError(f'getattrlistbulk per-entry error for {child} is not implemented')
-                # Objects are never followed here: an entry's attributes are its own.
-                payload=self.attribute_payload(os.path.join(entry['path'],name),child,info,common,0,directory,options|0x21,name=name,fork=fork,file=file)
-                if isinstance(payload,int):raise ValueError(f'getattrlistbulk per-entry error {payload} for {child} is not implemented')
+                name=names[index][0]
+                try:
+                    guest=os.path.join(entry['listing_path'],name)
+                    child=entry['children'][name]
+                    info=os.lstat(child)
+                    # A directory stream is a snapshot. Never report a replacement
+                    # under the old ID or reach a hidden lower entry on resume.
+                    if entry['position'] and index>=entry['position']:
+                        _,visible,current=metadata.lookup(self,guest,True)
+                        if visible!=child or not os.path.samestat(info,current):
+                            return self.bsd_return(pc,event,0,70)
+                    from arm64_file_identity import object_id
+                    if object_id(child,info,False)!=names[index][1]:return self.bsd_return(pc,event,0,70)
+                    payload=self.attribute_payload(guest,child,info,common,0,directory,options|0x21,name=name,fork=fork,file=file,listing_parent=names[0][1])
+                except OSError as exc:return self.bsd_return(pc,event,0,metadata.error_code(self,exc))
+                if isinstance(payload,int):return self.bsd_return(pc,event,0,payload)
                 # Each entry starts with its own length, aligned to 8 only if that still fits. An entry that does not fit waits for the next call.
                 length=4+len(payload);aligned=(length+7)&~7
                 if aligned<=size-len(data):length=aligned
@@ -1223,9 +1248,11 @@ class IPCKernel(ThreadedMachVM):
     idle_budget_end=None
     def expire_due(self,now):
         awakened=super().expire_due(now)
-        runnable_before={id(t) for t in self.threads.values() if t.runnable()}
+        # A thread that a timer makes runnable is always added at the end of
+        # the run queue, so the new entries are the ones it woke.
+        queued=len(self.run_queue)
         self.timers.expire()
-        awakened.extend((now,t) for t in self.threads.values() if t.runnable() and id(t) not in runnable_before)
+        if len(self.run_queue)>queued:awakened.extend((now,t) for t in list(self.run_queue)[queued:] if t.runnable())
         world=self.__dict__.get('task_world') # A busy thread must not stop this task hearing from its children: idle waits are the only other place that polls.
         if world is not None:world.poll()
         return awakened
@@ -1367,12 +1394,20 @@ class IPCKernel(ThreadedMachVM):
             arm64_scout.note(self,'kernel rpc',f'{message} to a {port["kind"]} port: {arm64_scout.described(error)}',f'MIG {arm64_scout.MIG_BAD_ID}')
             return False,bytes((0,0,0,0,1,0,0,0))+struct.pack('<i',arm64_scout.MIG_BAD_ID)
     def _kernel_rpc(self,port,name,message,bits,body):
+        if port['kind'] in ('debug_task','debug_thread'):
+            from arm64_debug_task import rpc
+            return rpc(self,port,message,bits,body)
         engine=self.__dict__.get('exceptions')
         if engine is not None:
             reply=engine.rpc(port,name,message,bits,body)
             if reply is not None:return reply
-        if port['kind'] in ('task','task_name') and message==3405 and len(body)==16 and struct.unpack_from('<I',body,8)[0]==22:
-            # TASK_VM_INFO needs resident/compressed/footprint ledgers which
+        if message==3405 and self.__dict__.get('task_metrics_store') is not None: # LUMENWING_TASK_METRICS=1
+            from arm64_task_measure import answer
+            reply=answer(self,port,name,message,body)
+            if reply is not None:return reply
+        if port['kind'] in ('task','task_name') and message==3405 and len(body)==16 and struct.unpack_from('<I',body,8)[0] in (22,23):
+            # TASK_VM_INFO and TASK_VM_INFO_PURGEABLE (IDEFoundation's live
+            # memory gauge) need resident/compressed/footprint ledgers which
             # this kernel does not keep. Refuse that data explicitly, with
             # XNU's short-count validation for the oldest 36-word revision.
             count=struct.unpack_from('<I',body,12)[0];ndr=bytes((0,0,0,0,1,0,0,0))
@@ -1404,7 +1439,9 @@ class IPCKernel(ThreadedMachVM):
             # all descriptor types before reading masksCnt.
             null_port=struct.pack('<IIHBB',0,0,0,17,0)
             return True,struct.pack('<I',32)+null_port*32+ndr+struct.pack('<I',0)
-        if port['kind'] in ('task','task_name') and message==3405 and len(body)==16 and struct.unpack_from('<I',body,8)[0] in (3,18):
+        if port['kind'] in ('task','task_name') and message==3405 and len(body)==16 and struct.unpack_from('<I',body,8)[0] in (1,3,18):
+            # TASK_ABSOLUTETIME_INFO (1, eight words) needs separate total
+            # and live thread CPU clocks. Host worker times include emulation.
             # TASK_BASIC_INFO_64_2 (task_info.h): ten words, including the task's
             # resident-memory ledger and terminated-thread user/system times.
             # This kernel does not maintain those ledgers. Return an explicit
@@ -1413,7 +1450,7 @@ class IPCKernel(ThreadedMachVM):
             # needs per-thread user/system accounting, also absent. XNU permits
             # task_info on a name port.
             ndr=bytes((0,0,0,0,1,0,0,0));flavor,count=struct.unpack_from('<II',body,8)
-            if count<(4 if flavor==3 else 10):return False,ndr+struct.pack('<i',4)
+            if count<{1:8,3:4,18:10}[flavor]:return False,ndr+struct.pack('<i',4)
             return False,ndr+struct.pack('<i',46)
         if port['kind']=='task' and message==4817:
             from arm64_memory_entry import make_entry

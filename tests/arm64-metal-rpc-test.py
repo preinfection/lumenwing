@@ -176,7 +176,7 @@ class Checks(unittest.TestCase):
             finally:backend.close();worker.join(3)
             self.assertFalse(worker.is_alive());self.assertEqual(len(errors),1)
 
-    def session(self,temporary,presenter=None):
+    def session(self,temporary,presenter=None,**options):
         with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
             listener.bind(('127.0.0.1',0));listener.listen(1)
             left=socket.create_connection(listener.getsockname());right,_=listener.accept()
@@ -196,10 +196,48 @@ class Checks(unittest.TestCase):
         worker=threading.Thread(target=server);worker.start()
         descriptor=Path(temporary)/'endpoint.json'
         descriptor.write_text(json.dumps(dict(version=1,host='127.0.0.1',port=12345,token=token.hex())))
-        with patch('socket.create_connection',return_value=left):backend=RemoteLibrary(descriptor)
+        with patch('socket.create_connection',return_value=left):backend=RemoteLibrary(descriptor,**options)
         def fn(name,result,*args):
             call=getattr(backend,'xm2v_'+name);call.restype=result;call.argtypes=args;return call
         return backend,native,worker,errors,fn
+
+    def test_live_guest_wait_observes_real_completion_despite_inherited_replay_flags(self):
+        for completed in (True,False):
+            with self.subTest(completed=completed),tempfile.TemporaryDirectory() as temporary,patch.dict(os.environ,
+                    {'LUMENWING_METAL_REMOTE_DEFER_SUBMITS':'1','LUMENWING_METAL_REMOTE_DEFER_WAITS':'1'}):
+                backend,native,worker,errors,fn=self.session(temporary,synchronous_waits=True)
+                entered=threading.Event();release=threading.Event();finished=threading.Event();outcome=[]
+                waiter=None
+                try:
+                    dev=fn('device_open_direct',c.c_void_p,c.c_char_p,c.c_void_p,c.c_char_p,c.c_char_p)(b'loader',None,None,b'cache')
+                    queue=fn('queue_new',c.c_void_p,c.c_void_p)(dev)
+                    command=fn('command_buffer_new',c.c_void_p,c.c_void_p)(queue)
+                    original=native.call
+                    def call(name,args):
+                        if name=='command_buffer_wait_until_completed':
+                            entered.set()
+                            if not release.wait(2):raise AssertionError('Test did not release the native wait')
+                            original(name,args);return completed
+                        return original(name,args)
+                    native.call=call
+                    self.assertTrue(fn('command_buffer_commit',c.c_bool,c.c_void_p)(command))
+                    self.assertFalse(backend.defer_waits)
+                    def wait():
+                        try:outcome.append(fn('command_buffer_wait_until_completed',c.c_bool,c.c_void_p,c.c_uint64)(command,1000))
+                        finally:finished.set()
+                    waiter=threading.Thread(target=wait);waiter.start()
+                    self.assertTrue(entered.wait(1),'Wait was queued instead of reaching the actual executor')
+                    self.assertFalse(finished.wait(.02),'A live wait returned before native completion')
+                    self.assertNotIn(command,backend.completed_commands)
+                    release.set();self.assertTrue(finished.wait(1));waiter.join(1)
+                    self.assertEqual(outcome,[completed])
+                    self.assertEqual(command in backend.completed_commands,completed)
+                    self.assertNotIn(command,backend.deferred_completed)
+                finally:
+                    release.set()
+                    if waiter is not None:waiter.join(2)
+                    backend.close();worker.join(3)
+                self.assertFalse(worker.is_alive());self.assertFalse(errors)
 
     def test_clone_before_mapping_shares_cpu_bytes_and_transmits_only_changed_pages(self):
         with tempfile.TemporaryDirectory() as temporary:

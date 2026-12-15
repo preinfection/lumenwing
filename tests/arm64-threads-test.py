@@ -489,6 +489,38 @@ static void worker(unsigned long priority){
 
 @unittest.skipUnless(CACHE.exists(), 'Apple cache not provisioned')
 class PortRequests(unittest.TestCase):
+    def test_rpc_peers_have_distinct_ids_for_the_same_scheduler_slot(self):
+        vm = arm64_threads.ThreadedMachVM
+        thread = arm64_threads.GuestThread(17, 0x6f03, 'pthread')
+        a, b = vm.__new__(vm), vm.__new__(vm)
+        a.task_identity = (101, 1, 101)
+        b.task_identity = (102, 101, 101)
+        self.assertNotEqual(a.guest_thread_id(thread), b.guest_thread_id(thread))
+        before = a.guest_thread_id(thread)
+        a.task_identity = (101, 1, 100)
+        self.assertEqual(before, a.guest_thread_id(thread))
+        self.assertEqual(thread.ident, 17)
+
+    def test_thread_identifier_info(self):
+        source = r"""
+int main(void) {
+    unsigned port = ((unsigned(*)(void))N_mach_thread_self)();
+    int (*info)(unsigned,int,void*,unsigned*) = (void*)N_thread_info;
+    unsigned count = 5;
+    u64 fields[3] = {0}, base, tid;
+    if (info(port,4,fields,&count) != 4) return 1;
+    count = 6;
+    if (info(port,4,fields,&count) || count != 6) return 2;
+    if (((int(*)(void*,u64*))N_pthread_threadid_np)(0,&tid) || tid != fields[0]) return 3;
+    if ((tid >> 32) != ((unsigned(*)(void))N_getpid)()) return 5;
+    __asm__("mrs %0, TPIDRRO_EL0" : "=r"(base));
+    if (!fields[1] || fields[1] != (base & ~7UL)) return 4;
+    return fields[2] <= fields[1] || fields[2] >= fields[1]+4096;
+}
+"""
+        result = guest(source, ['_mach_thread_self', '_thread_info', '_pthread_threadid_np', '_getpid'])
+        self.assertEqual(result.get('exitCode'), 0, result.get('error'))
+
     def test_send_possible_and_dead_name_requests_follow_xnu(self):
         # Real libdispatch's dispatch_mach asks these. The stop was: Mach notification 66 is not implemented (claude3-occl-2).
         source=r"""
@@ -624,6 +656,41 @@ class WorkloopSyncIPC(unittest.TestCase):
         queue=self.kqueue(0x4180);kev=self.begin(0x4180,flags=EV_ADD);queue.register(kev)
         self.assertTrue(kev[2]&EV_ERROR);self.assertEqual(kev[7],22)
 class RealWorkqueue(unittest.TestCase):
+    def test_stale_workloop_delete_redelivers_error_to_same_pthread(self):
+        # Model a dispatch queue word changing while its servicer tries to park.
+        result=guest(r'''
+struct kev { u64 ident; short filter; unsigned short flags; unsigned qos; u64 udata; unsigned fflags,xflags; long data; u64 ext[4]; };
+static void *sema;
+static volatile int seen;
+static u64 word=42, first;
+static void worker(u64 p){}
+static void kevents(void **events,int *n){}
+static void workloop(u64 *ident,void **events,int *n){
+ struct kev *k=*events;
+ u64 me=((u64(*)(void))N_pthread_self)();
+ if(!first){
+   first=me;
+   *k=(struct kev){0x1234,-17,7,0,0,1,0,0,{0,(u64)&word,~0UL,19}};
+   *n=1;
+   return;
+ }
+ seen=me==first && *ident==0x1234 && *n==1 && k->ident==*ident &&
+      k->filter==-17 && (k->flags&0x4000) && k->data==70 && k->ext[3]==42 ? 42:95;
+ *k=(struct kev){0x1234,-17,7,0,0,1,0,0,{0,(u64)&word,~0UL,42}};
+ *n=1;
+ ((long(*)(void*))N_dispatch_semaphore_signal)(sema);
+}
+int main(){
+ sema=((void*(*)(long))N_dispatch_semaphore_create)(0);
+ if(((int(*)(void*,void*,void*,int,int))N__pthread_workqueue_init_with_workloop)(worker,kevents,workloop,0,0))return 90;
+ struct kev request={0x1234,-17,0x21,0x8ff,0,1,0,0,{0}};
+ if(((int(*)(u64,void*,int,void*,int,void*,void*,unsigned))N_kevent_id)(0x1234,&request,1,0,0,0,0,0x401))return 91;
+ if(((long(*)(void*,u64))N_dispatch_semaphore_wait)(sema,~0UL))return 92;
+ return seen;
+}''',['__pthread_workqueue_init_with_workloop','_kevent_id','_dispatch_semaphore_create','_dispatch_semaphore_wait','_dispatch_semaphore_signal','_pthread_self'])
+        self.assertEqual(result['exitCode'],42)
+        self.assertEqual([e['events'] for e in thread_events(result,'workloop deliver')],[1,1])
+
     def test_successful_empty_workloop_scan_keeps_the_id_prefix_for_real_pthread(self):
         # Explicit empty-scan fixture: a pending knote became inactive before
         # the worker scan. No event is invented. Real libpthread must still
@@ -748,15 +815,56 @@ int main(void){
     return ((int(*)(int,struct kev*,int,struct kev*,int,void*))N_kevent)(kq,0,0,out,1,0)==0?42:43;
 }""", ['_kqueue', '_kevent'], view)
 
-    def test_a_change_on_a_descriptor_kqueue_stops_by_name_with_the_change(self):
-        with self.assertRaisesRegex(runtime.ExecutionBlocked, r'kevent \(BSD 363, descriptor \d+, flags 0x0, changes \[USER\(ident 0x7, flags 0x1, fflags 0x0\)\]\) is not implemented'):
-            guest(r"""
+    def test_a_user_change_on_a_descriptor_kqueue_registers_without_inventing_an_event(self):
+        result=guest(r"""
 struct kev { unsigned long ident; short filter; unsigned short flags; unsigned fflags; long data; void *udata; };
 int main(void){
     struct kev change={7,-10,1,0,0,0};
     int kq=((int(*)(void))N_kqueue)();
     return ((int(*)(int,struct kev*,int,struct kev*,int,void*))N_kevent)(kq,&change,1,0,0,0)==0?42:43;
 }""", ['_kqueue', '_kevent'])
+        self.assertEqual(result['exitCode'],42)
+
+    def test_descriptor_user_trigger_clear_receipts_and_bounded_output(self):
+        result=guest(r"""
+struct kev {u64 ident;short filter;unsigned short flags;unsigned fflags;long data;void*udata;};
+#define KQ ((int(*)(int,struct kev*,int,struct kev*,int,void*))N_kevent)
+int main(void){
+ int q=((int(*)(void))N_kqueue)();struct timespec_ zero={0,0};struct kev out[2];
+ struct kev changes[2]={{0,-10,0x21,0,0,0},{7,-10,0x21,0,0,0}};
+ if(KQ(q,changes,2,out,2,&zero))return 90;
+ changes[0]=(struct kev){0,-10,0,0xc1000055,42,(void*)0xCAFE};
+ changes[1]=(struct kev){7,-10,0,0x01000000,11,0};
+ if(KQ(q,changes,2,out,1,&zero)!=1||out[0].ident!=0||out[0].fflags!=0x55||out[0].data!=42||out[0].udata!=(void*)0xCAFE)return 91;
+ if(KQ(q,0,0,out,1,&zero)!=1||out[0].ident!=7)return 92;
+ if(KQ(q,0,0,out,2,&zero)!=0)return 93;
+ changes[0]=(struct kev){0,-10,0x42,0,0,0};
+ if(KQ(q,changes,1,out,1,&zero)!=1||!(out[0].flags&0x4000)||out[0].data)return 94;
+ if(KQ(q,changes,1,out,1,&zero)!=1||out[0].data!=2)return 95;
+ return 42;
+}""",['_kqueue','_kevent'])
+        self.assertEqual(result['exitCode'],42)
+
+    def test_descriptor_user_wait_wakes_only_after_a_real_other_thread_trigger(self):
+        result=guest(r"""
+struct kev {u64 ident;short filter;unsigned short flags;unsigned fflags;long data;void*udata;};
+#define KQ ((int(*)(int,struct kev*,int,struct kev*,int,void*))N_kevent)
+static int q;static volatile int waiting,done;
+static void*worker(void*unused){struct kev out;waiting=1;int n=KQ(q,0,0,&out,1,0);done=n==1&&out.ident==0&&out.data==77;return 0;}
+int main(void){
+ q=((int(*)(void))N_kqueue)();struct kev change={0,-10,0x21,0,0,0};void*thread=0;
+ if(KQ(q,&change,1,0,0,0))return 90;
+ if(CREATE(&thread,0,worker,0))return 91;
+ while(!waiting)YIELD();
+ for(int n=0;n<20;n++)YIELD();if(done)return 92;
+ change.flags=0;change.fflags=0x1000000;change.data=77;
+ if(KQ(q,&change,1,0,0,0)||JOIN(thread,0)||!done)return 93;
+ struct kev out;struct timespec_ timeout={0,2000000};
+ if(KQ(q,0,0,&out,1,&timeout))return 94;
+ return 42;
+}""",['_kqueue','_kevent',*THREADS,'_sched_yield'])
+        self.assertEqual(result['exitCode'],42)
+        self.assertTrue(any(e.get('wait',{}).get('on')=='descriptor kevent' for e in thread_events(result) if isinstance(e.get('wait'),dict)))
 
     def test_workqueue_kqueue_registers_user_events_with_xnu_answers(self):
         result = guest(r"""

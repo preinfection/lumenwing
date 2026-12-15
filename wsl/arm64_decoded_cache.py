@@ -7,9 +7,11 @@ Artifacts must remain immutable, as must the existing raw shared-cache inputs.
 import fcntl,hashlib,json,os,stat,sys
 from pathlib import Path
 
-VERSION=1
+VERSION=2
 MAX_BYTES=4*1024**3
+CHUNK_BYTES=1024*1024
 _FILE_BACKINGS={}
+_VERIFIED_CHUNKS={}
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 def file_id(info):return [info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
@@ -19,8 +21,10 @@ def source_files(cache):
     return files
 def signature(cache,unsigned_auth):
     import dyld_cache
-    sources=[Path(__file__),Path(dyld_cache.__file__)]
-    if type(cache).__module__!='dyld_cache':sources.append(Path(sys.modules[type(cache).__module__].__file__))
+    import arm64_cache_headers
+    source=arm64_cache_headers.implementation_source
+    sources=[source(sys.modules[__name__]),source(dyld_cache),source(arm64_cache_headers)]
+    if type(cache).__module__!='dyld_cache':sources.append(source(sys.modules[type(cache).__module__]))
     return dict(version=VERSION,kind=type(cache).__name__,unsigned_auth=bool(unsigned_auth),
         implementation=[digest(p.read_bytes()) for p in sources],
         inputs=[dict(path=os.path.realpath(f.name),identity=file_id(os.fstat(f.fileno()))) for f in source_files(cache)],
@@ -55,35 +59,52 @@ class Backing:
         if set(self.entries)!=set(expected):raise ValueError('Decoded-cache mapping inventory disagrees with cache')
         for name,(size,unit) in expected.items():
             e=self.entries[name]
-            if e['size']!=size or e['unit']!=unit or e['file']!=f'{int(name):x}.bin' or len(e['sha256'])!=64:raise ValueError('Decoded-cache mapping metadata is invalid')
+            hashes=[e.get('sha256'),*e.get('chunks',[])]
+            if (unit<=0 or CHUNK_BYTES%unit or e['size']!=size or e['unit']!=unit or e['file']!=f'{int(name):x}.bin'
+                or e.get('chunk_bytes')!=CHUNK_BYTES or len(e.get('chunks',[]))!=(size+CHUNK_BYTES-1)//CHUNK_BYTES
+                or any(not isinstance(h,str) or len(h)!=64 or any(c not in '0123456789abcdef' for c in h) for h in hashes)):
+                raise ValueError('Decoded-cache mapping metadata is invalid')
         self.sources=source_files(cache)
     def unchanged(self):
         for f,e in zip(self.sources,self.sig['inputs']):
             if file_id(os.fstat(f.fileno()))!=e['identity']:raise ValueError('Decoded-cache source changed after verification')
-    def descriptor(self,mapping):
+    def descriptor(self,mapping,offset=0,size=None):
+        """Verify every chunk covering a requested view; omitted size verifies the full file."""
         self.unchanged();e=self.entries.get(str(mapping.address))
         if e is None or e['size']!=mapping.size:raise ValueError('Decoded-cache mapping is unavailable')
+        whole=size is None
+        if whole:size=mapping.size
+        if offset<0 or size<=0 or offset+size>mapping.size or (whole and offset):raise ValueError('Decoded-cache verification range exceeds mapping bounds')
         key=(self.key,mapping.address)
-        if key in _FILE_BACKINGS:
-            fd,identity=_FILE_BACKINGS[key]
-            if file_id(os.fstat(fd))!=identity:raise ValueError('Decoded-cache data changed after verification')
-            return fd
-        if len(_FILE_BACKINGS)>=256:raise ValueError('Decoded-cache descriptor inventory exceeds bounds')
-        source=open_verified(self.folder/e['file'],e['size'])
+        existing=_FILE_BACKINGS.get(key)
+        if existing is None and len(_FILE_BACKINGS)>=256:raise ValueError('Decoded-cache descriptor inventory exceeds bounds')
+        source=existing[0] if existing is not None else open_verified(self.folder/e['file'],e['size'])
+        publish=False
         try:
-            before=file_id(os.fstat(source));h=hashlib.sha256();total=0
-            while total<e['size']:
-                block=os.pread(source,min(2*1024*1024,e['size']-total),total)
-                if not block:raise ValueError('Decoded-cache data is truncated')
-                h.update(block);total+=len(block)
-            if h.hexdigest()!=e['sha256'] or file_id(os.fstat(source))!=before:raise ValueError('Decoded-cache data hash/identity changed')
-            self.unchanged();_FILE_BACKINGS[key]=(source,before);fd=source;source=None;return fd
+            before=file_id(os.fstat(source))
+            if existing is not None and before!=existing[1]:raise ValueError('Decoded-cache data changed after verification')
+            verified=_VERIFIED_CHUNKS.get(key,set()) if existing is not None else set()
+            wanted=range(offset//CHUNK_BYTES,(offset+size-1)//CHUNK_BYTES+1)
+            checked=set();h=hashlib.sha256() if whole else None
+            for index in wanted:
+                if not whole and index in verified:continue
+                start=index*CHUNK_BYTES;length=min(CHUNK_BYTES,e['size']-start)
+                block=os.pread(source,length,start)
+                if len(block)!=length or digest(block)!=e['chunks'][index]:raise ValueError('Decoded-cache data hash/identity changed')
+                if h is not None:h.update(block)
+                checked.add(index)
+            if (h is not None and h.hexdigest()!=e['sha256']) or file_id(os.fstat(source))!=before:
+                raise ValueError('Decoded-cache data hash/identity changed')
+            self.unchanged()
+            if existing is None:_FILE_BACKINGS[key]=(source,before)
+            _VERIFIED_CHUNKS[key]=verified|checked;publish=True
+            return source
         finally:
-            if source is not None:os.close(source)
+            if existing is None and not publish:os.close(source)
     def map(self,mapping,offset,size):
         from arm64_memory import PrivateFileMapping
         if offset<0 or size<=0 or offset%4096 or size%4096 or offset+size>mapping.size:raise ValueError('Decoded-cache private view exceeds mapping bounds')
-        return PrivateFileMapping(self.descriptor(mapping),size,offset)
+        return PrivateFileMapping(self.descriptor(mapping,offset,size),size,offset)
 
 def build(cache,root,unsigned_auth=True):
     """Offline only. Build into a new namespace and publish after full completion."""
@@ -95,15 +116,17 @@ def build(cache,root,unsigned_auth=True):
     folder=Path(tempfile.mkdtemp(prefix=key+'.building-',dir=root));entries={}
     for m in mappings:
         unit=m.slide.page_size
-        if m.size%unit:raise ValueError('Decoded-cache mapping is not page aligned')
-        target=folder/f'{m.address:x}.bin';h=hashlib.sha256()
+        if unit<=0 or CHUNK_BYTES%unit or m.size%unit:raise ValueError('Decoded-cache mapping is not page/chunk aligned')
+        target=folder/f'{m.address:x}.bin';h=hashlib.sha256();chunks=[];chunk=hashlib.sha256();chunk_size=0
         with target.open('xb') as f:
             for index in range(m.size//unit):
                 data=cache.page(m,index,unsigned_auth,{})
                 if len(data)!=unit:raise ValueError('Cache decoder returned an unexpected page size')
-                f.write(data);h.update(data)
+                f.write(data);h.update(data);chunk.update(data);chunk_size+=len(data)
+                if chunk_size==CHUNK_BYTES or (index+1)*unit==m.size:
+                    chunks.append(chunk.hexdigest());chunk=hashlib.sha256();chunk_size=0
             f.flush();os.fsync(f.fileno())
-        target.chmod(0o444);entries[str(m.address)]=dict(file=target.name,size=m.size,unit=unit,sha256=h.hexdigest())
+        target.chmod(0o444);entries[str(m.address)]=dict(file=target.name,size=m.size,unit=unit,sha256=h.hexdigest(),chunk_bytes=CHUNK_BYTES,chunks=chunks)
     if signature(cache,unsigned_auth)!=sig:raise ValueError('Cache inputs changed during the offline build')
     meta=folder/'manifest.json';meta.write_text(json.dumps(dict(signature=sig,entries=entries),sort_keys=True));meta.chmod(0o444);folder.rename(final)
     return dict(key=key,folder=str(final),reused=False,mappings=len(mappings),bytes=sum(m.size for m in mappings))

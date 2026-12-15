@@ -4,6 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef MACRUN_SOURCE_SHA256
+#define MACRUN_SOURCE_SHA256 "unversioned"
+#endif
+uint32_t macrun_cache_trie_abi(void) { return 1; }
+const char *macrun_cache_trie_source_sha256(void) { return MACRUN_SOURCE_SHA256; }
+
 struct child {
     uint32_t start, length, offset;
 };

@@ -24,13 +24,21 @@ class IdleTests(unittest.TestCase):
         try:
             kernel,world=self.world()
             world.links=[SimpleNamespace(closed=False,sock=left,outbox=[])]
-            world.poll=lambda:left.recv(1)
+            # TaskWorld polls both before and after select. The real poll
+            # drains available data without blocking in the initial probe.
+            left.setblocking(False)
+            received=bytearray()
+            def drain():
+                try:received.extend(left.recv(1))
+                except BlockingIOError:pass
+            world.poll=drain
             sender=threading.Timer(0.02,lambda:right.sendall(b'x'))
             with patch.dict(os.environ,{'LUMENWING_SIM_PROCESSES':'1','LUMENWING_INPUT_DIR':''}),patch.object(arm64_sockets,'descriptors',return_value=[]):
                 sender.start();started=time.monotonic()
                 kernel.expire_earliest_deadline()
                 elapsed=time.monotonic()-started
             sender.join()
+            self.assertEqual(received,b'x')
             self.assertLess(elapsed,0.2)
         finally:left.close();right.close()
 

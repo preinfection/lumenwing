@@ -1,14 +1,18 @@
 """IOSurface Mach rights retain live pixels across a real Unix descriptor transfer."""
-import os,pathlib,socket,struct,sys,tempfile,time,types,unittest
+import os,pathlib,socket,struct,sys,tempfile,time,types,unittest,zlib
 from unittest.mock import patch
 ROOT=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'wsl'))
 from unicorn import Uc,UC_ARCH_ARM64,UC_MODE_ARM
 from arm64_memory import Budget
 from arm64_ipc import IPCKernel,Right
-from arm64_iosurface import Manager,touched
+from arm64_iosurface import Manager,touched,zero_pixel_crc
 from arm64_task_link import Link
 
 class Transfers(unittest.TestCase):
+    def test_zero_pixel_checksum_includes_partial_final_chunk(self):
+        for size in (0,65535,65536,65537,200000):
+            self.assertEqual(zero_pixel_crc(size),zlib.crc32(bytes(size)))
+
     def kernel(self):
         cpu=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
         k=IPCKernel(cpu,Budget(64*1024*1024),lambda a,n:cpu.mem_read(a,n))
@@ -40,6 +44,8 @@ class Transfers(unittest.TestCase):
             self.assertEqual(bytes(target.machine.mem_read(imported.address,15)),b'original pixels')
             self.assertTrue(touched(imported))
             generation=imported.generation
+            self.assertTrue(touched(imported))
+            self.assertEqual(imported.generation,generation)
             source.machine.mem_write(s.address,b'remote!')
             self.assertTrue(touched(imported))
             self.assertGreater(imported.generation,generation)

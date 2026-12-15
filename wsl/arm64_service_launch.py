@@ -136,22 +136,32 @@ def daemon_plist(kernel,name):
     """The real launchd plist claiming this Mach name, or None. Usually the file has the name's own name. The real icon agent's does not: com.apple.iconservices is claimed by com.apple.iconservices.iconservicesagent.plist, so the folder is read as launchd reads it, by what each plist claims."""
     # Both folders real launchd loads system daemons from: Apple's own, and /Library/LaunchDaemons, where installed software puts its daemons
     # (real CoreSimulator names that folder for simdiskimaged, 2026-11-29).
-    for guest in ('/System/Library/LaunchDaemons','/Library/LaunchDaemons'):
+    # A login session may publish local testing services from an agent
+    # with the same filename as a separate remote system daemon.
+    for guest in ('/System/Library/LaunchDaemons','/Library/LaunchDaemons',
+                  '/System/Library/LaunchAgents','/Library/LaunchAgents'):
         named=kernel.host_path(guest+'/'+name+'.plist')
-        if named is not None and os.path.isfile(named):return named
+        if named is not None and os.path.isfile(named):
+            with open(named,'rb') as stream:job=plistlib.load(stream)
+            if name in job.get('MachServices',{}):return named
         for path in daemon_plists(kernel,guest):
+            if path==named:continue
             with open(path,'rb') as stream:job=plistlib.load(stream)
             if name in job.get('MachServices',{}):return path
     return None
 
 
 def job_claims_event(launchd,pid,stream):
-    """Whether the launched daemon with this pid has this event stream under LaunchEvents in its real plist."""
+    """Only the launched job can claim event streams declared by its plist."""
     for name,entry in launchd.__dict__.get('launched_services',{}).items():
         if entry.get('pid')!=pid:continue
         plist=daemon_plist(launchd.kernel,name)
-        if plist is None:return False
-        with open(plist,'rb') as file:return stream in plistlib.load(file).get('LaunchEvents',{})
+        if plist is None:continue
+        with open(plist,'rb') as file:job=plistlib.load(file)
+        if stream in job.get('LaunchEvents',{}):return True
+        # remoted delivers RemoteServices using this event stream. A local
+        # session has no remote peers, so there is no event to enqueue.
+        if stream=='com.apple.remoted.service' and job.get('RemoteServices'):return True
     return False
 
 
@@ -277,8 +287,17 @@ def launch_xpc_instance(launchd, endpoint, instance):
 
     instances = launchd.__dict__.setdefault('xpc_instances', {})
     key = (name, instance)
-    if key in instances:
-        return instances[key]['ports'][endpoint]['port']
+    previous = instances.get(key)
+    if previous is not None:
+        port = previous['ports'][endpoint]['port']
+        held = kernel.ports.get(port)
+        if held is not None and held['kind'] != 'dead':
+            return port
+        # The instance's process destroyed its receive right, as it does when it
+        # exits. launchd runs the job again for the next lookup. Do not wait for
+        # the host process to go: its rights die first, and a client retries at
+        # once. Answering None here would start a by-name child instead.
+        del instances[key]
 
     guest = f"{bundle}/Contents/MacOS/{info['CFBundleExecutable']}"
     host = kernel.host_path(guest)
@@ -292,13 +311,14 @@ def launch_xpc_instance(launchd, endpoint, instance):
         ports[declared_endpoint] = dict(port=port, checked_in=False)
 
     environment = service_environment(name, getattr(kernel, 'guest_environment', None) or {})
+    environment.update(launchd.__dict__.get('pid_domain_environment') or {}) # Routine 802, as for a by-name service.
     event = dict(kind='bootstrap', action='launch XPC instance', name=name, path=guest, instance=instance)
     kernel.record(event)
     try:
         _CURRENT_PROCESS.get().spawn_child(0, ExecRequest(host, guest, (guest,), environment), event)
     except OSError:
         for entry in ports.values():
-            kernel.remove_port(entry['port'])
+            kernel.remove_port(entry['port'], kernel.ports[entry['port']])
         raise
     instances[key] = dict(pid=event['childPid'], identifier=name, xpcservice=details,
                           ports=ports, instance=instance)

@@ -9,7 +9,12 @@ def capture_windowserver_requests(kernel,result):
     """Every WindowServer request id, in first-seen order with counts, whatever the rolling trace drops: this is what says whether 30263 was sent."""
     records=[];by_id={};result['windowServerRequests']=records
     original=kernel.record
+    full=os.environ.get('LUMENWING_WS_FULL_LOG')=='1' and os.environ.get('LUMENWING_LIVE_DIR')
     def record(event):
+        if full and (event.get('kind')=='windowserver' and isinstance(event.get('id'),int) or event.get('kind') in ('window','input')):
+            # Opt-in: every request and window/input action in order, for following one click or focus change.
+            with open(os.path.join(full,'windowserver-all.log'),'a') as stream:
+                stream.write(f"{time.time():.3f} {event.get('id') or event.get('kind')} {event.get('action') or ''} {event.get('name') or event.get('window') or event.get('id','')}\n")
         if event.get('kind')=='windowserver' and isinstance(event.get('id'),int):
             known=by_id.get(event['id'])
             if known is None:

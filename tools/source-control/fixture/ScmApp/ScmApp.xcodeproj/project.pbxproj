@@ -1,0 +1,178 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		C20000000000000000000001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000002 /* main.swift */; };
+		C20000000000000000000010 /* ScmDep in Frameworks */ = {isa = PBXBuildFile; productRef = C20000000000000000000012 /* ScmDep */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		C20000000000000000000013 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C20000000000000000000010 /* ScmDep in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXFileReference section */
+		C20000000000000000000002 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		C20000000000000000000003 /* ScmApp */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = ScmApp; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		C20000000000000000000005 = {
+			isa = PBXGroup;
+			children = (
+				C20000000000000000000006 /* ScmApp */,
+				C20000000000000000000007 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		C20000000000000000000006 /* ScmApp */ = {
+			isa = PBXGroup;
+			children = (
+				C20000000000000000000002 /* main.swift */,
+			);
+			path = ScmApp;
+			sourceTree = "<group>";
+		};
+		C20000000000000000000007 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C20000000000000000000003 /* ScmApp */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		C20000000000000000000008 /* ScmApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C20000000000000000000009 /* Build configuration list for PBXNativeTarget "ScmApp" */;
+			buildPhases = (
+				C2000000000000000000000A /* Sources */,
+				C20000000000000000000013 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ScmApp;
+			packageProductDependencies = (
+				C20000000000000000000012 /* ScmDep */,
+			);
+			productName = ScmApp;
+			productReference = C20000000000000000000003 /* ScmApp */;
+			productType = "com.apple.product-type.tool";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C2000000000000000000000B /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2720;
+				LastUpgradeCheck = 2720;
+			};
+			buildConfigurationList = C2000000000000000000000C /* Build configuration list for PBXProject "ScmApp" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = C20000000000000000000005;
+			packageReferences = (
+				C20000000000000000000011 /* XCRemoteSwiftPackageReference "ScmDep" */,
+			);
+			productRefGroup = C20000000000000000000007 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C20000000000000000000008 /* ScmApp */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C2000000000000000000000A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C20000000000000000000001 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		C2000000000000000000000D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		C2000000000000000000000E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		C20000000000000000000009 /* Build configuration list for PBXNativeTarget "ScmApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C2000000000000000000000E /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C2000000000000000000000C /* Build configuration list for PBXProject "ScmApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C2000000000000000000000D /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		C20000000000000000000011 /* XCRemoteSwiftPackageReference "ScmDep" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "file:///var/root/dev/ScmDep";
+			requirement = {
+				kind = exactVersion;
+				version = 1.0.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		C20000000000000000000012 /* ScmDep */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C20000000000000000000011 /* XCRemoteSwiftPackageReference "ScmDep" */;
+			productName = ScmDep;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = C2000000000000000000000B /* Project object */;
+}

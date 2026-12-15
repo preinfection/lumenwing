@@ -146,6 +146,19 @@ mk "$SRC/external/cocotron/AppKit/nib.subproj/NSNib.m" <<'EOF'
                     initForReadingWithData: _data] autorelease];
 }
 EOF
+mk "$SRC/external/cocotron/AppKit/NSMenu.subproj/NSMenuItem.m" <<'EOF'
+        _tag = [keyed decodeIntForKey: @"NSTag"];
+EOF
+mk "$SRC/frameworks/CoreVideo/src/constants.c" <<'EOF'
+/* existing CoreVideo constants */
+EOF
+mk "$SRC/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h" <<'EOF'
+__BEGIN_DECLS
+__END_DECLS
+EOF
+mk "$SRC/frameworks/CMakeLists.txt" <<'EOF'
+add_subdirectory(CoreVideo)
+EOF
 mk "$SRC/external/cocotron/AppKit/NSImage.m" <<'EOF'
     // Cocoa AppKit always returns the same shared cached image
     return image;
@@ -194,7 +207,7 @@ EOF
 
 export LUMENWING_DARLING_SRC="$SRC" LUMENWING_DARLING_BUILD="$BUILD" LUMENWING_DARLING_INST="$INST" LUMENWING_DARLING_ADD="$ADD" LUMENWING_DARLING_WIN="$WIN"
 OUT1=$(bash "$REPO/wsl/apply-darling-additions.sh" --no-build)
-grep -q '^patched: AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit$' <<<"$OUT1"
+grep -q '^patched: AE libcompression libtrace AppKit Onyx2D CarbonCore CoreGraphics QuartzCore CoreFoundation HIToolbox HIServices ServiceManagement Foundation CFNetwork xar corecrypto CloudKit CoreVideo CoreThemeDefinition$' <<<"$OUT1"
 ! grep -q $'\r' "$ADD/CloudKit/macrun-constants.m"
 grep -q '#pragma pack(push, 2)' "$SRC/frameworks/CoreServices/include/AE/AEDataModel.h"
 grep -q '#pragma pack(pop)' "$SRC/frameworks/CoreServices/include/AE/AEDataModel.h"
@@ -358,3 +371,23 @@ LUMENWING_GAP_STUBS="$TMP/gaps" bash "$REPO/wsl/apply-darling-additions.sh" gap:
 [ "$(cat "$ADD/gap-stubs/CoreFoundation/libcf_additions.so")" = 'standalone fixture' ]
 [ "$(cat "$SENTINEL")" = 'existing Darling framework' ]
 echo "STEP5_OK"
+
+# The new private framework has no pre-existing installed destination. A real
+# Mach-O build is verified separately; this checks installer ownership/layout.
+mkdir -p "$INST/System/Library/Frameworks/CoreVideo.framework/Versions/A"
+printf 'existing CoreVideo' > "$INST/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo"
+PATH="$TMP/bin:$PATH" bash "$REPO/wsl/apply-darling-additions.sh" CoreVideo CoreThemeDefinition >/dev/null
+THEME="$INST/System/Library/PrivateFrameworks/CoreThemeDefinition.framework"
+[ "$(cat "$THEME/CoreThemeDefinition")" = 'built:CoreThemeDefinition' ]
+[ "$(readlink "$THEME/Versions/Current")" = A ]
+test -f "$THEME/Headers/CoreThemeDefinition.h"
+grep -q 'kCVPixelBufferPlaneAlignmentKey' "$SRC/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h"
+# A future upstream implementation must not be overwritten by loading stubs.
+printf 'upstream full implementation\n' > "$SRC/frameworks/CoreThemeDefinition/CMakeLists.txt"
+bash "$REPO/wsl/apply-darling-additions.sh" --no-build CoreThemeDefinition >/dev/null
+grep -qx 'upstream full implementation' "$SRC/frameworks/CoreThemeDefinition/CMakeLists.txt"
+printf '\nconst CFStringRef kCVPixelBufferPlaneAlignmentKey = CFSTR("PlaneAlignment");\n' >> "$SRC/frameworks/CoreVideo/src/constants.c"
+bash "$REPO/wsl/apply-darling-additions.sh" --no-build CoreVideo >/dev/null
+! grep -q '#include "macrun-plane-alignment.c"' "$SRC/frameworks/CoreVideo/src/constants.c"
+grep -q 'kCVPixelBufferPlaneAlignmentKey =' "$SRC/frameworks/CoreVideo/src/constants.c"
+echo "STEP6_OK"

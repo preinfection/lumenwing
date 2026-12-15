@@ -2,6 +2,49 @@
 > `native-roadmap.md`, including verified compression/NIBArchive work and the
 > remaining KeepingYouAwake menu crash. AppleScript has since been hooked in;
 > the old "not yet hooked in" paragraph is historical.
+>
+> December 9, 2026 compatibility update: the installer now also offers `CoreVideo`
+> and `CoreThemeDefinition`. These are for the Darling/Cocotron runtime only.
+> The current ARM64 Xcode experiment uses native Apple frameworks from a shared
+> cache; these additions neither replace that cache nor fix its drawing-port stop.
+
+## December 9 compatibility changes
+
+The NIBArchive decoder rejects dictionaries with an unmatched final element before
+lazy decoding, instead of silently dropping it. Keyed `NSMenuItem` decoding now
+restores `NSState` when present and preserves the default when absent. Original
+fixtures cover dictionary pairs/rejection, shared object-data fields and checked,
+mixed, unchecked and absent menu state. Run `bash wsl/nib-test/run.sh` in WSL.
+
+`CoreVideo` adds the public `kCVPixelBufferPlaneAlignmentKey` declaration and
+constant if missing. The key is `PlaneAlignment`; this does not implement planar
+pixel-buffer allocation or alignment. `CoreThemeDefinition` provides only its
+error-domain constant and four `NSObject` classes: `CoreThemeDocument`,
+`TDDistiller`, `TDNamedAssetImportInfo` and `TDThemeBitSource`. It does not provide
+asset import, distillation, catalog creation or write methods. A pre-existing
+upstream framework is preserved. Run `bash tests/darling-compat-frameworks.sh`
+after building/installing these two Darling components.
+
+These are original scoped changes informed by the behaviors and symbol names in
+[Darling Cocotron PR138](https://github.com/darlinghq/darling-cocotron/pull/138),
+[Darling PR3079](https://github.com/darlinghq/darling/pull/3079) and
+[Darling PR3081](https://github.com/darlinghq/darling/pull/3081). No upstream
+implementation or compiled nib was copied. The two constant string values were
+also checked against the locally installed native cache: `PlaneAlignment` and
+`com.apple.CoreThemeDefinition.ErrorDomain`. Existing Darling GPL and Cocotron MIT
+notices remain intact; the additions retain this repository's attribution license.
+
+Use `LUMENWING_BUILD_JOBS=1` for the targeted build on a memory-constrained host.
+The shell installer regression uses disposable trees and checks repeatability,
+backups, framework installation layout and preservation of an upstream framework.
+
+Validation on December 9: all six installer-regression stages, 36 native
+NIB/menu checks and nine native framework-loading checks passed. Checked and mixed
+menu states failed before the patch and passed after the Darling AppKit rebuild.
+The new framework builds include x86_64 and i386; runtime tests exercised x86_64.
+The binary nib fixtures are authored test data, not an ibtool-generated integration
+fixture. No GUI application or full simulator boot was used for this validation.
+
 # Darling additions and AppleScript replacement: status
 
 Written 2026-11-02 from what's on disk. The additions were made in a separate

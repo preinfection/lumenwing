@@ -116,6 +116,21 @@ int main(){
         reply=Launchd(kernel).handle(dict(id=0x400002c8,body=real,descriptors=[]))
         self.assertEqual(decode_dictionary(bytes(reply['body']),[])['error'],124)
 
+    def test_routine_712_peer_pid_has_no_fabricated_launchd_job_attributes(self):
+        import types
+        from arm64_launchd import Launchd,decode_dictionary,encode_dictionary
+        kernel=types.SimpleNamespace(record=lambda event:None,_audit=lambda:bytes(32))
+        launchd=Launchd(kernel)
+        def query(pid):
+            return launchd.handle(dict(id=0x400002c8,body=encode_dictionary({'pid':pid}),descriptors=[]))
+        reply=decode_dictionary(query(123)['body'],[])
+        self.assertEqual(reply['error'],113)
+        self.assertNotIn('attrs',reply)
+        launchd.launched_services={'real-helper':dict(pid=124)}
+        with self.assertRaisesRegex(ValueError,'managed service'):query(124)
+        for pid in (0,-1,True):
+            with self.subTest(pid=pid),self.assertRaises(ValueError):query(pid)
+
     def test_remove_unknown_job_does_not_remove_an_owned_service(self):
         import types
         from arm64_launchd import Launchd,decode_dictionary,encode_dictionary
@@ -145,7 +160,7 @@ int main(){
         first=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])
         second=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])
         try:
-            kernel=types.SimpleNamespace(record=lambda e:None,_audit=lambda:bytes(32))
+            kernel=types.SimpleNamespace(record=lambda e:None,_audit=lambda:bytes(32),ports={})
             process=types.SimpleNamespace(kernel=kernel,children={first.pid:{'path':'fixture'},second.pid:{'path':'fixture'}})
             launchd=Launchd(kernel)
             def entry(pid,port):
@@ -252,6 +267,42 @@ int main(){
         reply=launchd.handle(request)
         self.assertEqual(reply['descriptors'],[dict(name=0x777,disposition=16)]);self.assertTrue(job['checked_in'])
         with self.assertRaisesRegex(ValueError,'Second bootstrap_check_in'):launchd.handle(request)
+    def test_remote_event_lookup_returns_unsupported_without_publisher(self):
+        from types import SimpleNamespace
+        from arm64_launchd import Launchd,encode_dictionary,decode_dictionary
+        from arm64_scout import ENOTSUP
+        launchd=Launchd(SimpleNamespace(record=lambda e:None,_audit=lambda:bytes(32)))
+        request=dict(stream='com.apple.remoted.service',name='com.apple.testmanagerd.control')
+        reply=launchd.handle(dict(id=0x40000191,body=encode_dictionary(request),descriptors=[]))
+        self.assertEqual(decode_dictionary(bytes(reply['body']),[])['error'],ENOTSUP)
+
+    def test_local_agent_and_remote_daemon_share_a_filename(self):
+        from types import SimpleNamespace
+        from arm64_service_launch import daemon_plist,job_claims_event
+        with tempfile.TemporaryDirectory() as temp:
+            root=pathlib.Path(temp)
+            kernel=SimpleNamespace(host_path=lambda path:str(root/path.lstrip('/')),
+                                   view_directories=lambda path,host:[host])
+            name='com.apple.testmanagerd'
+            agent=root/'System/Library/LaunchAgents'/f'{name}.plist'
+            daemon=root/'System/Library/LaunchDaemons'/f'{name}.plist'
+            remote='com.apple.dt.xctestd.remote.runner'
+            for path,services in ((daemon,[remote]),(agent,[name,name+'.control'])):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(plistlib.dumps(dict(MachServices=dict.fromkeys(services,True))))
+            self.assertEqual(daemon_plist(kernel,name),str(agent))
+            self.assertEqual(daemon_plist(kernel,name+'.control'),str(agent))
+            self.assertEqual(daemon_plist(kernel,remote),str(daemon))
+            self.assertIsNone(daemon_plist(kernel,name+'.unknown'))
+            server=SimpleNamespace(kernel=kernel,launched_services={name:dict(pid=91)})
+            self.assertFalse(job_claims_event(server,91,'com.apple.remoted.service'))
+            info=plistlib.loads(agent.read_bytes())
+            info['RemoteServices']={name+'.control':{}}
+            agent.write_bytes(plistlib.dumps(info))
+            self.assertTrue(job_claims_event(server,91,'com.apple.remoted.service'))
+            self.assertFalse(job_claims_event(server,92,'com.apple.remoted.service'))
+            self.assertFalse(job_claims_event(server,91,'unrelated'))
+
     def test_a_daemon_plist_is_found_by_the_name_it_claims(self):
         # The real icon agent's plist claims com.apple.iconservices under another file name. Measured in the real OS image.
         import types

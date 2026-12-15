@@ -69,6 +69,35 @@ def tasks(kernel):
     return list(found.values())
 
 
+def signal_group(kernel, group, number):
+    """Probe or cancel a separate group in this guest's registry.
+
+    Publish a request per live member. An exec preserves the process birth
+    identity, while a PID reused between enumeration and publication must
+    never inherit the request. Only child tasks poll termination mailboxes.
+    """
+    from arm64_process import ProcessSupport
+    if group <= 1 or number not in (0, 9, 15):
+        return 22, 0
+    if number and group == kernel.guest_pgid:
+        return 1, 0
+    count = 0
+    denied = False
+    for row in tasks(kernel):
+        if row['group'] != group:
+            continue
+        pid = row['host_pid']
+        if pid <= 1 or ProcessSupport.task_ended(pid):
+            continue
+        if row['euid'] != os.geteuid() or (number and pid == os.getpid()):
+            denied = True
+            continue
+        if not number or ProcessSupport.request_kill(
+                pid, number, kernel.guest_pid, expected_start=row['identity'][1]):
+            count += 1
+    return (0 if count else 1 if denied else 3), count
+
+
 def list_pids(kernel, kind, value, buffer, size):
     records = tasks(kernel)
     # XNU sizes a null-buffer query for the whole table, with growth room,

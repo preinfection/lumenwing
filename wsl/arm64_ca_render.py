@@ -127,12 +127,19 @@ class Manager:
         self.atomic_capture(Path(folder)/f'{len(self.pending)}-commit.json',data)
         self.publish_valid_count(folder)
 
-    def shared_memory(self,descriptor):
+    def shared_memory(self,descriptor,contexts=None):
         """One port descriptor of a commit: a shared memory entry or a real IOSurface. Anything else stops by name."""
         name=descriptor.get('name');obj=self.kernel.ports.get(name)
         if descriptor.get('kind')=='port' and obj and obj.get('kind')=='iosurface':return self.surface_part(name,obj)
         if descriptor.get('kind')=='port' and descriptor.get('disposition')==18 and obj and obj.get('receive'):return self.sync_part(name)
         if descriptor.get('kind')=='port' and name==0 and descriptor.get('disposition')==17:return self.null_part()
+        if descriptor.get('kind')=='port' and descriptor.get('disposition')==17 and obj and obj.get('kind')=='guest':
+            # A context's own client receive endpoint can itself be encoded in
+            # a layer transaction. Match the real 40205 setup, never classify
+            # arbitrary guest ports as memory or anonymous synchronization.
+            matches=[c for c in (contexts or {}).values() if len(c.get('client_rights',()))==3 and c['client_rights'][1]==name]
+            if len(matches)==1 and obj.get('receive'):
+                return self.context_client_part(name,matches[0]['id'])
         if descriptor.get('kind')!='port' or not obj or 'shared_address' not in obj:
             raise ValueError(f'QuartzCore commit descriptor is not a shared memory entry: {str(descriptor)[:120]}, object kind {obj["kind"] if obj else None}')
         offset=obj.get('data_offset',0);address=obj['shared_address']+offset;size=obj['size']-offset
@@ -143,6 +150,14 @@ class Manager:
         self.__dict__.setdefault('memory_bytes',{})[name]=data # For the live view only; dropped after this commit.
         if os.environ.get('LUMENWING_TRACK_SHARED_CA')=='1' and size>=4096:
             self.__dict__.setdefault('tracked_memory',{})[name]=(address,size,info['sha256'])
+        return info
+
+    def context_client_part(self,name,context):
+        data=struct.pack('<I',context);digest=hashlib.sha256(data).hexdigest()
+        info=dict(name=hex(name),bytes=4,sha256=digest,part='context-client',context=context)
+        captured=self.save(f'context-client-{context}',data,digest)
+        if captured is not None:info['capture_file']=captured
+        self.__dict__.setdefault('memory_bytes',{})[name]=b''
         return info
 
     def changed_shared_memory(self):
@@ -272,7 +287,7 @@ class Manager:
                 else:memory.append(dict(name=hex(d.get('name') or 0),part='not-captured'))
             memory_updates=[]
         else:
-            memory=[self.shared_memory(d) for d in message['descriptors'] if d.get('kind')!='ool']
+            memory=[self.shared_memory(d,contexts) for d in message['descriptors'] if d.get('kind')!='ool']
             memory_updates=self.changed_shared_memory() if self.capture_folder() else []
         body=bytes(message['body']) if message['id']==40002 else blocks[0]
         if not body:raise ValueError('Empty QuartzCore rendering submission')

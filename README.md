@@ -4,6 +4,11 @@
 
 <p align="center">Real macOS ARM64 apps on Windows. The test app is Apple's own Xcode 27.2, drawn by Apple's own QuartzCore, in a native Windows window.</p>
 
+> [!WARNING]
+> **Experimental preview. Testing is incomplete.** Use trusted projects and keep a backup. Guest sandbox rules are only partially enforced, and Xcode can pause for minutes or show blank dialogs.
+>
+> [Read the test results and remaining work](docs/testing-status.md) before trying it. The checklist covers 9 known issues, 6 areas with partial coverage, 2 checks needing extra setup and a separate Simulator follow-up.
+
 > [!IMPORTANT]
 > **Project status**
 >
@@ -62,7 +67,15 @@ The clip on the right is real frames of Xcode setting itself up in Lumenwing. On
 
 ## Status
 
-These are the numbers I measured, on the laptop listed above. Nothing is rounded up.
+### December 2026 preview
+
+Xcode 27.2 opened the Hello project, built and ran Swift code, stopped at a breakpoint and passed a small XCTest. ScmApp resolved and built with a local Git dependency. Beacon was archived and exported with ad hoc signing. Those results cover specific sample projects on one PC.
+
+The latest focused checks passed 44 Windows unit tests and 914 WSL tests. Six WSL tests were skipped. A separate native scheduling check passed. The full test suite and a clean install on a second PC are still pending. See [testing status](docs/testing-status.md) for the six skipped tests, current limitations and live checks to repeat.
+
+### Earlier performance measurements
+
+These measurements came from earlier builds on the same laptop. Frame timing only covers updates that Xcode has produced. A click can still wait minutes for the first update.
 
 | | Result |
 |---|---|
@@ -73,9 +86,7 @@ These are the numbers I measured, on the laptop listed above. Nothing is rounded
 | End to end latency | About 60 to 70 ms (Xcode to commit 17.5 ms, render 23.4 ms) |
 | Xcode startup | 147 s on Dynarmic against 192.5 s on Unicorn; 82 s with the native selector and dyld fast paths |
 | Dynarmic atomics differential test | 602/602 match the architecture |
-| Emulator test suite | 59 of 83 scripts pass on Dynarmic, 60 on Unicorn |
-
-What does not work yet: a visible editor or an opened project, building or running code, the iOS simulator, dark mode and saved preferences, and long sessions within 16 GB of RAM. In live runs Xcode itself is the limit. It makes about 30 window commits per second while scrolling on this CPU, and only about 60% of those change pixels, so 60 FPS needs native IPC and Metal paths rather than more Python tuning.
+| Earlier emulator test suite | 59 of 83 scripts pass on Dynarmic, 60 on Unicorn |
 
 ## Requirements
 
@@ -149,6 +160,8 @@ The launchers I used for the measured runs are in `tools/live`. They start the W
 ```
 
 `tools/live/analyze-labelled-live.py` and `tools/dyn/live-summary.sh` turn a run into frame and latency numbers. The scripts still contain the absolute paths of my machine, so read them before running and adjust the folders at the top.
+
+For an interactive session, see [the Xcode launcher](tools/live/xcode-live.ps1) and its `-BinDir` requirements. For source-level debugging, follow the [Hello walkthrough](tools/cli/fixtures/Hello/DEBUGGING.md).
 
 **Tests (WSL)**
 

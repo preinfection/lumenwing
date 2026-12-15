@@ -231,9 +231,20 @@ static uint32_t rd32(const uint8_t *p) {
         i += n;
     }
 
-    for (uint32_t o = 0; o < _objectCount; o++)
+    for (uint32_t o = 0; o < _objectCount; o++) {
         if (_objects[o].cls >= _classCount || (uint64_t) _objects[o].first + _objects[o].count > _valueCount)
             goto bad;
+        NSString *name = _classNames[_objects[o].cls];
+        if ([name isEqualToString: @"NSDictionary"] || [name isEqualToString: @"NSMutableDictionary"]) {
+            uint32_t elements = 0;
+            for (uint32_t v = _objects[o].first; v < _objects[o].first + _objects[o].count; v++)
+                if ([_keys[_values[v].key] isEqualToString: kNibEmptyKey])
+                    elements++;
+            /* An incomplete pair must fail before lazy object decoding. */
+            if (elements & 1)
+                goto bad;
+        }
+    }
 
     _decoded = calloc(_objectCount ? _objectCount : 1, sizeof(id));
     _state = calloc(_objectCount ? _objectCount : 1, 1);

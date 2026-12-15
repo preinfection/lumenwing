@@ -104,15 +104,23 @@ class ThreadDirectories:
         old=target.__dict__.get(key);target.__dict__[key]=reference
         if not per_thread and target is not self.k:target.working_directory=path
         if old is not None:old.close()
-    def promote_for_exec(self):
-        reference=self.current_reference()
-        if reference is None:return
-        duplicate=reference.duplicate()
+    def promote_for_exec(self,replacement=None):
+        # An explicit final chdir supersedes both inherited references.
+        # Consume the new reference, otherwise duplicate the calling thread's.
+        if replacement is None:
+            reference=self.current_reference()
+            if reference is not None:replacement=reference.duplicate()
+        path=replacement.path(self.k) if replacement is not None else None
+        owner=self.owner()
+        old=owner.__dict__.get('_process_directory')
         # In a forked child this touches only its private copies; the parent's
         # references and working directory remain unchanged.
-        threads=list(self.k.__dict__.get('threads',{}).values())+[self.k]
+        threads=list(self.k.__dict__.get('threads',{}).values())+[self.k,self.thread()]
         for thread in threads:self.clear_thread(thread)
-        self.assign(duplicate,False)
+        if replacement is None:return
+        owner._process_directory=replacement
+        if owner is not self.k:owner.working_directory=path
+        if old is not None:old.close()
     def call(self,number,args,pc,event):
         if number not in (12,13,348,349):return False
         k=self.k;error=0;reference=None;per_thread=number in (348,349)

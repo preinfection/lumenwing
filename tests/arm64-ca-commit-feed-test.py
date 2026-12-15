@@ -153,6 +153,22 @@ class FeedTests(unittest.TestCase):
         (self.source/'0-commit.json').write_text(json.dumps(dict(version=1,index=0,message=40003,context=1,parts=parts)))
         context,data=self.feed.descriptors(0)
         self.assertEqual((context,[kind for kind,_,_ in data]),(1,[1,3]))
+    def test_context_client_identity_round_trip_and_invalid_payloads(self):
+        import hashlib
+        body=struct.pack('<3I',0,1,1)
+        (self.source/'a.bin').write_bytes(body)
+        for payload,valid in ((struct.pack('<I',8),True),(struct.pack('<I',0),False),(b'BAD',False)):
+            (self.source/'b.bin').write_bytes(payload)
+            parts=[dict(kind='ool',file='a.bin',bytes=len(body),sha256=hashlib.sha256(body).hexdigest()),
+                   dict(kind='context-client',file='b.bin',bytes=len(payload),sha256=hashlib.sha256(payload).hexdigest())]
+            (self.source/'0-commit.json').write_text(json.dumps(dict(version=1,index=0,message=40003,context=1,parts=parts)))
+            self.feed.manifests.clear()
+            if valid:
+                context,data=self.feed.descriptors(0)
+                self.assertEqual((context,data[1][0],data[1][1]),(1,6,payload))
+            else:
+                with self.assertRaisesRegex(ValueError,'Invalid context-client'):
+                    self.feed.descriptors(0)
     def test_manifest_format_waits_for_atomic_marker_even_if_order_is_ready(self):
         self.inline(0,1);(self.source/'capture-format.json').write_text(json.dumps(dict(version=1,first_manifest_index=0)))
         self.feed.pump();self.assertIsNone(self.feed.inflight)

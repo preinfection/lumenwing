@@ -83,8 +83,16 @@ class ClockReader:
             host.sleep(.01)
     def close(self):self.page.close()
 
+# Every clock read asks whether this run has a shared clock. os.environ.get() encodes the name, and raises and catches a KeyError when it is
+# unset, so compare the stored value itself first. Any change made through os.environ is still seen by the very next read.
+_ENV_KEY=getattr(os.environ,'encodekey',str)('LUMENWING_SHARED_CPU_DIR')
+_raw=None
+
 def reader():
-    global _reader,_directory,_checked
+    global _reader,_directory,_checked,_raw
+    values=getattr(os.environ,'_data',None);raw=values.get(_ENV_KEY) if values is not None else None
+    if values is not None and raw==_raw and (_checked or not raw):return _reader
+    _raw=None # a failed open below must be tried again by the next read
     directory=os.environ.get('LUMENWING_SHARED_CPU_DIR')
     if directory!=_directory:
         if _reader is not None:_reader.close()
@@ -94,6 +102,7 @@ def reader():
         if descriptor is not None:_reader=ClockReader(descriptor)
         elif os.environ.get('LUMENWING_DEBUGGER')=='1':raise RuntimeError('This worker cannot freeze guest clocks')
         _checked=True
+    _raw=raw
     return _reader
 
 def monotonic_ns():
@@ -117,6 +126,8 @@ def sleep(seconds):
 NS_TICKS=os.environ.get('LUMENWING_NS_MACH_TICKS')=='1'
 TIMEBASE=(1,1) if NS_TICKS else (125,3)
 def ticks_from_ns(ns):return ns if NS_TICKS else ns*3//125
-def ns_from_ticks(ticks):return ticks if NS_TICKS else ticks*125//3
+# A deadline in ticks becomes the first nanosecond at which the tick counter has reached it, so round up. Rounded down, a timer could be due
+# while mach_absolute_time still read one tick less than its deadline.
+def ns_from_ticks(ticks):return ticks if NS_TICKS else -(-ticks*125//3)
 def mach_ticks():return ticks_from_ns(monotonic_ns())
 def __getattr__(name):return getattr(host,name)

@@ -70,6 +70,10 @@ class LaunchServices:
             # cacheable=false (inferred policy: the client re-asks instead of caching), and restricts to "restrictto".
             info=self.current(request['asn']);derived={}
             if 'CFBundleIdentifier' in info:derived['BundleIdentifierLowerCase']=info['CFBundleIdentifier'].lower()
+            pid=self.applications[request['asn']].get('pid')
+            if pid is not None:
+                for key in ('LSApplicationPID','LSApplicationProcessID','LSProcessID','ProcessIdentifier'):
+                    derived[key]=UInt(pid)
             # The application is checked in and has not exited, so this exited-but-remaining state is false.
             derived['LSApplicationExitedButHasRemainingCoalitionPIDsOrNonForegroundChildrenApplicationsKey']=Bool(False)
             wanted=request.get('restrictto')
@@ -111,6 +115,28 @@ class LaunchServices:
             known['info'].update(request['info'])
             if not request.get('returncurrent'):return reply({'success':Bool(True)})
             return reply({'success':Bool(True),'result':self.current(asn)})
+        if command in (310,330):
+            # _LSCopyApplicationArray (0x185c4b1e4..278) and
+            # _LSCopyMatchingApplications (0x185c28c8c..cf4) both read
+            # success + result as uint64 ASNs, using 0x185c28d70. The former
+            # also reads seed. Return checked-in applications in this session.
+            if command==310:
+                if set(request)-{'command','session','includeNonRunningApplications'} or not {'command','session'}<=set(request):
+                    raise ValueError(f'launchservicesd application-array request differs: {request}')
+                if 'includeNonRunningApplications' in request and type(request['includeNonRunningApplications']) is not bool:
+                    raise ValueError(f'launchservicesd application-array inclusion flag differs: {request}')
+                wanted=None
+            else:
+                if set(request)!={'command','criteria','session'} or not isinstance(request['criteria'],dict):
+                    raise ValueError(f'launchservicesd matching-application request differs: {request}')
+                criteria=request['criteria']
+                if set(criteria)!={'pid'} or type(criteria['pid']) is not int or criteria['pid'] < -1:
+                    raise ValueError(f'launchservicesd application criteria are not implemented: {criteria}')
+                wanted=criteria['pid']
+            session=self.session_of(connection,request['session'])
+            asns=[UInt(asn) for asn,app in self.applications.items() if app['session']==session
+                  and (wanted is None or wanted==-1 or app['pid']==wanted)]
+            return reply({'success':Bool(True),'result':asns,'seed':UInt(self.seed)})
         if command==320:
             # Application list, LaunchServices _LSCopyApplicationArrayInFrontToBackOrder 0x185c3c834..8e8: request
             # {command 320, includehidden, session}; reply bool "success", "result" (array of uint64 ASNs, 0x185c28d70) and
@@ -201,7 +227,11 @@ class LaunchServices:
         # Inferred: a newly checked-in application joins the back of the front-to-back order until brought forward.
         self.order.append(asn);self.seed+=1
         stored=dict(info);self.applications[asn]=dict(pid=self.sender_pid,info=stored,session=session,deathport=request.get('deathport'),connection=connection)
-        result=self.current(asn)
+        # The check-in reply has a narrower contract than later application
+        # information queries. HIServices consumes only the ASN and type here.
+        # Process identity aliases belong in command 360/510 records, where
+        # NSRunningApplication reads them.
+        result={'LSASN':self.asn_value(asn),'ApplicationType':self.xpc_value(info['ApplicationType'])}
         self.kernel.record(dict(kind='launchservices',action='check-in',asn=hex(asn),bundle=info.get('CFBundleIdentifier'),type=info['ApplicationType']))
         return reply({'success':Bool(True),'result':result})
     def front_asn(self):

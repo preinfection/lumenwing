@@ -282,8 +282,18 @@ class HostBridge:
             handle=self.loader.open(path,caller)
             pending=self.loader.take_initializers()
             return Sequence(pending,result=handle) if pending else handle
-        if name=='_dlsym':
-            symbol=self.cstring(b).decode('utf8'); event['lookup']=symbol
+        if name=='_NSAddressOfSymbol':
+            # The legacy NSSymbol handle is the resolved address.
+            return a
+        if name in ('_dlsym','_NSLookupAndBindSymbol'):
+            if name=='_NSLookupAndBindSymbol':
+                symbol=self.cstring(a).decode('utf8')
+                if not symbol.startswith('_'): return 0
+                symbol=symbol[1:]
+                a=self.loader.RTLD_DEFAULT
+            else:
+                symbol=self.cstring(b).decode('utf8')
+            event['lookup']=symbol
             address=self.loader.lookup(a,symbol,self.machine.reg_read(UC_ARM64_REG_LR))
             state=self.resolvers.get(self.calls.get(address))
             if state is None or not getattr(self,'native_runtime',False) or a==self.loader.RTLD_MAIN_ONLY: return address

@@ -10,8 +10,11 @@ from arm64_native_quantum import NativeQuantum
 library=os.environ['LUMENWING_NATIVE_QUANTUM']
 quantum_ns=int(os.environ.get('LUMENWING_QUANTUM_TEST_NS','20000'))
 stress_context=os.environ.get('LUMENWING_QUANTUM_TEST_CONTEXT','1')=='1'
-code=struct.pack('<7I',0xf9400129,0x8b090000,0xca000021,0x4ee18400,
-                 0xf1000442,0x54ffff61,0xd65f03c0)
+clock_reads=os.environ.get('LUMENWING_QUANTUM_TEST_CLOCK')=='1'
+words=(0xf9400129,0xd53be04a,0x8b090000,0xca000021,0x4ee18400,
+       0xf1000442,0x54ffff41,0xd280000a,0xd65f03c0) if clock_reads else (
+        0xf9400129,0x8b090000,0xca000021,0x4ee18400,0xf1000442,0x54ffff61,0xd65f03c0)
+code=struct.pack('<'+'I'*len(words),*words)
 registers=[getattr(r,'UC_ARM64_REG_X'+str(i)) for i in range(29)]+[
     r.UC_ARM64_REG_FP,r.UC_ARM64_REG_LR,r.UC_ARM64_REG_SP,r.UC_ARM64_REG_PC,
     r.UC_ARM64_REG_NZCV]+[getattr(r,'UC_ARM64_REG_Q'+str(i)) for i in range(32)]
@@ -30,7 +33,9 @@ def execute(enabled):
     services=[]
     def service():
         pc=u.reg_read(r.UC_ARM64_REG_PC)
-        assert pc in (0x10000,0x10018),hex(pc)
+        # A counter read may split a block. Every service still resumes at
+        # an actual instruction; final registers/memory must match exactly.
+        assert (0x10000<=pc<0x10000+len(code) and pc%4==0) if clock_reads else pc in (0x10000,0x10018),hex(pc)
         if not stress_context:
             services.append(pc)
             return
@@ -59,4 +64,5 @@ assert native['services']>=(100 if quantum_ns==20_000 else 1),native
 for record in (baseline,native):
     record['register_digest']=hashlib.sha256(json.dumps(record.pop('state')).encode()).hexdigest()
 print(json.dumps(dict(exact_register_and_memory_match=True,baseline=baseline,native=native,
+                      clock_read_variant=clock_reads,
                       live_fps_evidence=False)))

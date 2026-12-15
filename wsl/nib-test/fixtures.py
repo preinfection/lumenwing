@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Original small NIBArchive fixtures; no third-party assets redistributed."""
 import struct
+import sys
 from pathlib import Path
-out=Path('/root/macrun-tools/nib-fixtures'); out.mkdir(parents=True,exist_ok=True)
+out=Path(sys.argv[1]) if len(sys.argv)>1 else Path('/root/macrun-tools/nib-fixtures')
+out.mkdir(parents=True,exist_ok=True)
 def var(n):
     b=bytearray()
     while n>127: b.append(n&127); n>>=7
@@ -31,3 +33,47 @@ ct=b''.join(var(len(n)+1)+var(0)+n+b'\0' for n in [b'NSObject',b'NSArray',b'NSSt
 parts=[obj,kt,vt,ct]; offset=50; h=[]
 for count,part in zip([3,4,5,3],parts): h += [count,offset]; offset+=len(part)
 (out/'graph.nib').write_bytes(b'NIBArchive'+struct.pack('<II',1,1000)+struct.pack('<8I',*h)+b''.join(parts))
+
+def authored(name,records):
+    """Original records exercising public keyed-coding behaviors, not app nibs."""
+    classes=[];keys=[];objects=[];values=[]
+    for cls,fields in records:
+        if cls not in classes:classes.append(cls)
+        first=len(values)
+        for key,value in fields:
+            if key not in keys:keys.append(key)
+            values.append(var(keys.index(key))+value)
+        objects.append(var(classes.index(cls))+var(first)+var(len(fields)))
+    parts=[b''.join(objects),b''.join(var(len(k.encode()))+k.encode() for k in keys),
+           b''.join(values),b''.join(var(len(c.encode())+1)+var(0)+c.encode()+b'\0' for c in classes)]
+    offset=50;header=[]
+    for count,part in zip((len(objects),len(keys),len(values),len(classes)),parts):
+        header.extend((count,offset));offset+=len(part)
+    (out/name).write_bytes(b'NIBArchive'+struct.pack('<II8I',1,1000,*header)+b''.join(parts))
+
+def ref(index):return b'\x0a'+struct.pack('<I',index)
+def text(value):
+    raw=value.encode();return b'\x08'+var(len(raw))+raw
+def integer(value):return b'\x02'+struct.pack('<i',value)
+
+for cls in ('NSDictionary','NSMutableDictionary'):
+    authored('odd-'+cls+'.nib',[
+        ('NSObject',[('dictionary',ref(1))]),
+        (cls,[('UINibEncoderEmptyKey',ref(2))]),
+        ('NSString',[('NS.bytes',text('unpaired'))])])
+authored('dictionary.nib',[
+    ('NSObject',[('dictionary',ref(1))]),
+    ('NSDictionary',[('UINibEncoderEmptyKey',ref(2)),('UINibEncoderEmptyKey',ref(3))]),
+    ('NSString',[('NS.bytes',text('key'))]),('NSString',[('NS.bytes',text('value'))])])
+authored('object-data.nib',[
+    ('NSObject',[('objectData',ref(1))]),
+    ('NSIBObjectData',[('NSRoot',ref(2)),('NSConnections',ref(3))]),
+    ('NSString',[('NS.bytes',text('owner'))]),
+    ('NSArray',[('UINibEncoderEmptyKey',ref(2))])])
+records=[('NSObject',[(name,ref(index)) for index,name in enumerate(('on','mixed','off','absent'),1)])]
+for state in (1,-1,0,None):
+    fields=[('NSTitle',ref(5)),('NSKeyEquiv',ref(6))]
+    if state is not None:fields.append(('NSState',integer(state)))
+    records.append(('NSMenuItem',fields))
+records.extend([('NSString',[('NS.bytes',text('Original fixture menu'))]),('NSString',[('NS.bytes',text(''))])])
+authored('menu-state.nib',records)

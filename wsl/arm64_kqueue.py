@@ -89,6 +89,7 @@ class _Knotes(dict):
             if self.registry is not None:self.registry.setdefault(kn.ident,{})[self.owner]=None
     def __delitem__(self,key):
         self._remove_port(key,self[key]);super().__delitem__(key);self.order.pop(key)
+        self.owner.reap_released_workloop()
     def pop(self,key,*default):
         if key not in self:
             if default:return default[0]
@@ -102,6 +103,7 @@ class _Knotes(dict):
                     queues.pop(self.owner,None)
                     if not queues:self.registry.pop(name)
         super().clear();self.ports.clear();self.order.clear()
+        self.owner.reap_released_workloop()
     def for_port(self,name):
         entries=self.ports.get(name)
         if not entries:return ()
@@ -121,10 +123,22 @@ class KQueue:
         self.kernel = kernel; self.knotes = _Knotes(self, self.root.port_queues); self.workloop_id = workloop_id; self.workloops = {}
         self.owner = None; self.request_qos = 0; self.request_pending = False; self.servicer = None
         self.manager_pending = False; self.manager_servicer = None
+        self.explicit_workloop_hold = False
+        self.explicit_workloop_released = False
+
+    def reap_released_workloop(self):
+        """Drop a released creator reference only after the workloop's remaining users drain."""
+        if (self.explicit_workloop_released and not self.knotes and self.owner is None
+                and self.servicer is None and not self.request_pending
+                and self.root.workloops.get(self.workloop_id) is self):
+            del self.root.workloops[self.workloop_id]
+            return True
+        return False
 
     def workloop(self, ident, flags):
         """kqworkloop_get_or_create: (errno, workloop)."""
         found = self.workloops.get(ident)
+        if found is not None and found.reap_released_workloop():found=None
         if found is not None and flags & KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST: return EEXIST, None
         if found is None:
             if flags & KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST: return ENOENT, None
@@ -410,6 +424,7 @@ class KQueue:
         if new_owner is not None and new_owner is self.servicer: new_owner = None  # the servicer itself is never the owner
         self.owner = new_owner
         if qos: self.request_qos = qos
+        self.reap_released_workloop()
         return 0
 
     def timer_params(self, kev):

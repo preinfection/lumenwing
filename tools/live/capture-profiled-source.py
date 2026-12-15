@@ -25,6 +25,22 @@ print(run, flush=True)
 for name in ("input", "live"):
     (run / name).mkdir()
 env = dict(os.environ)
+if env.get("LUMENWING_NATIVE_TOOLS") == "1" and env.pop("LUMENWING_RECORD_NATIVE_JOBS", "") == "1":
+    env.setdefault("LUMENWING_NATIVE_TOOLS_LOG", str(run / "native-tools.jsonl"))
+if env.pop("LUMENWING_RECORD_CHILD_JOBS", "") == "1":
+    env.setdefault("LUMENWING_TOOL_RUN_LOG", str(run / "tool-runs.jsonl"))
+if env.pop("LUMENWING_RECORD_BOOT", "") == "1":
+    env["LUMENWING_BOOT_PHASES"] = str(run / "boot-phases.jsonl")
+if env.pop("LUMENWING_RECORD_LAUNCH", "") == "1":
+    env["LUMENWING_EXEC_TIMING"] = str(run / "exec-timing.jsonl")
+if env.pop("LUMENWING_SPAWN_AUDIT", "") == "1":
+    audit = run / "spawn-audit"
+    try:
+        audit.mkdir(mode=0o700)
+    except OSError:
+        env.pop("LUMENWING_SPAWN_AUDIT_DIR", None)
+    else:
+        env["LUMENWING_SPAWN_AUDIT_DIR"] = str(audit)
 for key in ("LUMENWING_EXTRA_ROOT", "LUMENWING_CHECKPOINT", "LUMENWING_WRITABLE_ROOT_SHARED",
             "LUMENWING_SCOUT", "LUMENWING_GUEST_ARGS"):
     env.pop(key, None)
@@ -35,7 +51,8 @@ if interactive:
     # run compilers: child processes on, as tools/cli/run_tool.py runs them (real forked host processes, code signing checks, launchd log).
     (run / "procs").mkdir()
     env.update(LUMENWING_SPAWN_CHILDREN="1", LUMENWING_CODESIGN="1", LUMENWING_PROC_REGISTRY=str(run / "procs"),
-               LUMENWING_CHILD_WATCH=str(run / "live"), LUMENWING_LAUNCHD_LOG=str(run / "launchd.jsonl"))
+               LUMENWING_CHILD_WATCH=str(run / "live"), LUMENWING_LAUNCHD_LOG=str(run / "launchd.jsonl"),
+               LUMENWING_GUEST_CWD='/private/var/root')
 if os.environ.get("LUMENWING_TRACK_SHARED_CA") == "1":
     env["LUMENWING_TRACK_SHARED_CA"] = "1"
 if os.environ.get("LUMENWING_SLICE_NS"):
@@ -46,10 +63,12 @@ if os.environ.get("LUMENWING_SCROLL_IMMEDIATE") == "1":
     env["LUMENWING_GUEST_ARGS"] = env.get("LUMENWING_GUEST_ARGS", "") + " -NSScrollAnimationEnabled NO"
 if os.environ.get("LUMENWING_XCODE_ARGS"):
     env["LUMENWING_GUEST_ARGS"] = (env.get("LUMENWING_GUEST_ARGS", "") + " " + os.environ["LUMENWING_XCODE_ARGS"]).strip()
-# Open..., Save and Clone's folder choice draw their panel in Xcode itself: the out-of-process panel service does not exist here, and
-# Open... left the user with no window (2026-12-07). Same setting as tools/project/README.md; a run may still override it.
+# Keep local panels by default. When the launch explicitly admits the AppKit
+# service, also ask Xcode to use it. Preserve explicit argument overrides.
 if "NSUseRemoteSavePanel" not in env.get("LUMENWING_GUEST_ARGS", ""):
-    env["LUMENWING_GUEST_ARGS"] = (env.get("LUMENWING_GUEST_ARGS", "") + " -NSUseRemoteSavePanel NO").strip()
+    remote = "com.apple.appkit.xpc.openAndSavePanelService" in env.get("LUMENWING_LAUNCH_SERVICES", "").split(",")
+    mode = "YES" if remote else "NO"
+    env["LUMENWING_GUEST_ARGS"] = (env.get("LUMENWING_GUEST_ARGS", "") + " -NSUseRemoteSavePanel " + mode).strip()
 command = [sys.executable, "-u", os.environ.get("LUMENWING_SOURCE_PROFILE_SCRIPT", str(repo / "wsl/arm64-experiment.py")),
            "/root/macrun-apps/Xcode27_2/Xcode.app/Contents/MacOS/Xcode", "--native-runtime",
            "--host-bridge", "--unsigned-pac", "--memory-mb", "4096", "--wall-seconds", str(seconds),
@@ -64,7 +83,72 @@ command = [sys.executable, "-u", os.environ.get("LUMENWING_SOURCE_PROFILE_SCRIPT
 #    (a launch argument does not reach it: measured 2026-12-06, -AppleInterfaceStyle Dark left Xcode light).
 import plistlib
 xcode = Path("/root/macrun-apps/Xcode27_2/Xcode.app/Contents")
+# SwiftPM launches its compiled manifest from a temporary folder, outside
+# the Xcode bundle. Match run_tool.py so the manifest can resolve the real
+# SwiftPM.framework/SharedSupport/ManifestAPI LC_RPATH from this Xcode.
+visible_bundles = [p for p in env.get("LUMENWING_VIEW_BUNDLES", "").split(os.pathsep) if p]
+env["LUMENWING_VIEW_BUNDLES"] = os.pathsep.join(dict.fromkeys([str(xcode.parent), *visible_bundles]))
 system = run / "system-root" / "Library" / "Preferences"
+preferences_source = os.environ.get('LUMENWING_XCODE_PREFERENCES_SOURCE')
+if preferences_source:
+    import shutil
+    import stat
+    previous = Path(preferences_source).resolve(strict=True)
+    if previous.parent != Path('/root/macrun-prof') or not previous.name.startswith('macrun-xcode-scroll-trace-'):
+        raise ValueError('Preferences source must be a recorded Xcode source-run directory')
+    # Retain the saved native preferences; this never creates a new acceptance
+    # record or accepts a different licence on the person's behalf.
+    for relative in ('system-root/Library/Preferences', 'home/private/var/root/Library/Preferences'):
+        source = previous/relative
+        if not source.exists():continue
+        for parent in (source, *source.parents):
+            info = parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                raise ValueError('Preferences source must have owned directory parents')
+            if parent == previous:break
+        destination = run/relative
+        destination.mkdir(parents=True, exist_ok=True)
+        for source_file in source.glob('*.plist'):
+            info = source_file.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise ValueError('Preferences source must contain owned regular plist files')
+            plistlib.loads(source_file.read_bytes())
+            shutil.copy2(source_file, destination/source_file.name, follow_symlinks=False)
+from sdk_module_cache import prepare as prepare_sdk_modules
+prepare_sdk_modules(run, xcode, env.pop("LUMENWING_SDK_MODULE_SOURCE", None))
+if os.environ.get('LUMENWING_XCODE_INDEX_CACHE_SOURCE'):
+    import shutil,stat
+    from urllib.parse import urlsplit,unquote
+    previous=Path(os.environ['LUMENWING_XCODE_INDEX_CACHE_SOURCE']).resolve(strict=True)
+    if previous.parent!=Path('/root/macrun-prof') or not previous.name.startswith('macrun-xcode-scroll-trace-'):
+        raise ValueError('Index cache source must be a recorded Xcode run')
+    relative=Path('home/private/var/root/Library/Developer/Xcode/DerivedData/SymbolCache.noindex')
+    source_cache=previous/relative
+    imported=[]
+    if source_cache.is_dir():
+        for source_sdk in source_cache.iterdir():
+            if not source_sdk.is_dir() or not (source_sdk/'Info.plist').is_file():continue
+            for path in (source_sdk,*source_sdk.rglob('*')):
+                info=path.lstat()
+                if info.st_uid!=os.geteuid() or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                    raise ValueError('Index cache must contain owned regular files and directories')
+            if source_sdk.resolve()!=source_sdk:raise ValueError('Index cache parents must not traverse symlinks')
+            metadata=plistlib.loads((source_sdk/'Info.plist').read_bytes())
+            url=urlsplit(metadata.get('url',{}).get('relative',''))
+            if url.scheme!='file' or url.netloc:continue
+            sdk=Path(unquote(url.path)).resolve()
+            if xcode.resolve() not in sdk.parents:continue
+            version=sdk/'System/Library/CoreServices/SystemVersion.plist'
+            if not version.is_file() or plistlib.loads(version.read_bytes()).get('ProductBuildVersion')!=metadata.get('sdkBuildVersion'):continue
+            destination=run/relative/source_sdk.name
+            shutil.copytree(source_sdk,destination,copy_function=shutil.copy2)
+            imported.append(dict(sdk=str(sdk),build=metadata['sdkBuildVersion'],files=sum(p.is_file() for p in source_sdk.rglob('*'))))
+    (run/'native-index-cache-import.json').write_text(json.dumps(dict(source=str(previous),imported=imported),indent=2))
+    if imported:
+        env['LUMENWING_WRITABLE_ROOT_SHARED']='1'
+        for name in ('tmp','var'):
+            (run/'home/private'/name).mkdir(parents=True,exist_ok=True)
+            if not (run/'home'/name).is_symlink():(run/'home'/name).symlink_to('private/'+name)
 if os.environ.get("LUMENWING_XCODE_ACCEPT_LICENSE") == "1":
     info = plistlib.load(open(xcode / "Resources/LicenseInfo.plist", "rb"))
     version = plistlib.load(open(xcode / "Info.plist", "rb"))["CFBundleShortVersionString"]
@@ -93,6 +177,8 @@ if appearance in ("Dark", "Light"):
     # This kernel has no cfprefsd: without it CFPreferences only has the argument domain. Apple's own switch makes it read the plist files
     # directly (used for Xcode since r99, 2026-11-19, for Reduce Transparency), so the global AppleInterfaceStyle above is seen.
     env["LUMENWING_GUEST_ENV"] = (env.get("LUMENWING_GUEST_ENV", "") + " __CFPREFERENCES_AVOID_DAEMON=1").strip()
+if os.environ.get("LUMENWING_WS_FULL_LOG") == "1":
+    env["LUMENWING_WS_FULL_LOG"] = "1"
 # LUMENWING_XCODE_PROJECT=<folder holding one .xcodeproj>: a copy goes into this run's home at /var/root/dev/<folder name> (the writable place
 # tools/cli/run_tool.py builds in; /Users is read-only), and once Xcode shows its first window, Xcode's own document controller is asked to
 # open it (arm64_window_close.request_open), as Open... would: Xcode then shows its main (workspace) window, with no Open panel needed.
@@ -110,6 +196,10 @@ if os.environ.get("LUMENWING_XCODE_PROJECT"):
     env["LUMENWING_WRITABLE_ROOT_SHARED"] = "1"
     copy = home / "private" / "var" / "root" / "dev" / source.name
     shutil.copytree(source, copy, symlinks=True)
+    prior_implicit = env.pop('LUMENWING_IMPLICIT_MODULE_SOURCE', None)
+    if prior_implicit:
+        from implicit_module_cache import prepare as prepare_implicit_modules
+        prepare_implicit_modules(prior_implicit, run, xcode, copy/projects[0].name, env)
     # Opened as a workspace: Xcode shows a project in a workspace document (IDEWorkspaceDocument owns the main window), and asked for
     # the bare project (com.apple.xcode.project, Xcode3ProjectDocument) it answered "Could not open" (measured 2026-12-07). A folder with
     # no .xcworkspace gets the one Xcode itself would write, in this run's copy only.
@@ -136,11 +226,26 @@ if os.environ.get("LUMENWING_XCODE_FIRST_LAUNCH"):
     command.extend(("--library-root", os.environ["LUMENWING_XCODE_FIRST_LAUNCH"]))
 for root in ("xcode-system-resources-27.2", "mobiledevice-27.2/root", "os-files-27.2"):
     command.extend(("--library-root", str(tools / root)))
+extra = tools / "xcode-services-27.2"
+if os.environ.get("LUMENWING_XCODE_EXTRA_ROOT"):
+    extra = Path(os.environ["LUMENWING_XCODE_EXTRA_ROOT"]).resolve(strict=True)
+if extra.exists():
+    if not extra.is_dir():
+        raise NotADirectoryError(extra)
+    command.extend(("--library-root", str(extra)))
+    if env.get("LUMENWING_LAUNCH_SERVICES") and (extra / "usr/libexec/testmanagerd").is_file():
+        env["LUMENWING_LAUNCH_SERVICES"] += ",com.apple.testmanagerd.control,com.apple.testmanagerd,com.apple.dt.xctestd.target"
 
 with (run / "launch.log").open("w") as log:
     proc = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
     header = run / "capture/capture-format.json"
     try:
+        if interactive and os.environ.get('LUMENWING_PRESTART_RENDERER')=='1':
+            # Let the fixed-size renderer initialize while Xcode is starting.
+            # The input target still requires an ordered, verified window below.
+            tmp=run/'renderer-source.tmp'
+            tmp.write_text(json.dumps(dict(pid=proc.pid,source=str(header.parent.resolve()))))
+            tmp.replace(run/'renderer-source.json')
         while proc.poll() is None:
             if (run / "live/stop.json").exists():
                 raise RuntimeError("Xcode stopped before input")

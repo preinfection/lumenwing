@@ -66,7 +66,9 @@ def wait(kernel,pc,event,fd,entry,attempt,writing=False):
         if got is not None:return kernel.wake(thread,got[1] or got[0],bool(got[1]))
         if kernel.idle_budget_end is not None and now>kernel.idle_budget_end:raise ValueError('Run time budget ended while waiting on a socket')
         thread.deadline=now+10_000_000
-    kernel.active_event=event;kernel.block(pc,dict(on='socket',fd=fd),guest_time.monotonic_ns()+10_000_000,poll)
+    from arm64_ready_wait import Recheck
+    sources=lambda:([],[entry['handle']]) if writing else ([entry['handle']],[])
+    kernel.active_event=event;kernel.block(pc,dict(on='socket',fd=fd),guest_time.monotonic_ns()+10_000_000,Recheck(poll,sources))
 
 
 def vectors(kernel,pointer,count):
@@ -168,7 +170,7 @@ def _call(support,k,number,args,pc,event,fd,entry,mine):
         def send():
             if not host:return sock.send(data,socket.MSG_NOSIGNAL)
             with Directory(target) as short:return sock.sendto(data,socket.MSG_NOSIGNAL,short)
-        return wait(k,pc,event,fd,dict(entry,nonblock=entry['nonblock'] or bool(flags&0x80)),send)
+        return wait(k,pc,event,fd,dict(entry,nonblock=entry['nonblock'] or bool(flags&0x80)),send,writing=True)
     if number in(29,403,3,396,27,401):
         flags=0;address=length=0;message=0
         if number in(27,401):

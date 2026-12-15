@@ -48,6 +48,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <unicorn/unicorn.h>
 
@@ -318,6 +319,8 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         const char* lazy_tables = getenv("LUMENWING_DYNARMIC_LAZY_TABLE");
         lazy_external_tables = lazy_tables && !strcmp(lazy_tables, "1");
         stats = getenv("LUMENWING_DYNARMIC_STATS") && !strcmp(getenv("LUMENWING_DYNARMIC_STATS"), "1");
+        keep_mode = getenv("LUMENWING_DYNARMIC_KEEP") && !strcmp(getenv("LUMENWING_DYNARMIC_KEEP"), "1");
+        study_setup();
         monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
         Dynarmic::A64::UserConfig c{};
         c.callbacks = this;
@@ -333,7 +336,14 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         c.detect_misaligned_access_via_page_table = getenv("LUMENWING_DYNARMIC_NO_MISALIGN") ? 0 : (16 | 32 | 64 | 128);
         c.only_detect_misalignment_via_page_table_on_page_boundary = true;
         c.check_halt_on_memory_access = !getenv("LUMENWING_DYNARMIC_NO_HALTCHECK");
-        c.enable_cycle_counting = false;
+        // Native scheduling uses the JIT's bounded tick dispatcher, leaving
+        // ordinary runs at their historical no-counter cost.
+        const char* quantum_library = getenv("LUMENWING_NATIVE_QUANTUM");
+        quantum_counting = quantum_library && *quantum_library;
+        c.enable_cycle_counting = quantum_counting;
+        // CNTPCT remains backed by CLOCK_MONOTONIC. Counter reads do not
+        // need to flush virtual ticks or create scheduling checkpoints.
+        c.wall_clock_cntpct = quantum_counting;
         c.define_unpredictable_behaviour = true;
         c.hook_data_cache_operations = true;
         c.cntfrq_el0 = 62500000;
@@ -415,8 +425,44 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
     void invalidate(uint64_t b, uint64_t e) {
         auto it = code_pages.lower_bound(b >> 12);
         bool any = false;
-        while (it != code_pages.end() && *it < ((e + PAGE - 1) >> 12)) { it = code_pages.erase(it); any = true; }
+        while (it != code_pages.end() && *it < ((e + PAGE - 1) >> 12)) { code_hash.erase(*it); unverified.erase(*it); it = code_pages.erase(it); any = true; }
         if (any) { range_invalidations++; jit->InvalidateCacheRange(b, e - b); }
+    }
+    // ------------------------------------------------------------------ translations kept across exec (LUMENWING_DYNARMIC_KEEP=1)
+    // A task that execs (a spawned child is a fork of its parent, then an exec) parks this engine instead of dropping it: every
+    // translation outside the kept range (the dyld shared cache, at the same address in every task) is invalidated, all memory,
+    // hooks and loader intrinsics go, and the next uc_open in the process takes the engine back. A kept page keeps its translation
+    // only when it is mapped again with the bytes it was translated from (lookup8 of the page, recorded at translation); pages not
+    // mapped again by the first run are dropped then. So a kept translation always matches the bytes now at its address.
+    std::unordered_map<uint64_t, uint64_t> code_hash;  // guest page -> hash of its bytes when first translated
+    std::set<uint64_t> unverified;                      // kept pages not yet mapped again with the same bytes
+    bool keep_mode = false, parked = false, ever_parked = false, keep_report_due = false;
+    uint64_t kept_pages = 0, kept_verified = 0, kept_dropped = 0;
+    static uint64_t page_hash(const uint8_t* p) { return jenkins_lookup8(p, PAGE, 0x6b656570746c6264ull); }
+    void invalidate_mapped(uint64_t b, uint64_t e, const Region& r) {
+        if (!keep_mode) { invalidate(b, e); return; }
+        auto it = code_pages.lower_bound(b >> 12);
+        while (it != code_pages.end() && *it < ((e + PAGE - 1) >> 12)) {
+            const uint64_t gp = *it;
+            auto h = code_hash.find(gp);
+            if (h != code_hash.end() && (r.perms & UC_PROT_READ) && page_hash(r.host + ((gp << 12) - r.begin)) == h->second) {
+                if (unverified.erase(gp)) kept_verified++;
+                ++it;
+                continue;
+            }
+            if (unverified.erase(gp)) kept_dropped++;
+            code_hash.erase(gp);
+            it = code_pages.erase(it);
+            range_invalidations++;
+            jit->InvalidateCacheRange(gp << 12, PAGE);
+        }
+    }
+    void drop_unverified() {
+        for (uint64_t gp : unverified) {
+            code_pages.erase(gp); code_hash.erase(gp); kept_dropped++;
+            jit->InvalidateCacheRange(gp << 12, PAGE);
+        }
+        unverified.clear();
     }
     void fb_drop(uint64_t b, uint64_t e) {
         if (!fb) return;
@@ -448,7 +494,7 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         Region r{b, b + s, perms, p, std::make_shared<Backing>(p, s, owned), lazy_table};
         regions.emplace(b, r);
         if (!lazy_table) set_pages(r);
-        invalidate(b, b + s);
+        invalidate_mapped(b, b + s, r);  // without keep mode: invalidate(b, b + s), as before
         fb_drop(b, b + s);
         return UC_ERR_OK;
     }
@@ -573,13 +619,13 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
     void smc_drain() {
         uint32_t n = smc_count.exchange(0);
         if (smc_overflow.exchange(false) || n > 256) {
-            jit->ClearCache(); code_pages.clear(); smc_unguard_all(); smc_faults += n; return;
+            jit->ClearCache(); code_pages.clear(); code_hash.clear(); unverified.clear(); smc_unguard_all(); smc_faults += n; return;
         }
         for (uint32_t i = 0; i < n; i++) {
             uint64_t gp = smc_queue[i];
             smc_faults++;
             smc_guarded.erase(gp);
-            code_pages.erase(gp);
+            code_pages.erase(gp); code_hash.erase(gp); unverified.erase(gp);
             jit->InvalidateCacheRange(gp << 12, PAGE);
         }
     }
@@ -719,11 +765,45 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
     }
 
     // ------------------------------------------------------------------ Dynarmic callbacks
+    // Translation study (LUMENWING_DYNARMIC_CODE_LOG=<folder>, LUMENWING_DYNARMIC_CODE_RANGE=<begin>:<end> hex): instructions this
+    // process translated inside the range (the dyld shared cache, identical in every task) and outside it, written to
+    // <folder>/code-<pid>.txt every 16384 translated instructions. Measures what a translation cache shared between tasks could save.
+    uint64_t study_b = 0, study_e = 0, study_in = 0, study_out = 0;
+    std::string study_path;
+    void study_setup() {
+        const char* folder = getenv("LUMENWING_DYNARMIC_CODE_LOG");
+        const char* range = getenv("LUMENWING_DYNARMIC_CODE_RANGE");
+        if (!folder || !range) return;
+        char* end = nullptr;
+        study_b = strtoull(range, &end, 16);
+        if (end && *end == ':') study_e = strtoull(end + 1, nullptr, 16);
+        if (study_e > study_b) study_path = std::string(folder) + "/code-" + std::to_string(getpid()) + ".txt";
+    }
+    void study(uint64_t a) {
+        if (study_path.empty()) return;
+        if (a >= study_b && a < study_e) study_in++; else study_out++;
+        if (((study_in + study_out) & 16383) == 0)
+            if (FILE* f = fopen(study_path.c_str(), "w")) { fprintf(f, "%llu %llu\n", (unsigned long long)study_in, (unsigned long long)study_out); fclose(f); }
+    }
     std::optional<uint32_t> MemoryReadCode(uint64_t a) override {
         code_reads++;
-        code_pages.insert(a >> 12);  // also a refused fetch: mapping the page later must drop the cached fault
+        study(a);
+        const uint64_t gp = a >> 12;
+        const bool fresh = code_pages.insert(gp).second;  // also a refused fetch: mapping the page later must drop the cached fault
+        // `until` is an exclusive execution boundary, not an instruction
+        // fetch. Match Unicorn even when that address has no executable page.
+        if (!slow_mode && a == until) return BRK_TRAP;
         Region* r = find(a);
-        if (!r || !(r->perms & UC_PROT_EXEC)) return std::nullopt;
+        if (!r || !(r->perms & UC_PROT_EXEC)) {
+            // This translation records a fetch fault, not the bytes hashed
+            // before exec. A later identical mapping must invalidate the
+            // fault block rather than preserve it as verified native code.
+            code_hash.erase(gp);
+            if (unverified.erase(gp)) kept_dropped++;
+            return std::nullopt;
+        }
+        if (keep_mode && (fresh || !code_hash.count(gp)) && (r->perms & UC_PROT_READ))
+            code_hash[gp] = page_hash(r->host + ((gp << 12) - r->begin));  // what a later mapping must hold for this page's code to stay
         smc_guard(*r, a >> 12);
         uint32_t w;
         memcpy(&w, r->host + (a - r->begin), 4);
@@ -941,8 +1021,20 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
         else { cache_clears++; jit->ClearCache(); }
         code_pages.clear();
     }
-    void AddTicks(uint64_t) override {}
-    uint64_t GetTicksRemaining() override { return uint64_t(1) << 62; }
+    bool quantum_counting = false;
+    uc_cb_hookcode_t quantum_poll = nullptr;
+    void* quantum_state = nullptr;
+    void AddTicks(uint64_t) override {
+        if (quantum_poll && !stop_requested && pending == UC_ERR_OK) {
+            const uint64_t pc = jit->GetPC();
+            // A completed endpoint, trap or fault already returned control.
+            // Do not replace that event with a synthetic scheduler stop.
+            if (pc != until) quantum_poll(this, pc, 0, quantum_state);
+        }
+    }
+    uint64_t GetTicksRemaining() override {
+        return quantum_poll ? 32768 : uint64_t(1) << 62;
+    }
     uint64_t GetCNTPCT() override { return monotonic_ns() / 16; }
 
     // x0 = answer, then return to the caller: exactly the Unicorn build's HELPER(macrun_dyld).
@@ -956,6 +1048,7 @@ struct uc_struct final : Dynarmic::A64::UserCallbacks {
             uint32_t platform = uint32_t(a);
             v = platform == UINT32_MAX ? r.auxiliary >= (a >> 32) : (uint32_t(r.value) == platform && (r.value >> 32) >= (a >> 32));
         } else if (r.kind == 4) v = uint32_t(a) == uint32_t(b) && (a >> 32) >= (b >> 32);
+        else if (r.kind == 7) jit->SetRegister(1, r.auxiliary);
         jit->SetRegister(0, v);
         jit->SetPC(jit->GetRegister(30));
     }
@@ -1316,9 +1409,16 @@ UNICORN_EXPORT unsigned int uc_version(unsigned int* major, unsigned int* minor)
 }
 UNICORN_EXPORT bool uc_arch_supported(uc_arch arch) { return arch == UC_ARCH_ARM64; }
 
+static uc_struct* g_parked = nullptr;  // LUMENWING_DYNARMIC_KEEP=1: the engine an exec parked, for this process's next uc_open
+
 UNICORN_EXPORT uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine** out) {
     if (arch != UC_ARCH_ARM64) return UC_ERR_ARCH;
     if (mode & UC_MODE_BIG_ENDIAN) return UC_ERR_MODE;
+    if (g_parked && g_parked->mode == mode) {  // the new image after an exec: same translations of the kept range
+        auto* u = g_parked; g_parked = nullptr; u->parked = false;
+        *out = u;
+        return UC_ERR_OK;
+    }
     auto* u = new (std::nothrow) uc_struct(mode);
     if (!u) return UC_ERR_NOMEM;
     if (!u->init()) { delete u; return UC_ERR_NOMEM; }
@@ -1326,6 +1426,9 @@ UNICORN_EXPORT uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine** out) {
     return UC_ERR_OK;
 }
 UNICORN_EXPORT uc_err uc_close(uc_engine* uc) {
+    // A parked engine, or one taken back after parking, may still be closed by the old image's Python wrapper: never free it (the
+    // process ends with os._exit anyway).
+    if (uc && uc->ever_parked) return UC_ERR_OK;
     if (uc && (uc->mirror_bytes_copied || uc->mirror_bytes_skipped))
         fprintf(stderr, "unicorn-dynarmic: mirror bytes copied=%llu skipped=%llu\n",(unsigned long long)uc->mirror_bytes_copied, (unsigned long long)uc->mirror_bytes_skipped);
     if (uc && uc->stats) {
@@ -1454,6 +1557,18 @@ UNICORN_EXPORT uc_err uc_hook_del(uc_engine* uc, uc_hook hh) {
 }
 
 UNICORN_EXPORT uc_err uc_emu_start(uc_engine* uc, uint64_t begin, uint64_t until, uint64_t timeout, size_t count) {
+    if (!uc->unverified.empty() || uc->keep_report_due) {
+        uc->drop_unverified();  // kept pages this image did not map again with the same bytes
+        if (uc->keep_report_due) {
+            uc->keep_report_due = false;
+            if (const char* log = getenv("LUMENWING_DYNARMIC_KEEP_LOG"))
+                if (FILE* f = fopen(log, "a")) {
+                    fprintf(f, "%d kept %llu verified %llu dropped %llu\n", getpid(), (unsigned long long)uc->kept_pages,
+                            (unsigned long long)uc->kept_verified, (unsigned long long)uc->kept_dropped);
+                    fclose(f);
+                }
+        }
+    }
     uc_err e = uc->run(begin, until, timeout, count);
     uc->last_error = e;
     if (!uc->running && uc->hooks_have_deleted) {  // only after a deletion during the run
@@ -1534,10 +1649,12 @@ UNICORN_EXPORT uc_err uc_context_reg_read_batch(uc_context* ctx, int const* regs
     return UC_ERR_OK;
 }
 
+// Capability for paired integer returns. Older backends only write X0.
+UNICORN_EXPORT int uc_macrun_dyld_pair() { return 1; }
 UNICORN_EXPORT int uc_macrun_set_dyld(uc_engine* uc, const DyldRecord* records, uint32_t count) {
     if (!uc || count > 32 || (count && !records)) return UC_ERR_ARG;
     for (uint32_t i = 0; i < count; i++) {
-        if (!records[i].address || (records[i].address & 3) || records[i].kind > 4) return UC_ERR_ARG;
+        if (!records[i].address || (records[i].address & 3) || (records[i].kind > 4 && records[i].kind != 7)) return UC_ERR_ARG;
         for (uint32_t j = 0; j < i; j++) {
             if (records[i].address == records[j].address) return UC_ERR_ARG;
         }
@@ -1549,6 +1666,69 @@ UNICORN_EXPORT int uc_macrun_set_dyld(uc_engine* uc, const DyldRecord* records, 
     uc->dyld_index.clear();
     for (uint32_t i = 0; i < count; i++) { uc->dyld_index[records[i].address] = i; uc->jit->InvalidateCacheRange(records[i].address, 4); }
     return UC_ERR_OK;
+}
+// LUMENWING_DYNARMIC_KEEP=1, at exec: park this engine for the process's next uc_open, keeping only translations of pages inside
+// [keep_begin, keep_end) (the dyld shared cache). Everything per-image goes: hooks, loader intrinsics, memory, the fallback CPU,
+// registers. Returns 0, or UC_ERR_ARG when keep mode is off or the engine is running.
+UNICORN_EXPORT int uc_macrun_set_selector(uc_engine* uc, uint64_t call, uint64_t table, uint32_t word);
+UNICORN_EXPORT int uc_macrun_park(uc_engine* uc, uint64_t keep_begin, uint64_t keep_end) {
+    if (!uc || !uc->keep_mode || uc->running || keep_end <= keep_begin) return UC_ERR_ARG;
+    std::vector<uc_hook> handles;
+    for (auto& h : uc->hooks) if (!h->deleted) handles.push_back(reinterpret_cast<uc_hook>(h.get()));
+    for (uc_hook h : handles) uc_hook_del(uc, h);  // invalidates each code hook's range
+    uc_macrun_set_dyld(uc, nullptr, 0);
+    uc_macrun_set_selector(uc, 0, 0, 0);
+    uc->selector_table = 0;
+    uc->quantum_poll = nullptr;
+    uc->quantum_state = nullptr;
+    if (uc->until) { uc->jit->InvalidateCacheRange(uc->until, 4); uc->until = 0; }
+    for (auto it = uc->code_pages.begin(); it != uc->code_pages.end();) {
+        const uint64_t a = *it << 12;
+        if (a >= keep_begin && a + PAGE <= keep_end && uc->code_hash.count(*it)) { ++it; continue; }
+        uc->jit->InvalidateCacheRange(a, PAGE);
+        uc->code_hash.erase(*it);
+        it = uc->code_pages.erase(it);
+    }
+    uc->smc_unguard_all();
+    while (!uc->mirrors.empty()) uc->unwatch(uc->mirrors.begin());
+    for (auto& [b, r] : uc->regions) uc->clear_pages(r.begin, r.end);
+    uc->fb_drop(0, uint64_t(1) << VA_BITS);
+    uc->regions.clear();
+    if (uc->fb) { fallback().close(uc->fb); uc->fb = nullptr; uc->fb_pages.clear(); }
+    State s{}; s.pstate = 0x40000000u;  // Unicorn/QEMU reset state, as init()
+    uc->restore(s);
+    uc->jit->ClearExclusiveState();
+    uc->stop_requested = false; uc->pending = UC_ERR_OK; uc->last_error = UC_ERR_OK; uc->slow_mode = false;
+    uc->smc_count = 0; uc->smc_overflow = false;
+    uc->unverified.clear();
+    for (uint64_t gp : uc->code_pages) uc->unverified.insert(gp);
+    uc->kept_pages = uc->code_pages.size(); uc->kept_verified = uc->kept_dropped = 0;
+    uc->parked = uc->ever_parked = uc->keep_report_due = true;
+    g_parked = uc;
+    return UC_ERR_OK;
+}
+// [pages kept at the last park, of them mapped again with the same bytes, dropped]
+UNICORN_EXPORT void uc_macrun_keep_counts(uc_engine* uc, uint64_t* v) { v[0] = uc->kept_pages; v[1] = uc->kept_verified; v[2] = uc->kept_dropped; }
+// ABI used by arm64_native_quantum.NativeQuantum. The callback observes only
+// complete native blocks and asks uc_emu_stop to return to the host scheduler.
+UNICORN_EXPORT int uc_macrun_set_quantum(uc_engine* uc, void* callback, void* state) {
+    if (!uc || uc->running || ((callback == nullptr) != (state == nullptr))) return UC_ERR_ARG;
+    if (callback && !uc->quantum_counting) return UC_ERR_ARG;
+    uc->quantum_poll = reinterpret_cast<uc_cb_hookcode_t>(callback);
+    uc->quantum_state = state;
+    return UC_ERR_OK;
+}
+// Loader-only snapshot of pages still awaiting byte verification after exec.
+// Mapping them through the ordinary pager verifies the old code hash; this
+// never authorizes execution or preserves an unverified translation.
+UNICORN_EXPORT uint64_t uc_macrun_keep_pages(uc_engine* uc, uint64_t* pages, uint64_t capacity) {
+    if (!uc || uc->running) return 0;
+    uint64_t written = 0;
+    for (uint64_t page : uc->unverified) {
+        if (pages && written < capacity) pages[written] = page << 12;
+        ++written;
+    }
+    return written;
 }
 // Native _dyld_get_objc_selector at `call` (whose first word is `word`) over the cache's selector table.
 UNICORN_EXPORT int uc_macrun_set_selector(uc_engine* uc, uint64_t call, uint64_t table, uint32_t word) {

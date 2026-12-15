@@ -21,6 +21,7 @@ class CommitFeed:
             # A previous DONE packet must not stop a new native process.
             (self.root/'codex-live/next.bin').unlink(missing_ok=True)
         self.events=[]
+        self.bezel_anchors={}
         self.manifests={}
         self.staged_ns=None
         self.blobs=OrderedDict();self.blob_bytes=0;self.blob_limit=64*1024*1024
@@ -81,7 +82,7 @@ class CommitFeed:
             if not 1<=len(parts)<=128:raise ValueError(f'Invalid manifest descriptor count{index}')
             data=[];packet_bytes=0
             for part in parts:
-                name=part['file'];kind={'port':0,'ool':1,'inline':2,'surface':3,'sync':4,'null':5}.get(part['kind'])
+                name=part['file'];kind={'port':0,'ool':1,'inline':2,'surface':3,'sync':4,'null':5,'context-client':6}.get(part['kind'])
                 if kind is None or not isinstance(name,str) or Path(name).name!=name or '/' in name or '\\' in name:raise ValueError('Capture manifest path/kind is invalid')
                 path=self.source/name
                 if not path.is_file():return None
@@ -91,6 +92,8 @@ class CommitFeed:
                 packet_bytes+=expected_size
                 if packet_bytes>MAX_BYTES:raise ValueError('Capture manifest exceeds companion64MiB packet budget')
                 value=self.verified_blob(path,expected_size,part['sha256'])
+                if kind==6 and (len(value)!=4 or not struct.unpack('<I',value)[0]):
+                    raise ValueError('Invalid context-client attachment')
                 data.append((kind,value,name))
             stream=data[0][1];offset=8 if data[0][0]==2 and len(data)==1 else 4 # An inline stream with descriptors starts flags, id, as a block does (r53); with none, an extra zero word comes first.
             if len(stream)<offset+4 or struct.unpack_from('<I',stream,offset)[0]!=manifest['context']:raise ValueError('Capture manifest context differs from original stream')
@@ -168,7 +171,17 @@ class CommitFeed:
                 offsets,external=portal_relocations(parts,context)
             # A guest pid that alone may host this context (command 34): no native process has it, so it only hid the
             # window (glass menus and alerts). Same length, so the portal offsets above still hold.
-            from arm64_ca_relocation import clear_host_restrictions
+            from arm64_ca_relocation import clear_host_restrictions,center_clipped_bezel
+            parts,centered=center_clipped_bezel(parts,manifest.get('window_mapping'),self.bezel_anchors)
+            if centered is not None:
+                verified_parts=None
+                self.events.append(dict(action='center clipped bezel',index=index,context=context,offset=centered))
+            if self.expected_epoch and self.expected_epoch == manifest.get('source_epoch'):
+                from arm64_ca_relocation import relocate_reference_host
+                parts,relocated=relocate_reference_host(parts,self.expected_epoch,os.getpid())
+                if relocated:
+                    verified_parts=None
+                    self.events.append(dict(action='reference host relocated',index=index,context=context,offsets=relocated))
             parts,restrictions=clear_host_restrictions(parts)
             if restrictions:
                 verified_parts=None  # the receipts' hashes are of the bytes sent

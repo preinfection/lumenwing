@@ -28,14 +28,54 @@ def main():
     p.add_argument('--bootstrap-grace-seconds',type=int,choices=(0,120),default=0,help='explicit 120-second grace for the verified native CoreSimulator bootstrap timer')
     p.add_argument('--cpu-worker-directory',type=pathlib.Path)
     p.add_argument('--debugger',action='store_true',help='freeze the whole guest system and clocks on a diagnostic stop; requires a clock-aware worker')
+    p.add_argument('--live-reload',action='store_true',help='allow reviewed emulator source fixes to resume a stopped handler; default keeps source frozen')
+    p.add_argument('--metal-remote-descriptor',type=pathlib.Path,help='use an already configured authenticated remote Metal server; requires LUMENWING_SIM_METAL assets')
+    p.add_argument('--batch-task-links',action='store_true',help='opt in to batched Mach task-link readiness checks')
+    p.add_argument('--cached-task-link-sweep',action='store_true',help='opt in to mutation-validated negative sweep caching')
+    p.add_argument('--compiled-kernel-directory',type=pathlib.Path,help='use an existing source-matched compiled kernel snapshot; incompatible with live reload')
     p.add_argument('--private-cache-chunks',action='store_true',help='explicit reviewed lazy private raw-cache mapping mode')
-    p.add_argument('--decoded-cache-root',type=pathlib.Path,help='verified immutable decoded-cache artifacts for the shared CPU worker')
+    p.add_argument('--decoded-cache-root',type=pathlib.Path,help='prebuilt immutable decoded-cache artifacts, privately mapped on either CPU backend')
+    p.add_argument('--cache-headers-root',type=pathlib.Path,help='prebuilt immutable copies of actual cache headers; never builds during startup')
+    p.add_argument('--native-export-trie',action='store_true',help='use the existing ABI-checked native export lookup parser')
+    p.add_argument('--keep-shared-translations',action='store_true',help='retain byte-verified shared-cache translations across exec; requires a supporting per-process backend')
+    p.add_argument('--prewarm-kept-translations',action='store_true',help='enable translation reuse, private cache chunks and bounded verification before native entry')
+    p.add_argument('--native-quantum-library',type=pathlib.Path,help='explicit ABI-checked native scheduler checkpoint; requires a supporting per-process CPU backend')
     p.add_argument('--original-shared-worker',action='store_true',help='explicit reviewed original-device shared CPU mode; requires the preserved data inode')
     p.add_argument('--keep-native-services-after-boot-timeout',action='store_true',help='keep the bounded native broker after the exact boot-client callback timeout; preserve the failed CLI result')
     p.add_argument('--prestart-native-trust-service',action='store_true',help='start the real native trust daemon before CoreSimulator; keep all native signature checks')
     p.add_argument('--native-async-client',type=pathlib.Path,help='explicit native CoreSimulator asynchronous boot client')
     p.add_argument('--native-async-client-sha256',help='pinned SHA-256 of the explicit native boot client')
     a=p.parse_args()
+    from metal_options import select_metal_provider
+    try:metal_environment,metal_receipt=select_metal_provider(os.environ,a.metal_remote_descriptor)
+    except (OSError,ValueError) as error:p.error(str(error))
+    kernel_receipt={}
+    if a.native_export_trie:
+        from kernel_options import validate_native_export_trie
+        try:kernel_receipt.update(validate_native_export_trie())
+        except (OSError,AttributeError,ValueError) as error:p.error(str(error))
+    native_quantum_library=a.native_quantum_library or (pathlib.Path(os.environ['LUMENWING_NATIVE_QUANTUM']) if os.environ.get('LUMENWING_NATIVE_QUANTUM') else None)
+    if native_quantum_library is not None:
+        if a.cpu_worker_directory is not None:p.error('Native scheduling checkpoints require the per-process CPU backend')
+        from kernel_options import validate_native_quantum
+        try:kernel_receipt.update(validate_native_quantum(a.backend_directory or a.assets/'dynarmic-unicorn',native_quantum_library))
+        except (OSError,ValueError) as error:p.error(str(error))
+    prewarm_translations=a.prewarm_kept_translations or os.environ.get('LUMENWING_DYNARMIC_KEEP_PREWARM')=='1'
+    keep_translations=a.keep_shared_translations or prewarm_translations or os.environ.get('LUMENWING_DYNARMIC_KEEP')=='1'
+    if keep_translations:
+        if a.cpu_worker_directory is not None:p.error('Translation reuse requires the per-process CPU backend')
+        from kernel_options import validate_translation_backend
+        try:kernel_receipt.update(validate_translation_backend(a.backend_directory or a.assets/'dynarmic-unicorn',prewarm_translations))
+        except (OSError,ValueError) as error:p.error(str(error))
+    if a.cached_task_link_sweep:
+        from kernel_options import validate_cached_sweeps
+        try:kernel_receipt.update(validate_cached_sweeps())
+        except (ImportError,OSError,ValueError) as error:p.error(str(error))
+    if a.compiled_kernel_directory is not None:
+        if a.live_reload or a.debugger:p.error('Compiled kernel snapshots require frozen source; disable live reload/debugger')
+        from kernel_options import validate_compiled_kernel
+        try:kernel_receipt.update(validate_compiled_kernel(a.compiled_kernel_directory))
+        except (OSError,ValueError) as error:p.error(str(error))
     if a.debugger:
         if a.cpu_worker_directory is None:p.error('--debugger requires an explicit CPU worker')
         sys.path.insert(0,str(ROOT/'wsl'))
@@ -58,14 +98,14 @@ def main():
         try:canonical=str(uuid.UUID(a.device)).upper()
         except ValueError:p.error('Native boot timeout hosting requires the exact device UUID')
         if a.device!=canonical:p.error('Native boot timeout hosting requires the canonical device UUID')
-    if a.private_cache_chunks and a.cpu_worker_directory is None:p.error('Private cache chunks require an explicit reviewed CPU worker')
     if a.decoded_cache_root is not None:
-        if a.cpu_worker_directory is None or not a.decoded_cache_root.is_absolute():
-            p.error('Decoded cache requires an explicit shared worker and absolute artifact root')
-        from stat import S_ISDIR
-        info=a.decoded_cache_root.lstat() if a.decoded_cache_root.exists() else None
-        if info is None or not S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
-            p.error('Decoded cache must be an owner-only directory')
+        from kernel_options import validate_decoded_cache_root
+        try:kernel_receipt.update(validate_decoded_cache_root(a.decoded_cache_root))
+        except (OSError,ValueError) as error:p.error(str(error))
+    if a.cache_headers_root is not None:
+        from kernel_options import validate_cache_headers_root
+        try:kernel_receipt.update(validate_cache_headers_root(a.cache_headers_root))
+        except (OSError,ValueError) as error:p.error(str(error))
     if not 1<=a.seconds<=86400:p.error('--seconds must be between 1 and 86400')
     simctl=a.assets/'xcode-system-resources-27.2/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl'
     if not simctl.is_file():p.error('User-supplied CoreSimulator simctl executable is missing')
@@ -104,7 +144,18 @@ def main():
     if not a.quiet_guest_boot:
         (run/'live/watch-on').touch();(run/'watch-on').touch()
     home=(a.home or run/'home').resolve()
-    env=dict(os.environ)
+    if a.home is not None:
+        try:canonical_device=str(uuid.UUID(a.device)).upper()
+        except ValueError:canonical_device=None
+        if canonical_device==a.device:
+            data=home/'private/var/root/Library/Developer/CoreSimulator/Devices'/a.device/'data'
+            if data.is_dir():
+                sys.path.insert(0,str(ROOT/'wsl'))
+                from arm64_simulator_home import stage_mobile_home
+                stage_mobile_home(home,a.device)
+    env=metal_environment
+    if a.batch_task_links:env['LUMENWING_BATCH_TASK_LINK_POLL']='1'
+    if a.cached_task_link_sweep:env['LUMENWING_CACHED_TASK_LINK_SWEEP']='1'
     env.update(LUMENWING_BOOTSTRAP_GRACE_SECONDS=str(a.bootstrap_grace_seconds),LUMENWING_BOOT_DEVICE_UDID=a.device if a.bootstrap_grace_seconds else '')
     for k in ('LUMENWING_INPUT_DIR','LUMENWING_CHECKPOINT','LUMENWING_CA_CAPTURE_DIR','LUMENWING_PROJECT_BINARY','LUMENWING_GUEST_ARGS',
               'LUMENWING_SCOUT','LUMENWING_SCOUT_ALL'):env.pop(k,None)
@@ -133,7 +184,7 @@ def main():
         LUMENWING_TCG_DYLD='1',LUMENWING_NATIVE_SELECTOR='1',LUMENWING_NATIVE_PAC_INTERRUPT='1',LUMENWING_NATIVE_CLOCK='1',
         LUMENWING_PAC_LIBRARY=str(a.assets/'unicorn-fast/libmacrun_pac_service.so'),LUMENWING_NATIVE_TLV=str(a.assets/'unicorn-fast/libmacrun_tlv_v1.so'),
         LUMENWING_CYTHON_DIR='',LUMENWING_WARM_FRAMEWORKS='0',LUMENWING_START_SLOTS='4',LUMENWING_FRESH_CODE='0',
-        LUMENWING_LIVE_RELOAD='1' if a.debugger else '0',LUMENWING_DEBUGGER='1' if a.debugger else '0',LUMENWING_ALLOW_STATE_QUERY='0',
+        LUMENWING_LIVE_RELOAD='1' if a.debugger or a.live_reload else '0',LUMENWING_DEBUGGER='1' if a.debugger else '0',LUMENWING_ALLOW_STATE_QUERY='0',
         LUMENWING_SPAWN_CHILDREN='1',LUMENWING_DISKARBITRATION='1',LUMENWING_SIM_PROCESSES='1',LUMENWING_CODESIGN='1',LUMENWING_FILE_EXTENSIONS='1',
         LUMENWING_KEEP_SERVICES_SECONDS=str(a.seconds),LUMENWING_WRITABLE_ROOT=str(home),LUMENWING_PROC_REGISTRY=str(run/'procs'),
         LUMENWING_LIVE_DIR=str(run/'live'),LUMENWING_CHILD_WATCH=str(run/'live'),
@@ -141,17 +192,26 @@ def main():
         LUMENWING_RUNTIME_DAEMONS='/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot',
         LUMENWING_GUEST_ARGS=shlex.join(boot_arguments),
         LUMENWING_GUEST_ENV='DEVELOPER_DIR=/root/macrun-apps/Xcode27_2/Xcode.app/Contents/Developer')
+    if a.compiled_kernel_directory is not None:env['LUMENWING_CYTHON_DIR']=kernel_receipt['compiled_kernel_directory']
+    if keep_translations:env['LUMENWING_DYNARMIC_KEEP']='1'
+    if prewarm_translations:env['LUMENWING_DYNARMIC_KEEP_PREWARM']='1'
+    if native_quantum_library is not None:env['LUMENWING_NATIVE_QUANTUM']=kernel_receipt['native_quantum_library']
     if a.cpu_worker_directory is not None:
         env['LUMENWING_SHARED_CPU_DIR']=str(a.cpu_worker_directory)
-        if a.private_cache_chunks:env['LUMENWING_CACHE_PRIVATE_CHUNKS']='1'
         env['LUMENWING_SHARED_MEMORY_PROVIDERS']='1'
         env['LUMENWING_SHARED_JIT_DOMAINS']='1'
         env['LUMENWING_SHARED_JIT_AFFINITY']='1'
         env.pop('LUMENWING_CACHE_MAP_WHOLE',None) # Checked shared CPU supports the real lazy pager without per-region Unicorn churn.
         env.pop('LUMENWING_DECODED_CACHE_ROOT',None)
-        if a.decoded_cache_root is not None:
-            env['LUMENWING_DECODED_CACHE_ROOT']=str(a.decoded_cache_root)
         env['LUMENWING_OBJC_THUNKS']='0';env['LUMENWING_SWIFT_SHIM']='0'
+    if a.private_cache_chunks or prewarm_translations:
+        env['LUMENWING_CACHE_PRIVATE_CHUNKS']='1'
+        env.pop('LUMENWING_CACHE_MAP_WHOLE',None)
+    if a.decoded_cache_root is not None:env['LUMENWING_DECODED_CACHE_ROOT']=str(a.decoded_cache_root)
+    if a.cache_headers_root is not None:env['LUMENWING_CACHE_HEADERS_ROOT']=str(a.cache_headers_root)
+    if a.native_export_trie:
+        env['LUMENWING_NATIVE_TRIE']='1'
+        env['LUMENWING_NATIVE_TRIE_LIB']=kernel_receipt['native_export_trie_library']
     if home.exists() and any(home.iterdir()):env['LUMENWING_WRITABLE_ROOT_SHARED']='1'
     else:env.pop('LUMENWING_WRITABLE_ROOT_SHARED',None)
     command=[sys.executable,'-u',str(ROOT/'wsl/arm64-experiment.py'),str(boot_client),'--native-runtime','--host-bridge','--unsigned-pac',
@@ -167,7 +227,12 @@ def main():
         root_fields=pathlib.Path(f'/proc/{child.pid}/stat').read_text().rsplit(')',1)[1].split()
         root_start=int(root_fields[19]);boot_id=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         (run/'session.json').write_text(json.dumps(dict(pid=child.pid,launcher=os.getpid(),home=str(home),device=a.device,
-                                                       xcode_gui=False,command=command),indent=2))
+                                                       xcode_gui=False,command=command,
+                                                       batch_task_links=env.get('LUMENWING_BATCH_TASK_LINK_POLL')=='1',
+                                                       cached_task_link_sweep=env.get('LUMENWING_CACHED_TASK_LINK_SWEEP')=='1',
+                                                       private_cache_chunks=env.get('LUMENWING_CACHE_PRIVATE_CHUNKS')=='1',
+                                                       whole_cache_mapping=env.get('LUMENWING_CACHE_MAP_WHOLE')=='1',
+                                                       **metal_receipt,**kernel_receipt),indent=2))
         try:return child.wait()
         except KeyboardInterrupt:return 130
         finally:

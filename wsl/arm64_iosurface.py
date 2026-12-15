@@ -6,16 +6,29 @@ selectors/layouts stop with evidence; creating a surface never publishes a frame
 """
 import ctypes,json,os,pathlib,struct,time,zlib
 from dataclasses import dataclass
+from functools import lru_cache
 from arm64_mach import HostRegion
 from unicorn import UC_HOOK_MEM_WRITE
 
 BAD_ARGUMENT=0xe00002c2-(1<<32)
 NO_MEMORY=0xe00002bd-(1<<32)
 NOT_FOUND=0xe00002f0-(1<<32)
+_ZERO_PIXELS=bytes(64*1024)
+
+
+@lru_cache(maxsize=128)
+def zero_pixel_crc(size):
+    """Checksum an empty surface without allocating a second surface-sized buffer."""
+    chunks,remainder=divmod(size,len(_ZERO_PIXELS))
+    crc=0
+    for _ in range(chunks):
+        crc=zlib.crc32(_ZERO_PIXELS,crc)
+    return zlib.crc32(_ZERO_PIXELS[:remainder],crc)
 
 def set_value_request(inband):
-    """IOSurfaceSetValue's selector 9, as measured on r68 from real CA::Render::copy_image naming a real image's surface: u32 surface id, 8 reserved bytes, then OSSerializeBinary (signature 0xd3) of the array
-    [value, key], both strings. (surface id, key, value). Any other shape stops by name: nothing here reads other value types."""
+    """Decode selector 9: surface id, eight reserved bytes, then serialized
+    [value, key]. Native clients use strings, integers, or an IOKit floating
+    dictionary; the key is a string. Unsupported shapes stop with evidence."""
     if len(inband)<20:raise ValueError('IOSurface set-value request is too short')
     ident=struct.unpack_from('<I',inband,0)[0]
     if struct.unpack_from('<II',inband,12)!=(0xd3,0x82000002):raise ValueError(f'IOSurface set-value form {inband[:24].hex()} is not implemented')
@@ -24,13 +37,19 @@ def set_value_request(inband):
         if cursor+4>len(inband):raise ValueError('Truncated IOSurface set-value item')
         word=struct.unpack_from('<I',inband,cursor)[0];cursor+=4;kind=(word>>24)&0x7f;size=word&0xffffff
         if word==0x01000001 and not last:
-            # RenderBox serializes its content headroom as an OSDictionary
-            # holding the IOKit float symbol and a four-byte OSData value.
-            tag=bytes.fromhex('0c000008')+b'iokit-float\0'+bytes.fromhex('0400008a')
+            # IOKit encodes floating CFNumbers in a one-entry dictionary.
+            # RenderBox headroom uses float32; SimRenderServer's device-scale
+            # attachment uses float64. Preserve the serialized precision.
+            tag=bytes.fromhex('0c000008')+b'iokit-float\0'
             if cursor+len(tag)+4>len(inband) or inband[cursor:cursor+len(tag)]!=tag:
                 raise ValueError('Unsupported IOSurface set-value dictionary')
             cursor+=len(tag)
-            items.append(struct.unpack_from('<f',inband,cursor)[0]);cursor+=4
+            data_word=struct.unpack_from('<I',inband,cursor)[0];cursor+=4
+            if data_word not in (0x8a000004,0x8a000008):
+                raise ValueError('Unsupported IOSurface floating value width')
+            width=data_word&0xffffff
+            if cursor+width>len(inband):raise ValueError('Truncated IOSurface floating value')
+            items.append(struct.unpack_from('<f' if width==4 else '<d',inband,cursor)[0]);cursor+=width
             continue
         if kind==4 and not last and cursor+8<=len(inband): # r70, real CoreImage: a number value, its size in bits, always 8 bytes of payload, as in properties above.
             items.append(struct.unpack_from('<Q',inband,cursor)[0]);cursor+=8;continue
@@ -108,7 +127,10 @@ def touched(surface):
     """Whether the guest has written pixels. With a write hook, the hook keeps has_writes. In fast memory mode there is none: compare the bytes with the last look."""
     last=surface.__dict__.get('pixel_crc')
     if last is not None:
-        now=zlib.crc32(ctypes.string_at(surface.region.address,surface.stride*surface.height))
+        # This transient view only compares the mapped bytes. Publishing still takes
+        # its own snapshot so the file and published checksum describe the same frame.
+        pixels=(ctypes.c_ubyte*(surface.stride*surface.height)).from_address(surface.region.address)
+        now=zlib.crc32(pixels)
         if now!=last:surface.__dict__['pixel_crc']=now;surface.has_writes=True;surface.generation+=1
     return surface.has_writes
 
@@ -165,7 +187,7 @@ class Manager:
         address=alias(pixels,size);control_address=alias(control,self.kernel.PAGE)
         surface=Surface(ident,width,height,stride,fmt,bpe,size,pixels,address,control,control_address,seed)
         # Writes may come from another task's mapping, bypassing local CPU hooks.
-        surface.__dict__['pixel_crc']=zlib.crc32(bytes(stride*height))
+        surface.__dict__['pixel_crc']=zero_pixel_crc(stride*height)
         self.surfaces[ident]=surface;self.next_id=max(self.next_id,ident+1)
         self.kernel.record(dict(kind='iosurface',action='import shared',id=ident,bytes=size,address=hex(address)))
         return surface
@@ -234,7 +256,7 @@ class Manager:
         def written(machine,access,where,length,value,user):surface.has_writes=True;surface.generation+=1
         # arm64_fast_memory: a write hook anywhere slows every guest store, so that mode compares the pixel bytes when someone asks (touched).
         if getattr(self.kernel.machine,'fast_memory',None) is None:self.kernel.machine.hook_add(UC_HOOK_MEM_WRITE,written,begin=address,end=address+stride*height-1)
-        else:surface.__dict__['pixel_crc']=zlib.crc32(bytes(stride*height))
+        else:surface.__dict__['pixel_crc']=zero_pixel_crc(stride*height)
         self.kernel.record(dict(kind='iosurface',action='create',id=surface.id,width=width,height=height,stride=stride,pixelFormat=hex(pixel_format),bytes=size,address=hex(address)))
         return 0,surface
 

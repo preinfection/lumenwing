@@ -58,7 +58,10 @@ def load_component(config):
     entry = repo/'scripts'/'probe-quartzcore-metal.py'
     if remote:
         from arm64_metal_rpc import RemoteLibrary
-        library = RemoteLibrary(options.metal_remote_descriptor)
+        # A live guest can read shared surface memory or notify another task
+        # immediately after this wait. Replay deferral must not report GPU
+        # completion before the actual Windows command has finished.
+        library = RemoteLibrary(options.metal_remote_descriptor,synchronous_waits=True)
     else:
         from arm64_metal_library import load_isolated_library
         library = load_isolated_library(config['backend'])

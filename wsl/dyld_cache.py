@@ -214,12 +214,48 @@ class ExportTrie:
             if match is None: return None
             offset,consumed=match
 
+class DeferredExportTrie(ExportTrie):
+    """Validate an immutable cache span now; copy its bytes on first lookup."""
+    def __init__(self,cache,address,size,base):
+        self.base=base;self.answers={};self._data=None;self._parts=[]
+        def collect(file,position,length):
+            view=VIEWS.get(file)
+            if view is None:view=map_view(file)
+            if position<0 or length<0 or length>MAX_READ or position+length>len(view):
+                raise ValueError('Shared-cache read exceeds file/buffer bounds')
+            self._parts.append((file,view,position,length,file_identity(os.fstat(file.fileno()))))
+            return b''
+        try:Cache.read(cache,address,size,reader=collect)
+        except ValueError as error:
+            host=getattr(cache,'host',None)
+            if host is None or 'outside shared-cache mappings' not in str(error):raise
+            # SimHostCache.read uses the host cache for unslid __LINKEDIT.
+            self._parts=[];Cache.read(host,address,size,reader=collect)
+    @property
+    def data(self):
+        if self._data is None:
+            try:
+                for file,view,position,length,identity in self._parts:
+                    if file_identity(os.fstat(file.fileno()))!=identity:raise ValueError('Cached export source changed before lookup')
+                data=b''.join(view[position:position+length] for file,view,position,length,identity in self._parts)
+                for file,view,position,length,identity in self._parts:
+                    if file_identity(os.fstat(file.fileno()))!=identity:raise ValueError('Cached export source changed during lookup')
+            except OSError as error:
+                raise ValueError('Cached export source is unavailable') from error
+            self._data=data;self._parts=[]
+        return self._data
+
+
 class SwiftHashTable:
     """dyld's common/OptimizerSwift.h SwiftHashTable: a perfect hash over two key parts, in the cache's read-only data."""
+    # LUMENWING_SWIFT_ANSWERS=1: conformance answers already read from this table, which cannot change. Whether an answer's image is loaded can
+    # change, so the bridge still asks that every time. Measured 2026-12-13: SWBBuildService asks 215,313 times in one unchanged Hello build.
+    answers=None
     def __init__(self,cache,address):
         self.cache=cache; self.address=address
         self.capacity,self.occupied,self.shift,self.mask,self.sentinel_target,self.rounded,self.salt=struct.unpack('<6IQ',cache.read(address,32))
         self.tab=address+32+1024; self.checks=self.tab+self.rounded; self.targets=self.checks+self.capacity
+        if os.environ.get('LUMENWING_SWIFT_ANSWERS')=='1': self.answers={}
     def index(self,first,second):
         value=lookup8(first,self.salt)^lookup8(second,self.salt)
         low=0 if self.shift==64 else (value>>self.shift)&0xffffffff
@@ -250,8 +286,13 @@ class SwiftHashTable:
         # precomputed table cannot hold it, so there is nothing to find (asker: familycircled).
         if not (0<=key<1<<64 and 0<=protocol<1<<64):return []
         packed=struct.pack('<QQ',key,protocol)
+        if self.answers is not None and packed in self.answers: return list(self.answers[packed]) # a copy: the caller may change its list
         entry=self.find(packed[:8],packed[8:],((key&7)<<5)|16,lambda at:self.cache.read(at,16)==packed)
-        return self.conformance_entries(entry)
+        found=self.conformance_entries(entry)
+        if self.answers is not None:
+            if len(self.answers)>=65536: self.answers.clear() # bounded: a forgotten answer is only read again
+            self.answers[packed]=tuple(found)
+        return found
     def find_foreign(self,name,protocol):
         def matches(entry):
             raw,stored=struct.unpack('<QQ',self.cache.read(entry,16))
@@ -662,9 +703,9 @@ class CachedImage:
         from arm64_dyld import audit
 
         self.cache=cache; self.name=name; self.path=Path(name); self.slide=0; self.address=address; self.dependencies=[]
-        header=cache.read(address,32); count,length=struct.unpack_from('<II',header,16)
-        if length>1024*1024: raise ValueError('Cached Mach-O commands exceed budget')
-        commands=cache.read(address+32,length); self.info=audit.thin(io.BytesIO(header+commands),0,32+length)
+        from arm64_cache_headers import read_header
+        header,commands=read_header(cache,address);count,length=struct.unpack_from('<II',header,16)
+        self.info=audit.thin(io.BytesIO(header+commands),0,32+length)
         self.segments=[]; self.sections=[]; self.reexport_ordinals=[]; self.routines=0; export_info=None; linkedit=None; ordinal=0; offset=0
         for _ in range(count):
             command,size=struct.unpack_from('<II',commands,offset)
@@ -692,14 +733,32 @@ class CachedImage:
             # the iOS 27.2 simulator cache's SiriInstrumentation, whose trie was read out of another segment.
             segment=linkedit if linkedit is not None and linkedit[2]<=file_offset and file_offset+size<=linkedit[2]+linkedit[3] else None
             if segment is None: raise ValueError('Cached export trie is outside its file segments')
-            data=cache.read(segment[0]+file_offset-segment[2],size)
-            self.export_trie=ExportTrie(data,address)
+            export_address=segment[0]+file_offset-segment[2]
+            if _raw_cache_decoder(cache):
+                self.export_trie=DeferredExportTrie(cache,export_address,size,address)
+            else:
+                self.export_trie=ExportTrie(cache.read(export_address,size),address)
         self.exports=ExportView(self)
     @property
     def own_exports(self):
         if self._flat_exports is None:
             self._flat_exports=export_trie(self.export_trie.data,self.address)[0] if self.export_trie else {}
         return self._flat_exports
+
+def _raw_cache_decoder(cache):
+    """Only these reviewed, unmodified decoders return raw nonslide file bytes."""
+    if type(cache) is Cache:
+        return (getattr(cache.page,'__func__',None) is Cache.page and
+                getattr(cache.read,'__func__',None) is Cache.read)
+    if type(cache).__module__=='sim_cache':
+        from sim_cache import SimHostCache
+        return (type(cache) is SimHostCache and
+                getattr(cache.page,'__func__',None) is SimHostCache.page and
+                getattr(cache.read,'__func__',None) is SimHostCache.read and
+                type(cache.host) is Cache and
+                getattr(cache.host.read,'__func__',None) is Cache.read)
+    return False
+
 
 class Pager:
     def __init__(self,cache,machine,max_bytes=64*1024*1024,unsigned_auth=False):
@@ -710,8 +769,6 @@ class Pager:
         private_mode=os.environ.get('LUMENWING_CACHE_PRIVATE_CHUNKS','')
         if private_mode not in ('','0','1'):raise ValueError('Invalid private raw-cache chunk mode')
         self.private_raw_chunks=private_mode=='1'
-        if self.private_raw_chunks and not hasattr(machine,'mem_map_private_file'):
-            raise ValueError('Private raw-cache chunks require the reviewed private-file CPU interface')
         self.private_raw_views=[]
         self.cache=cache; self.machine=machine; self.max_bytes=max_bytes; self.unsigned_auth=unsigned_auth
         from arm64_memory import Budget
@@ -823,13 +880,18 @@ class Pager:
         # Subclasses/instance overrides and aliases keep their existing decoder.
         # Preserve lazy chunk sizes and budgets; never map the cache wholesale.
         raw_private=(getattr(self,'private_raw_chunks',False) and mapping.slide is None
-                     and type(self.cache) is Cache and not self.pointer_aliases
-                     and getattr(self.cache.page,'__func__',None) is Cache.page
-                     and getattr(self.cache.read,'__func__',None) is Cache.read
+                     and not getattr(mapping,'patched',False) and not self.pointer_aliases
+                     and _raw_cache_decoder(self.cache)
                      and (mapping.file_offset+first)%4096==0)
         if raw_private:
             self.budget.claim(span)
-            try:view=machine.mem_map_private_file(base,span,self.data_const_protection(mapping),mapping.file.fileno(),mapping.file_offset+first)
+            try:
+                if hasattr(machine,'mem_map_private_file'):
+                    view=machine.mem_map_private_file(base,span,self.data_const_protection(mapping),mapping.file.fileno(),mapping.file_offset+first)
+                else:
+                    from arm64_memory import PrivateFileMapping
+                    view=PrivateFileMapping(mapping.file.fileno(),span,mapping.file_offset+first)
+                    machine.mem_map_ptr(base,span,self.data_const_protection(mapping),view.address)
             except BaseException:
                 self.budget.release(span);raise
             self.private_raw_views.append(view)
@@ -837,7 +899,7 @@ class Pager:
             self.budget.claim(span)
             try:
                 if hasattr(machine,'mem_map_private_file'):
-                    view=machine.mem_map_private_file(base,span,self.data_const_protection(mapping),backing.descriptor(mapping),first)
+                    view=machine.mem_map_private_file(base,span,self.data_const_protection(mapping),backing.descriptor(mapping,first,span),first)
                 else:
                     view=backing.map(mapping,first,span)
                     machine.mem_map_ptr(base,span,self.data_const_protection(mapping),view.address)

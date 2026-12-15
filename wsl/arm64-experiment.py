@@ -21,7 +21,7 @@ from unicorn.arm64_const import UC_ARM64_REG_PC,UC_ARM64_REG_SP,UC_ARM64_REG_LR,
 
 if str(HERE) not in sys.path: sys.path.insert(0,str(HERE))
 import arm64_cython; arm64_cython.activate()  # opt-in compiled kernel modules (LUMENWING_CYTHON_DIR)
-from arm64_process import process_entrypoint,attach_current_process,current_argv0,ExecRequest
+from arm64_process import process_entrypoint,attach_current_process,current_argv0,current_process_support,ExecRequest
 import arm64_scout
 spec=importlib.util.spec_from_file_location('macho_audit',HERE/'xcode-audit.py')
 audit=importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
@@ -102,6 +102,8 @@ def blocked_context(uc,pager,bridge):
     return context
 
 def _boot_phase(phase,path):
+    process=current_process_support()
+    if process is not None:process.poll_kill_request(os.getpid())
     log=os.environ.get('LUMENWING_BOOT_PHASES')
     if log:
         data=json.dumps(dict(at=time.monotonic(),pid=os.getpid(),path=str(path),phase=phase))+'\n'
@@ -127,7 +129,11 @@ def start_slot(path):
             for stream in files:
                 try:fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB);held=stream;break
                 except BlockingIOError:continue
-            if held is None:time.sleep(.05)
+            if held is None:
+                process=current_process_support()
+                if process is not None:process.poll_kill_request(os.getpid())
+                time.sleep(.05)
+        _boot_phase("start_slot_held",path)
         yield
     finally:
         for stream in files:stream.close()
@@ -198,6 +204,9 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             machine.ctl_set_page_size(int(cpu_page_size))
         import arm64_fast_registers; arm64_fast_registers.install(machine)
         import arm64_mach; arm64_mach.cache_mem_regions(machine)
+        task_metrics=os.environ.get('LUMENWING_TASK_METRICS')=='1'; task_meter=None
+        if task_metrics: # Opt-in: measured guest memory for the debugger's gauge, from before the first mapping.
+            import arm64_task_measure; task_meter=arm64_task_measure.install(machine)
         # Real ARM64e libraries use LSE atomics and LDAPR, absent from the default
         # model. PAC keys stay disabled, so MAX still neither signs nor authenticates.
         if unsigned_pac: machine.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
@@ -230,6 +239,16 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
     stack=0x7000000000; stack_size=2*1024*1024; sentinel=0x7fff00000000
     machine.mem_map(stack,stack_size); machine.mem_map(sentinel,PAGE)
     machine.reg_write(UC_ARM64_REG_SP,stack+stack_size-16); machine.reg_write(UC_ARM64_REG_LR,sentinel)
+    if hasattr(current_process_support(), "start_gate"):
+        # The guest runtime returns through the sentinel. Leave a terminating
+        # frame record and keep its caller frame address (FP + 16) readable.
+        # LLDB drops the Swift caller when either is missing. Do this before
+        # dyld saves the entry registers for the initializer callbacks.
+        initial_fp=stack+stack_size-32
+        machine.reg_write(UC_ARM64_REG_SP,initial_fp)
+        machine.mem_write(initial_fp,bytes(16))
+        from unicorn.arm64_const import UC_ARM64_REG_FP
+        machine.reg_write(UC_ARM64_REG_FP,initial_fp)
     if arguments is None and os.environ.get('LUMENWING_GUEST_ARGS'):import shlex;arguments=shlex.split(os.environ['LUMENWING_GUEST_ARGS']) # shell quoting, so an argument may hold spaces (simctl boot "iPhone 17") # Opt-in: launch arguments for the main image, such as -Key value settings. A child's come from its own spawn.
     argv=[current_argv0(str(path)),*(arguments or [])]; argument_pointers=[]; position=stack
     if len(argv)>4096: raise ValueError('Argument count exceeds budget')
@@ -279,6 +298,8 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
                 from arm64_cache_bridge import CacheBridge
                 from sim_cache import open_cache
                 cache=open_cache(shared_cache); pager=Pager(cache,machine,memory_limit-total,unsigned_pac) # a simulator process gets the runtime's cache plus the host's own libraries
+                if isinstance(getattr(cache,'base',None),int) and isinstance(getattr(cache,'region_size',None),int):
+                    machine.macrun_keep_range=(cache.base,cache.base+cache.region_size) # LUMENWING_DYNARMIC_KEEP: what an exec may keep translated
                 heap_region=None
                 if guest_heap_mb:
                     # Charged to the same budget as cache pages; never mapped lazily.
@@ -328,12 +349,22 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         capture_windowserver_requests(kernel,result)
         from arm64_trace_paths import capture_scouting;capture_scouting(kernel,result)
         attach_current_process(kernel)
+        if getattr(getattr(kernel,'process_support',None),'debug_targets',None):
+            bridge.debug_kernel=kernel
         result['machTraps']=kernel.events
         kernel.main_header=loader.main_header(); kernel.main_path=str(loader.main.path)
+        # Preserve the guest exec image for KERN_PROCARGS2. Never read the
+        # Python runner's command line or host environment for this query.
+        process=current_process_support()
+        executable=process.transitions[-1]['path'] if process and process.transitions else kernel.main_path
+        kernel.exec_strings=(executable,tuple(argv),tuple(k+'='+v for k,v in guest_environment.items()))
         if metal_config:
             from arm64_sim_metal import attach
             attach(kernel,bridge,loader,metal_config)
         import arm64_guest_processes;arm64_guest_processes.register_task(kernel)
+        if task_metrics: # Without the native runtime the bridge's heap is guest memory too, and is not described here.
+            arm64_task_measure.attach(kernel,task_meter if native_runtime else None,loader.image_pager,cache,pager,
+                [(vm&~(PAGE-1),(vm+length+PAGE-1)&~(PAGE-1)) for vm,length,*_ in segments if length],[(stack,stack+stack_size)])
         import arm64_codesign;arm64_codesign.register(kernel.guest_pid,kernel.main_path) # the run's process registry (LUMENWING_PROC_REGISTRY), for csops about other tasks
         if library_root is not None:
             roots=[library_root] if isinstance(library_root,(str,Path)) else list(library_root)
@@ -354,6 +385,7 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             kernel.file_roots=([Path(r) for r in roots],apps[-1] if apps else None) # Same outermost bundle as the Loader.
             process=kernel.__dict__.get('process_file_view')
             if process is not None:process.inherit_file_view(kernel)
+            kernel.prepare_simulator_ocsp_cache()
         if cache is not None:
             program=argv[0].encode('utf8')
             result['machBootstrap']=kernel.bootstrap(cache,pager,dict(argc=len(argv),argv=argv_pointer,envp=environment_pointer,
@@ -573,21 +605,26 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
     runner=Runner(machine,bridge); runner.use_count=(not native_runtime) if instruction_limit is None else instruction_limit
     if os.environ.get('LUMENWING_NATIVE_QUANTUM'):
         if not native_runtime:raise ValueError('Native quantum requires native runtime')
-        from arm64_native_quantum import NativeQuantum
+        from arm64_native_quantum import NativeQuantum,DEFAULT_QUANTUM_NS
         def service_quantum():
             kernel.poll_host_events()
             kernel.preempt_if_due()
         runner.native_quantum=NativeQuantum(machine,os.environ['LUMENWING_NATIVE_QUANTUM'],
-            service_quantum,min(2_000_000,kernel.SLICE_NS))
+            service_quantum,min(DEFAULT_QUANTUM_NS,kernel.SLICE_NS))
     if os.environ.get('LUMENWING_LIVE_DIR') and native_runtime:
         # A live development run. Its trace carries liveReloads; arm64_live says what that does and does not change.
         from arm64_live import LiveSession
         def live_snapshot():
             report=dict(blockedContext=blocked_context(machine,pager,bridge),machTraps=kernel.events[-40:],windowServerRequests=result.get('windowServerRequests'),pc=hex(machine.reg_read(UC_ARM64_REG_PC)))
+            if os.environ.get('LUMENWING_LIVE_STDOUT')=='1':
+                report['stdoutTail']=streams[1][-4096:].decode('utf8','replace')
             if loader is not None:
                 report['failedDlopens']=loader.failed_opens[-6:];report['libraries']=len(loader.library_paths)
                 report['serviceLookups']=list(getattr(getattr(kernel,'launchd',None),'service_lookups',{}).values())
                 report['diskImageBases']=[dict(path=str(i.path),slide=hex(i.slide),base=hex(min(vm for vm,size,off,length,prot in i.segments if prot)+i.slide)) for i in loader.images if hasattr(i,'segments') and not hasattr(i,'cache')]
+            if bridge is not None: # running totals: the change between two snapshots shows what a stalled process keeps asking
+                report['hostCalls']=dict(bridge.quiet_counts)
+                if hasattr(bridge,'objc_walk'): report['objcWalk']=bridge.objc_walk.report()
             return report
         runner.live=LiveSession(os.environ['LUMENWING_LIVE_DIR'],live_snapshot,result,kernel)
         kernel.live_session=runner.live # arm64_ipc._call_handler: a service's stop pauses too.
@@ -602,6 +639,10 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
         install_native_selector(bridge) # opt-in; its Python bridge hook stays as the fallback
         from arm64_native_tlv import install as install_native_tlv
         pure_dyld|=install_native_tlv(bridge,intercept)
+        from arm64_inline_swift import install as install_inline_swift
+        pure_dyld|=install_inline_swift(bridge,intercept) # opt-in; the bridge stays as its fallback
+        from arm64_objc_walk import install as install_objc_walk
+        pure_dyld|=install_objc_walk(bridge,intercept) # opt-in; the bridge stays as its fallback
         # Native bridge-owned entries must not also run the Python range hook.
         cursor=bridge.CODE
         for address in sorted(a for a in pure_dyld if bridge.CODE<=a<bridge.CODE+bridge.CODE_SIZE):
@@ -628,6 +669,18 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             from arm64_simulator_helper_startup import configure
             configure(kernel.__dict__.get('process_support'),guest_environment)
         _boot_phase("native_entry",path)
+        if native_runtime and kernel.__dict__.get('process_support') is not None:
+            if hasattr(kernel.process_support,'start_gate'):
+                machine.reg_write(UC_ARM64_REG_PC,execution_entry)
+                kernel.debug_bridge=bridge
+                kernel.debug_code=[(vm+loader.main.slide,vm+loader.main.slide+size)
+                    for vm,size,off,length,prot in loader.main.segments if prot&4]
+            kernel.process_support.wait_for_launch()
+            _boot_phase("launch_released",path)
+        if pager is not None and os.environ.get('LUMENWING_DYNARMIC_KEEP_PREWARM')=='1':
+            from arm64_keep_prewarm import prewarm
+            result['translationPrewarm']=prewarm(machine,pager)
+        _boot_phase("guest_started",path)
         runner.run(execution_entry,sentinel,result,instructions,timeout_us)
         # A spawned child's main returned: as a Mac's start code does, call real libSystem exit(), which flushes stdio and runs atexit. Without it, a real tool's printf output is lost (measured, real xcode-select). Only a spawned child, so other runs end as before.
         process=kernel.__dict__.get('process_support')
@@ -749,6 +802,8 @@ def run_image(path,instructions=100000,timeout_us=2000000,library_root=None,host
             if bridge is not None and hasattr(bridge,'heap'):
                 result['guestHeap']=bridge.heap.stats(); result['quietHostCalls']=dict(bridge.quiet_counts)
                 if hasattr(bridge,'tcg_dyld_counts'): result['tcgDyldCalls']=bridge.tcg_dyld_counts()
+                if hasattr(bridge,'inline_swift'): result['inlineSwift']=bridge.inline_swift.report()
+                if hasattr(bridge,'objc_walk'): result['objcWalk']=bridge.objc_walk.report()
                 if hasattr(bridge,'native_selector_counts'): result['nativeSelector']=bridge.native_selector_counts()
                 if hasattr(bridge,'native_mutable_counts'): result['nativeMutableImages']=bridge.native_mutable_counts()
                 if os.environ.get('LUMENWING_DUMP_BRIDGE_CALLS'):

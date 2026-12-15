@@ -18,6 +18,19 @@ class CaptureTests(unittest.TestCase):
     def enqueue(self,body,descriptors=(),message=40002):
         self.manager.enqueue(self.contexts,dict(id=message,remote=0,local=9,body=body,descriptors=list(descriptors)))
     def manifest(self,n):return json.loads((self.folder/f'{n}-commit.json').read_text())
+    def test_registered_context_client_is_not_misread_as_memory(self):
+        self.kernel.ports[19]=dict(kind='guest',receive=True,send=True)
+        contexts={8:dict(id=8,port=9,client_rights=(10,19,0))}
+        descriptor=dict(kind='port',name=19,disposition=17)
+        info=self.manager.shared_memory(descriptor,contexts)
+        self.assertEqual((info['part'],info['context']),('context-client',8))
+        self.assertEqual((self.folder/info['capture_file']).read_bytes(),struct.pack('<I',8))
+        with self.assertRaisesRegex(ValueError,'not a shared memory entry'):
+            self.manager.shared_memory(descriptor,{})
+        self.assertEqual(self.manager.shared_memory(dict(descriptor,disposition=18),contexts)['part'],'sync')
+        contexts[9]=dict(id=9,port=10,client_rights=(10,19,0))
+        with self.assertRaisesRegex(ValueError,'not a shared memory entry'):
+            self.manager.shared_memory(descriptor,contexts)
     def test_a_capturing_run_outlasts_the_memory_budget_and_holds_no_copy(self):
         # r56, real Xcode: five empty commits per click. At 64 a Mach message stopped by name, which ends the run, after about ten clicks.
         for index in range(200):self.enqueue(struct.pack('<4I',0,1,index,0))

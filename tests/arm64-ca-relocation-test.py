@@ -4,6 +4,33 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'wsl'))
 from unittest import mock
 from arm64_ca_relocation import NativePortalEvidence,locate_context_field,locate_context_fields,portal_relocations
 class Relocation(unittest.TestCase):
+    def test_self_host_after_references_uses_companion_pid(self):
+        from arm64_ca_relocation import relocate_reference_host
+        for flags,vm in [(1,8),(2,4)]:
+            for prefix in (bytes(4), b''):
+                start=prefix+struct.pack('<IIQ',flags,12,0)
+                for refs in (4*(bytes([1])+bytes(vm+4)), bytes([3])+bytes(vm)):
+                    header=start+refs+bytes([7])+bytes(vm)+bytes([36])+bytes(4)+bytes([34])
+                    if flags==1 and not prefix and refs[0]==1:
+                        self.assertEqual(len(header),83)  # Xcode alert context 12, commit 7344
+                    tail=bytes([2,34])+struct.pack('<I',160315)
+                    original=header+struct.pack('<I',160315)+tail
+                    parts=[(1,original,'stream'),(1,b'other','payload')]
+                    fixed,offsets=relocate_reference_host(parts,160315,5678)
+                    self.assertEqual(offsets,[len(header)])
+                    self.assertEqual(fixed[0][1],header+struct.pack('<I',5678)+tail)
+                    self.assertEqual(fixed[1:],parts[1:])
+                    self.assertEqual(parts[0][1],original)
+                    for source,target in [(0,5678),(160315,0),(42,5678)]:
+                        self.assertEqual(relocate_reference_host(parts,source,target),(parts,[]))
+
+    def test_reference_host_stops_at_object_or_unsupported_data(self):
+        from arm64_ca_relocation import relocate_reference_host
+        for flags,ref,pid in [(9,1,bytes([55,0,0,0])),(1,2,bytes([55,0,0,0])),(1,1,bytes([55,0]))]:
+            data=struct.pack('<IIQ',flags,12,0)+bytes([ref])+bytes(12)+bytes([34])+pid
+            parts=[(1,data,'stream')]
+            self.assertEqual(relocate_reference_host(parts,55,5678),(parts,[]))
+
     def test_gradient20_preserves_portal_offsets_for_all_wire_options(self):
         from arm64_ca_decode import Stream
         for double_precision in (False,True):
@@ -90,6 +117,16 @@ class Relocation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'object type 7'):portal_relocations([(2,portal+array,None)],9)
             damaged=bytes((0,))+portal[1:]
             with self.assertRaisesRegex(ValueError,'object type 7'):portal_relocations([(2,damaged,None)],9)
+    def test_scalar_after_zero_pair_is_not_a_portal_in_a_partial_stream(self):
+        import arm64_ca_decode
+        portal=bytes.fromhex('2b1d000000665ea5af2f72b36266816bb02f72b36219000000ff00000000000000')
+        scalar=bytes.fromhex('00f1000000')+bytes(16)+bytes.fromhex('19000000ff0000004e')
+        with mock.patch.object(arm64_ca_decode,'decode',side_effect=ValueError('object type 52')):
+            raw = portal+scalar+portal
+            self.assertEqual(portal_relocations([(2,raw,None)],25),([21,len(portal)+len(scalar)+21],[]))
+            for ambiguous in (bytes([43])+scalar[1:],scalar[:20]+bytes([1])+scalar[21:]):
+                with self.assertRaisesRegex(ValueError,'object type 52'):
+                    portal_relocations([(2,portal+ambiguous,None)],25)
     def test_two_decoded_portals_onto_one_source_are_two_real_fields(self):
         # r58, real Xcode: commit 38, after a real click, holds two portals onto one source layer. It stopped the live renderer while the user was clicking.
         pattern=struct.pack('<QI',123,1)+b'\xff'

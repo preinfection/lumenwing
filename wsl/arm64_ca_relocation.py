@@ -27,7 +27,7 @@ def portal_at(stream,field):
 
 def portal_relocations(parts,context):
     import arm64_ca_decode
-    attachments=[dict(kind='port' if kind in (0,3,4) else 'ool',data=data) for kind,data,_ in parts[1:]] # Kinds 3 and 4, a real IOSurface and a sync request's right, are port descriptors in the stream too.
+    attachments=[dict(kind='port' if kind in (0,3,4,5,6) else 'ool',data=data) for kind,data,_ in parts[1:]] # Surface, sync, null and context-client parts are port descriptors too.
     try:decoded=arm64_ca_decode.decode(parts[0][1],attachments)
     except ValueError:
         # This decoder is partial; the real renderer reads every commit itself. r66, real Xcode with the real catalogs: object type 7 in its first commit, not read here. A portal's field is the context id, then byte 255.
@@ -43,8 +43,16 @@ def portal_relocations(parts,context):
         at=next_mark(0)
         if at<0:return [],[]
         while at>=0:
-            if not portal_at(stream,at):raise
-            offsets.append(at);at=next_mark(at+1)
+            if portal_at(stream,at):
+                offsets.append(at)
+            elif at>=21 and stream[at-21]!=43 and stream[at-16:at]==bytes(16):
+                # A zero pair of IDs with no PortalLayer tag cannot be a
+                # self-reference. Xcode's second workspace also contains
+                # scalar words followed by ff matching this context ID.
+                # Leave those bytes to QuartzCore. Reject ambiguous matches.
+                pass
+            else:raise
+            at=next_mark(at+1)
         return offsets,[]
     portals=[]
     def walk(value):
@@ -114,7 +122,7 @@ class NativePortalEvidence:
 _LEADING = {30: 8, 31: 8, 27: 8, 39: 8, 33: 5, 34: 4, 36: 4}
 
 
-def host_restrictions(stream):
+def host_restrictions(stream, *, references=False):
     """Offsets of command 34's int32 among the stream's leading commands: Context+0x1a8, the one process allowed to host this
     context. Updater::prepare_layer0 (0x18dec6a50) compares it with the hosting client's and draws nothing on a mismatch; zero skips
     the check. AppKit sets it to its own (guest) pid for macOS 26 glass content windows, menus and alerts (live Xcode 2026-12-07:
@@ -124,6 +132,10 @@ def host_restrictions(stream):
     flags = struct.unpack_from('<I', stream, lead)[0]
     if flags & 8: return []  # sanity words after each value: not read here
     sizes = {**_LEADING, 7: 8 if flags & 1 else 4}  # 7: the root layer's id (Decoder vm: an int64 when wide)
+    if references:
+        # Decoder op 1 carries a VM reference and int32, 3 a VM reference.
+        # Alert contexts can put several before their root/owner commands.
+        sizes.update({1: sizes[7] + 4, 3: sizes[7]})
     at = lead + 16; found = []
     while at < len(stream):
         op = stream[at]
@@ -131,6 +143,46 @@ def host_restrictions(stream):
         if op == 34: found.append(at + 1)
         at += 1 + sizes[op]
     return found
+
+
+def center_clipped_bezel(parts, mapping, anchors):
+    """Keep a SwiftUI bezel's content centered during slow guest animations.
+
+    The captured DVTBezelAlertContentView starts with its single anchor at
+    the window origin. A short-lived alert can disappear before SwiftUI
+    sends a centered frame. Only relocate that zero-sized container in the
+    presentation copy. The original title, icon and filters remain native.
+    """
+    kind,data,name=parts[0]
+    if kind!=2 or not mapping or not mapping.get('ordered'):return parts,None
+    key=(mapping.get('context'),mapping.get('window'))
+    w,h=mapping.get('width'),mapping.get('height')
+    if not w or w!=h or w>1024:return parts,None
+    marker=data.find(b'DVTBezelAlertContentView')
+    if marker>=0:
+        anchors.pop(key,None)
+        # Hosting layer bounds followed by one child and its 64-bit id.
+        pattern=struct.pack('<dd',w,h)+bytes.fromhex('00010100000001000000')
+        pos=data.rfind(pattern,max(0,marker-180),marker)
+        if pos<0 or b'NSHostingView' not in data[pos:marker]:return parts,None
+        ident=data[pos+len(pattern):pos+len(pattern)+8]
+        if len(ident)!=8 or not any(ident):return parts,None
+        anchors[key]=(ident,w)
+    if key not in anchors or anchors[key][1]!=w:return parts,None
+    ident=anchors[key][0]
+    # Require the observed container record and 6 doubles: position and
+    # zero bounds. Other layer types and encodings pass through verbatim.
+    at=data.find(ident)
+    if at<0:return parts,None
+    xy=at+57
+    if xy+48>len(data) or data[xy-20:xy-8]!=bytes.fromhex('ff000101119f0f0000600280'):
+        return parts,None
+    if data[xy-8:xy] not in (bytes.fromhex('4080010512000000'),bytes.fromhex('7080010112000000')):
+        return parts,None
+    x,y,left,top,width,height=struct.unpack_from('<6d',data,xy)
+    if any((left,top,width,height)) or x!=y or not 0<=x<w/2:return parts,None
+    adjusted=data[:xy]+struct.pack('<dd',w/2,h/2)+data[xy+16:]
+    return [(kind,adjusted,name),*parts[1:]],xy
 
 
 def clear_host_restrictions(parts):
@@ -142,3 +194,22 @@ def clear_host_restrictions(parts):
     patched = bytearray(data)
     for at in offsets: struct.pack_into('<I', patched, at, 0)
     return [(kind, bytes(patched), name)] + list(parts[1:]), offsets
+
+
+def relocate_reference_host(parts, source_pid, renderer_pid):
+    """Translate a verified self-host PID after reference commands in the presentation copy."""
+    if not (0 < source_pid <= 0x7fffffff and 0 < renderer_pid <= 0x7fffffff) or source_pid == renderer_pid:
+        return parts, []
+    kind, data, name = parts[0]
+    head = 4 if data[:4] == bytes(4) else 0
+    # Keep the old path for ordinary contexts. Never scan arbitrary object bodies.
+    if kind not in (1, 2) or len(data) <= head + 16 or data[head + 16] not in (1, 3):
+        return parts, []
+    offsets = [at for at in host_restrictions(data, references=True)
+               if at + 4 <= len(data) and struct.unpack_from('<I', data, at)[0] == source_pid]
+    if not offsets:
+        return parts, []
+    patched = bytearray(data)
+    for at in offsets:
+        struct.pack_into('<I', patched, at, renderer_pid)
+    return [(kind, bytes(patched), name), *parts[1:]], offsets

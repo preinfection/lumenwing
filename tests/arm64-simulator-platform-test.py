@@ -5,6 +5,21 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'wsl'))
 sys.path.insert(0,'/root/macrun-tools/arm64-deps')
 from arm64_cache_bridge import CacheBridge
 class Platforms(unittest.TestCase):
+ def test_launchservices_disk_header_keeps_simulator_platform_from_load_commands(self):
+  # LaunchServices parses an executable header read into a temporary buffer,
+  # then feeds it to dyld_get_image_versions. A zero platform leaves its
+  # LSExecutablePlatformKey unset and prevents matching WidgetKit's platform 7.
+  main=0x10000;disk=0x20000;block=0x30000;invoke=0xabc
+  def image(platform):
+   return struct.pack('<8I',0xfeedfacf,0x100000c,0,2,1,24,0,0)+struct.pack('<6I',0x32,24,platform,0x1b0000,0x1b0200,0)
+  memory={main:image(7),disk:image(7),block+16:struct.pack('<Q',invoke)}
+  def read(address,size):
+   for base,data in memory.items():
+    if base<=address and address+size<=base+len(data):return data[address-base:address-base+size]
+   raise AssertionError(f'unexpected read {address:#x}+{size}')
+  b=CacheBridge.__new__(CacheBridge);b.main_header=lambda:main;b.read=read;b.cache=SimpleNamespace(mappings=[])
+  self.assertEqual(b.dyld_api('_dyld_get_active_platform',0,0,0,{}),7)
+  self.assertEqual(b.dyld_api('_dyld_get_image_versions',disk,block,0,{}).calls[0].arguments,(block,7,0x1b0200,0x1b0000))
  def test_program_versions_are_one_launch_snapshot_and_other_images_stay_distinct(self):
   b=CacheBridge.__new__(CacheBridge);b.main_header=lambda:123;calls=[]
   def actual(h):calls.append(h);return (7,0x1b0000,0x1b0200) if h==123 else (2,0x1a0000,0x1a0000)

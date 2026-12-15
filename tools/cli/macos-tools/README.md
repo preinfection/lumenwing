@@ -17,3 +17,17 @@ scripts fetch them from Apple's own macOS 27.2 restore image (26B123, `Universal
 
 Avoid `ipsw extract --remote` for this: measured 2026-12-06, its memory grew as fast as it downloaded (1.4 GB per
 1.1 GB) and the low-memory guard killed it.
+
+## Local XCTest and LLDB shell tools
+
+From the repository root in WSL, stage the local login agent and executables
+from your mounted macOS 27.2 system volume in a new directory.
+
+```bash
+python3 tools/cli/macos-tools/stage_xcode_services.py /path/to/mount/root /root/macrun-tools/xcode-services-27.2
+```
+
+The Xcode live launcher with `-SystemServices` and the command-line runner for
+`xcodebuild` can then start the local test manager. The guest reads XCTest
+bundles from its own build directory. The companion shell tools are available
+to LLDB. Remote devices and remote automation are outside this setup.

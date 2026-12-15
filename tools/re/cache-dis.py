@@ -23,9 +23,25 @@ def image_at(address):
 def table(img):
     if id(img) not in tables:tables[id(img)]=arm64_progress.Table(img)
     return tables[id(img)]
+def stub(address):
+    """An objc_msgSend selector stub ('adrp x1; ldr x1,[x1,#off]; adrp x16; ldr x16; br x16', in the cache's stub islands): its selector."""
+    try:
+        words=struct.unpack('<2I',bytes(cache.read(address,8)))
+        if words[0]&0x9f00001f!=0x90000001:return None  # adrp x1
+        imm=((words[0]>>29)&3)|(((words[0]>>5)&0x7ffff)<<2)
+        if imm&(1<<20):imm-=1<<21
+        page=(address&~0xfff)+(imm<<12)
+        if words[1]&0xffc003ff==0x91000021:selector=page+((words[1]>>10)&0xfff)  # add x1,x1,#imm: the selector string itself
+        elif words[1]&0xffc003ff==0xf9400021:  # ldr x1,[x1,#imm]: a selector reference
+            selector=struct.unpack('<Q',bytes(cache.read(page+((words[1]>>10)&0xfff)*8,8)))[0]&0xfffffffff
+        else:return None
+        return bytes(cache.read(selector,128)).split(b'\0',1)[0].decode('latin1')
+    except Exception:return None
 def name(address):
     img=image_at(address)
-    if img is None:return '?'
+    if img is None:
+        selector=stub(address)
+        return f'objc_msgSend[{selector}]' if selector else '?'
     return f"{img.path.name}:{table(img).name(address) or hex(address)}"
 md=capstone.Cs(capstone.CS_ARCH_ARM64,capstone.CS_MODE_ARM);md.detail=False
 def dis(start,count):

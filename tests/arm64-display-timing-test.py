@@ -1,3 +1,4 @@
+import ctypes
 import json
 import os
 import struct
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'wsl'))
 import arm64_display_timing as timing
+from arm64_mach import HostRegion
 
 class TimingTests(unittest.TestCase):
     def setUp(self):
@@ -57,7 +59,7 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from('<Q',page,8)[0],16666667)
         self.assertEqual(timing.fixed_rate_page(None),bytes(144))
     def test_live_page_is_invalidated_when_hardware_source_stops(self):
-        region=SimpleNamespace(region=bytearray(144))
+        region=HostRegion(16384,False)
         server=SimpleNamespace(refresh_timing_memory=99)
         kernel=SimpleNamespace(launchd=SimpleNamespace(windowserver=server),
                                ports={99:dict(region=region,protection=1)},record=lambda item:None)
@@ -65,10 +67,10 @@ class TimingTests(unittest.TestCase):
         with patch.dict(os.environ,{'LUMENWING_HOST_VBLANK_PAGE':'1','LUMENWING_HOST_VBLANK_FILE':'observed.json'}):
             with patch.object(timing,'host_timing',return_value=observed):
                 timing.poll_refresh_page(kernel,force=True)
-                self.assertEqual(region.region[136],1)
+                self.assertEqual(ctypes.string_at(region.address+136,1),b'\x01')
             with patch.object(timing,'host_timing',return_value=None):
                 timing.poll_refresh_page(kernel,force=True)
-                self.assertEqual(bytes(region.region),bytes(144))
+                self.assertEqual(ctypes.string_at(region.address,144),bytes(144))
         self.assertEqual(kernel.ports[99]['protection'],1)
 
 if __name__=='__main__':unittest.main(verbosity=2)

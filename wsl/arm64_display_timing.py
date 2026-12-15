@@ -130,8 +130,8 @@ def poll_refresh_page(kernel,force=False):
     port=kernel.ports.get(name)
     region=port.get('region') if port else None
     if region is None:return
-    region.region[136:137]=b'\0'
-    region.region[:144]=fixed_rate_page(observed)
+    region.write(136,b'\0')
+    region.write(0,fixed_rate_page(observed))
     server.host_refresh_identity=identity
     kernel.record(dict(kind='display',action='observed-dxgi-refresh-page',valid=observed is not None,
                        fixed_rate_subset=True,observation=observed))

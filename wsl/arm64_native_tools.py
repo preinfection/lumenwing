@@ -25,7 +25,7 @@ Environment:
   LUMENWING_NATIVE_SWIFT=<dir>        native Swift toolchain root (default /root/macrun-tools/swift-6.4.2)
   LUMENWING_NATIVE_TOOLS_LOG=<file>   one JSON line per routed spawn (tool, seconds, exit code, fallback)
 """
-import ctypes,json,os,subprocess,time
+import ctypes,json,os,shlex,stat,subprocess,time
 
 TOOLCHAIN_SUFFIX='/Toolchains/XcodeDefault.xctoolchain/usr/bin/'
 # Apple executable name -> native executable name in the native toolchain's usr/bin.
@@ -40,9 +40,7 @@ def enabled():return os.environ.get('LUMENWING_NATIVE_TOOLS')=='1'
 # xcodebuild runs `clang-stat-cache <SDK> -o <DerivedData>/SDKStatCaches.noindex/<name>.sdkstatcache` (15 MB for the 27.2 macOS SDK):
 # 49 s emulated in a Hello build, every build with fresh DerivedData. Measured 2026-12-06: with the output already present the tool
 # itself only prints "Failed to create FS event stream. Considering the cache up-to-date." (no FSEvents here) and leaves it
-# byte-identical, after 16.6 s of start-up. So: an existing output -> exit 0 at once (the tool's own verdict); a missing one -> a stored
-# copy for this exact SDK (keyed by its path, mtime and SDKSettings) is copied in; none stored -> Apple's tool runs and its result is
-# stored when it exits 0 (after_child, in the parent).
+# byte-identical, after 16.6 s of start-up. Only reuse verified output for the same SDK metadata, path spelling and tool.
 def tool_cache_enabled():return os.environ.get('LUMENWING_TOOL_CACHE')=='1'
 
 def tool_cache_dir():
@@ -60,41 +58,56 @@ def stat_cache_job(kernel,request):
     if output is None or len(rest)!=1 or rest[0].startswith('-'):return None
     sdk=kernel.host_path(rest[0]);host_output=kernel.writable_host(output)
     if sdk is None or host_output is None or not os.path.isdir(sdk):return None
-    import hashlib
-    identity=[os.path.realpath(sdk),os.stat(sdk).st_mtime_ns]
-    for name in ('SDKSettings.json','SDKSettings.plist'):
-        try:info=os.stat(os.path.join(sdk,name));identity+=[name,info.st_size,info.st_mtime_ns]
-        except OSError:pass
-    key=hashlib.sha256(repr(identity).encode()).hexdigest()[:32]
-    return sdk,output,host_output,os.path.join(tool_cache_dir(),'sdkstatcache-'+key)
+    if not output.endswith('.sdkstatcache') or not os.path.isabs(rest[0]):return None
+    from arm64_sdk_cache import cache_file
+    try:store=cache_file(tool_cache_dir(),sdk,rest[0],request.host_path)
+    except (OSError,ValueError,OverflowError):return None
+    return rest[0],output,host_output,store
 
 def reuse_stat_cache(process,request):
     """In a forked spawn child: answer a clang-stat-cache run from what is already there; False when Apple's tool must run."""
+    started=time.monotonic()
     job=stat_cache_job(process.kernel,request)
     if job is None:return False
-    _,_,host_output,store=job
-    if not os.path.isfile(host_output):
-        if not os.path.isfile(store):return False
-        import shutil
-        os.makedirs(os.path.dirname(host_output),exist_ok=True)
-        shutil.copyfile(store,host_output+'.lumenwing-tmp');os.replace(host_output+'.lumenwing-tmp',host_output)
+    from arm64_sdk_cache import restore
+    try:
+        if not restore(job[2],job[3],job[0]):return False
+    except (OSError,ValueError):return False
     log=os.environ.get('LUMENWING_NATIVE_TOOLS_LOG')
     if log:
         try:
-            with open(log,'a') as stream:stream.write(json.dumps(dict(tool='clang-stat-cache',reused=True,output=job[1]))+'\n')
+            with open(log,'a') as stream:stream.write(json.dumps(dict(tool='clang-stat-cache',reused=True,output=job[1],seconds=time.monotonic()-started))+'\n')
         except OSError:pass
-    process.report_and_exit(0)
+    process.report_and_exit(0,result=dict(sdkStatCacheHit=True))
+
+def record_run(kernel,child,status):
+    """LUMENWING_TOOL_RUN_LOG=<file>: one JSON line per finished child, with its command line, exit code and, when it failed, the end of its
+    captured stderr. parentCwd is the launching task's folder; a spawn can give the child another one. Environments are never written.
+    Join to the process registry by pid for times."""
+    log=os.environ.get('LUMENWING_TOOL_RUN_LOG');request=child.get('request')
+    if not log or not request:return
+    try:
+        report=json.loads(child['data']) if child.get('data') else {}
+        row=dict(at=time.monotonic(),pid=(child.get('host_identity') or {}).get('pid'),path=child.get('path'),argv=list(request.argv),
+                 parentCwd=getattr(kernel,'working_directory',None),exitCode=status,stderr=(report.get('stderr') or '')[-2000:] if status else '')
+        fd=os.open(log,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
+        try:os.write(fd,(json.dumps(row,default=str)+'\n').encode())
+        finally:os.close(fd)
+    except (OSError,ValueError,TypeError,AttributeError):pass # a diagnostic never changes the run
 
 def after_child(kernel,child,status):
     """In the parent, when a child has been reaped: store a fresh SDK stat cache Apple's tool just wrote (exit status 0)."""
+    record_run(kernel,child,status)
+    # A verified restore produced no new cache to publish. Walking the SDK again
+    # here also risks publishing old bytes under a new identity if files changed.
+    if child.get('sdkStatCacheHit') is True:return
     if not tool_cache_enabled() or status!=0 or not child.get('request'):return
     try:
         job=stat_cache_job(kernel,child['request'])
-        if job is None or os.path.isfile(job[3]) or not os.path.isfile(job[2]):return
-        import shutil
-        os.makedirs(os.path.dirname(job[3]),exist_ok=True)
-        shutil.copyfile(job[2],job[3]+f'.{os.getpid()}');os.replace(job[3]+f'.{os.getpid()}',job[3])
-    except OSError:pass # a cache that cannot be written only means the next build scans again
+        if job is None or not os.path.isfile(job[2]):return
+        from arm64_sdk_cache import publish
+        if not os.path.isfile(job[3]+'.sha256'):publish(job[2],job[3],job[0])
+    except (OSError,ValueError):pass
 
 def native_for(host_path):
     """The native executable standing in for this Apple tool, or None."""
@@ -147,6 +160,42 @@ def arguments(host_path,argv):
         args+=['-resource-dir',host_path.split(TOOLCHAIN_SUFFIX)[0]+'/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift']
     return args
 
+EXPLICIT_MODULES=frozenset(('-explicit-swift-module-map-file','-explicit-interface-module-build','-disable-implicit-swift-modules','-emit-pcm','-fno-implicit-modules'))
+
+def explicit_modules(kernel,argv):
+    """Does this job build or load explicit modules? Those fit one compiler only (see the module docstring), and a mismatch is an ordinary
+    compile error, not an "unknown argument" that falls back. So every such job stays with Apple's compiler and the build stays whole.
+    A response file that cannot be read counts as one."""
+    def explicit(arg):
+        return arg.partition('=')[0] in EXPLICIT_MODULES or arg.startswith('-fmodule-file=')
+    for arg in argv[1:]:
+        if explicit(arg):return True
+        if arg.startswith('@'):
+            try:
+                # Leave ambiguous relative paths, streams and nested response
+                # files to the original driver. Never read a terminal here.
+                if not os.path.isabs(arg[1:]):return True
+                host=kernel.host_path(arg[1:])
+                if not host or not stat.S_ISREG(os.stat(host).st_mode):return True
+                with open(host, encoding='utf-8-sig') as stream:
+                    data=stream.read(1024*1024+1)
+                if len(data)>1024*1024:return True
+                words=shlex.split(data)
+            except (OSError,ValueError):return True
+            if any(explicit(word) or word.startswith('@') for word in words):return True
+    return False
+
+# Xcode's editor indexes a file through the Swift driver (swiftc, the same file as swift-frontend). The native executable is started as the
+# frontend, which has no such options: measured 2026-12-13, each of these jobs spent 0.19 s failing on them before Apple's compiler ran.
+# A compile that only writes index data (-index-store-path with -c) is not one of these and stays native.
+INDEX_JOB=frozenset(('-index-file','-index-file-path'))
+
+def apple_only_reason(kernel,argv):
+    """Why this job must go straight to Apple's compiler with its arguments untouched, or None."""
+    if explicit_modules(kernel,argv):return 'explicit modules'
+    if not INDEX_JOB.isdisjoint(argv[1:]):return 'index job'
+    return None
+
 def guest_view():
     """Make this (forked child) process's mount namespace show the guest's writable folders at their guest paths."""
     root=os.environ.get('LUMENWING_WRITABLE_ROOT')
@@ -186,6 +235,14 @@ def run(process,request):
     if not enabled():return False
     native=native_for(request.host_path)
     if native is None:return False
+    reason=apple_only_reason(process.kernel,request.argv)
+    if reason:
+        if os.environ.get('LUMENWING_NATIVE_TOOLS_LOG'):
+            try:
+                with open(os.environ['LUMENWING_NATIVE_TOOLS_LOG'],'a') as stream:
+                    stream.write(json.dumps(dict(tool=os.path.basename(request.host_path),skipped=reason,argv=list(request.argv[1:])))+'\n')
+            except OSError:pass
+        return False
     kernel=process.kernel;started=time.monotonic()
     targets,collected=stdio(kernel)
     cwd=getattr(process,'working_directory','') or kernel.working_directory or '/'

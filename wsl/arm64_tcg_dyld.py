@@ -44,6 +44,10 @@ def install(bridge):
     # require the full dyld implementation; keep their normal bridge hooks.
     kinds={'_dyld_version_token_get_platform':1,'_dyld_is_simulator_platform':2}
     comparisons={'_dyld_program_sdk_at_least':sdk,'_dyld_program_minos_at_least':minimum}
+    # This loader has no prebuilt Swift closure. Match swift_api's two
+    # return registers for on-disk requests only. Live table lookups still run.
+    pair = (not shared and os.environ.get('LUMENWING_DYLD_PAIR') == '1'
+            and hasattr(uclib, 'uc_macrun_dyld_pair') and uclib.uc_macrun_dyld_pair() == 1)
     selector_table=0
     if shared and cache is not None and os.environ.get('LUMENWING_NATIVE_SELECTOR')=='1' and getattr(bridge.machine.client,'native_selector',False) and getattr(bridge.machine.client,'native_dyld_metadata',False):
         selector_table=cache.objc_tables.get('selectors') or 0
@@ -67,6 +71,9 @@ def install(bridge):
         if bridge.CODE<=address<bridge.CODE+bridge.CODE_SIZE and not (selector or mutable_entry): continue
         if mutable_entry:value,auxiliary,kind=0,0,6
         elif selector: value,auxiliary,kind=selector_table,0,5
+        elif pair and name in ('__dyld_find_protocol_conformance_on_disk',
+                               '__dyld_find_foreign_type_protocol_conformance_on_disk'):
+            value,auxiliary,kind=2,0,7
         elif name in constants: value,auxiliary,kind=constants[name],0,0
         elif name in kinds: value,auxiliary,kind=0,0,kinds[name]
         elif name in comparisons and platform==1:

@@ -73,9 +73,17 @@ def call(kernel,args,pc,event):
             event.update(returnValue=error or value)
             kernel.wake(thread,error or value,bool(error));return
         thread.deadline=min(now+POLL_NS,deadline) if deadline is not None else now+POLL_NS
+    def sources():
+        found=[[],[]]
+        for kind in (0,1):
+            for fd in sets[kind]:
+                entry=kernel.files.get(fd) or {};handle=entry.get('handle')
+                if entry.get('socket') or isinstance(handle,HostPipeEnd):found[kind].append(handle)
+        return found
+    from arm64_ready_wait import Recheck
     kernel.active_event=event
     first=guest_time.monotonic_ns()+POLL_NS
-    kernel.block(pc,dict(on='select',nfds=nfds),min(first,deadline) if deadline is not None else first,poll)
+    kernel.block(pc,dict(on='select',nfds=nfds),min(first,deadline) if deadline is not None else first,Recheck(poll,sources))
 
 
 # ----- poll / poll_nocancel (230 / 417) ------------------------------------------------------------------------------
@@ -149,6 +157,16 @@ def poll_call(kernel,args,pc,event):
         if any(out) or deadline is not None and now>=deadline:
             value=finish(out);event.update(returnValue=value);kernel.wake(thread,value,False);return
         thread.deadline=min(now+POLL_NS,deadline) if deadline is not None else now+POLL_NS
+    def sources():
+        from arm64_mach import HostPipeEnd
+        readers=[];writers=[]
+        for fd,events in entries:
+            entry=(kernel.files.get(fd) if fd>=0 else None) or {};handle=entry.get('handle')
+            if not entry.get('socket') and not isinstance(handle,HostPipeEnd):continue
+            if events&EOF_READ_BITS:readers.append(handle)
+            if events&(WRITE_BITS|POLLOUT):writers.append(handle)
+        return readers,writers
+    from arm64_ready_wait import Recheck
     kernel.active_event=event
     first=guest_time.monotonic_ns()+POLL_NS
-    kernel.block(pc,dict(on='poll',nfds=nfds),min(first,deadline) if deadline is not None else first,wait)
+    kernel.block(pc,dict(on='poll',nfds=nfds),min(first,deadline) if deadline is not None else first,Recheck(wait,sources))

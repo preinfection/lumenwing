@@ -115,7 +115,7 @@ class BufferGroup:
 class RemoteLibrary(Recording):
     """ctypes-shaped library facade. No GPU work is executed in this process."""
     is_remote=True
-    def __init__(self,descriptor):
+    def __init__(self,descriptor,*,synchronous_waits=False):
         self.binary_queue=os.environ.get('LUMENWING_METAL_BINARY_QUEUE')=='1'
         self.binary_batches=0;self.binary_commands=0
         self.roundtrip_timings={}
@@ -144,7 +144,8 @@ class RemoteLibrary(Recording):
         self.defer_submits=os.environ.get('LUMENWING_METAL_REMOTE_DEFER_SUBMITS')=='1'
         # Opt-in: a wait on a committed command buffer is queued in stream order like a deferred commit; the server runs
         # it before every later row (readbacks, releases, presentation) and a failed wait is fatal at the next reply.
-        self.defer_waits=self.defer_submits and os.environ.get('LUMENWING_METAL_REMOTE_DEFER_WAITS')=='1'
+        self.synchronous_waits=synchronous_waits
+        self.defer_waits=not synchronous_waits and self.defer_submits and os.environ.get('LUMENWING_METAL_REMOTE_DEFER_WAITS')=='1'
         self.committed_commands=set();self.deferred_waits=0;self.deferred_completed=set()
         commands=os.environ.get('LUMENWING_METAL_REMOTE_COMMANDS')
         if commands:
@@ -303,7 +304,7 @@ class RemoteLibrary(Recording):
             self.write(row);self.handles[identity]=identity;self.kinds[identity]=RETURNS[name]
             return identity
         self.write(row)
-        if name=='command_buffer_wait_until_completed' and self.defer_waits and args[0] in self.committed_commands:
+        if name=='command_buffer_wait_until_completed' and self.defer_waits and not self.synchronous_waits and args[0] in self.committed_commands:
             row['deferred_wait']=True;self.deferred_waits+=1
             self.completed_commands.add(args[0]);self.deferred_completed.add(args[0])  # ordered: later rows run after this wait
             return True
