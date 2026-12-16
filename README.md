@@ -5,7 +5,7 @@
 <p align="center">Run ARM64 Xcode on Windows without booting macOS.</p>
 
 <p align="center">
-  <a href="https://github.com/preinfection/lumenwing/releases/tag/v0.0.1"><img alt="Prerelease v0.0.1" height="24" src="https://img.shields.io/badge/Prerelease-v0.0.1-2563eb?labelColor=1e293b"></a>&emsp;<a href="#requirements"><img alt="Windows 11 x64 + WSL 2" height="24" src="https://img.shields.io/badge/Windows-11%20x64%20%2B%20WSL%202-0284c7?labelColor=1e293b"></a>&emsp;<a href="#status"><img alt="Xcode 27.2 ARM64" height="24" src="https://img.shields.io/badge/Xcode-27.2%20ARM64-7c3aed?labelColor=1e293b"></a>
+  <a href="https://github.com/preinfection/lumenwing/releases/tag/v0.0.2"><img alt="Release v0.0.2" height="24" src="https://img.shields.io/badge/Release-v0.0.2-2563eb?labelColor=1e293b"></a>&emsp;<a href="#requirements"><img alt="Windows 11 x64 + WSL 2" height="24" src="https://img.shields.io/badge/Windows-11%20x64%20%2B%20WSL%202-0284c7?labelColor=1e293b"></a>&emsp;<a href="#status"><img alt="Xcode 27.2 ARM64" height="24" src="https://img.shields.io/badge/Xcode-27.2%20ARM64-7c3aed?labelColor=1e293b"></a>
 </p>
 
 > [!WARNING]
