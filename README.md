@@ -2,7 +2,13 @@
   <img src="assets/header.svg" alt="Lumenwing" width="300">
 </p>
 
-<p align="center">Real macOS ARM64 apps on Windows. The test app is Apple's own Xcode 27.2, drawn by Apple's own QuartzCore, in a native Windows window.</p>
+<p align="center">
+  <a href="docs/testing-status.md"><img src="assets/badges/status.svg" alt="Status Preview" width="129" height="40"></a><br>
+  <a href="#requirements"><img src="assets/badges/windows.svg" alt="Windows 11 x64 + WSL 2" width="188" height="40"></a><br>
+  <a href="#status"><img src="assets/badges/xcode.svg" alt="Xcode 27.2 ARM64" width="155" height="40"></a>
+</p>
+
+<p align="center">Run ARM64 Xcode on Windows without booting macOS.</p>
 
 > [!WARNING]
 > **Experimental preview. Testing is incomplete.** Use trusted projects and keep a backup. Guest sandbox rules are only partially enforced, and Xcode can pause for minutes or show blank dialogs.
@@ -24,7 +30,7 @@
 
 <img src="assets/lumenwing-setup.gif" align="right" width="260" alt="Real frames of Xcode 27.2 setting up in Lumenwing">
 
-Lumenwing runs unmodified macOS ARM64 binaries on an x86 Windows PC. There is no Mac, no virtual machine and no macOS kernel involved. Xcode's real executable and Apple's real frameworks run inside an ARM64 emulator in WSL, and a small Python kernel answers the Mach, BSD and XNU calls they make. When AppKit draws, the Core Animation commits are captured, rendered with Apple's own QuartzCore, translated from Metal to Vulkan, and shown in a normal Windows window. Mouse and keyboard input from that window goes back into the emulated app.
+Lumenwing runs unmodified macOS ARM64 binaries on an x86-64 Windows PC. WSL 2 runs Linux in a lightweight virtual machine. Lumenwing handles macOS system calls without booting a macOS kernel. Xcode's real executable and Apple's real frameworks run inside an ARM64 emulator in WSL, and a small Python kernel answers the Mach, BSD and XNU calls they make. When AppKit draws, the Core Animation commits are captured, rendered with Apple's own QuartzCore, translated from Metal to Vulkan, and shown in a normal Windows window. Mouse and keyboard input from that window goes back into the emulated app.
 
 The repository also holds Lumenwing's earlier app converter, which handles Mac apps built on cross-platform engines (Electron, Java, Python, LÖVE, Godot, NW.js) by swapping in the Windows build of the same engine. The Xcode work grew out of the question of what to do with native apps that have no engine to swap.
 
