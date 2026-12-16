@@ -2,13 +2,13 @@
   <img src="assets/header.svg" alt="Lumenwing" width="300">
 </p>
 
+<p align="center">Run ARM64 Xcode on Windows without booting macOS.</p>
+
 <p align="center">
   <a href="docs/testing-status.md"><img src="assets/badges/status.svg" alt="Status Preview" width="129" height="40"></a><br>
   <a href="#requirements"><img src="assets/badges/windows.svg" alt="Windows 11 x64 + WSL 2" width="188" height="40"></a><br>
   <a href="#status"><img src="assets/badges/xcode.svg" alt="Xcode 27.2 ARM64" width="155" height="40"></a>
 </p>
-
-<p align="center">Run ARM64 Xcode on Windows without booting macOS.</p>
 
 > [!WARNING]
 > **Experimental preview. Testing is incomplete.** Use trusted projects and keep a backup. Guest sandbox rules are only partially enforced, and Xcode can pause for minutes or show blank dialogs.
