@@ -2,7 +2,7 @@
 
 Opt-in via LUMENWING_TC_CACHE=1. Translated basic blocks produced by Unicorn's TCG
 are persisted per Mach-O / dyld_shared_cache UUID as memory-mapped .mctc files
-under C:\\Users\\ekfb2\\.macrun-tc\\ (/mnt/c/Users/ekfb2/.macrun-tc on WSL).
+under ~/.macrun-tc unless LUMENWING_TC_DIR is set.
 
 Cache key:   (binary UUID, binary offset, Unicorn version + CPU feature hash)
 Cache value: canonical x86-64 host code + SLEB128 PC-restore search table +
@@ -22,8 +22,6 @@ from pathlib import Path
 
 ENV_FLAG = 'LUMENWING_TC_CACHE'
 ENV_DIR = 'LUMENWING_TC_DIR'
-DEFAULT_WINDOWS_DIR = r'C:\Users\ekfb2\.macrun-tc'
-DEFAULT_WSL_DIR = '/mnt/c/Users/ekfb2/.macrun-tc'
 ISOLATED_UNICORN_LIB = '/var/tmp/macrun-unicorn-tc/lib'
 
 MAGIC = b'MCTC0001'
@@ -80,11 +78,6 @@ def default_cache_dir() -> Path:
     override = os.environ.get(ENV_DIR)
     if override:
         return Path(override)
-    if os.name == 'nt':
-        return Path(DEFAULT_WINDOWS_DIR)
-    wsl_parent = Path('/mnt/c/Users/ekfb2')
-    if wsl_parent.exists():
-        return Path(DEFAULT_WSL_DIR)
     return Path.home() / '.macrun-tc'
 
 

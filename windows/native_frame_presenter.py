@@ -15,7 +15,7 @@ class NativePresenter:
         if window_icon and (self.native.abi<8 or not self.native.set_icon_file(str(Path(window_icon).resolve()))):
             raise ValueError('Could not load the installed Xcode icon in the native viewer')
         self.frames=collections.OrderedDict();self.gate=threading.Lock();self.stop=threading.Event()
-        self.thread=None;self.started=False;self.clock_started=False;self.failure=None;self.identity=None;self.input_client=None
+        self.thread=None;self.started=False;self.clock_started=False;self.failure=None;self.identity=None;self.input_client=None;self.input_worker=None
         self.last_raw=0;self.last_receipt=0;self.sample_count=0;self.receipts=0;self.last_snapshot=None
         self.last_digest=None;self.content_sequence=0
         self.dark=dark;self.tiled=None
@@ -159,10 +159,14 @@ class NativePresenter:
                 while read_input():
                     if not self.input_descriptor:raise RuntimeError('Native input was not enabled')
                     with self.gate:metadata,_=self.frames[event.sequence]
-                    if self.input_client is None:
-                        config=json.loads(self.input_descriptor.read_text())
-                        if config.get('source_epoch')!=metadata['source_epoch']:raise ValueError('Input endpoint belongs to another source')
-                        self.input_client=InputClient(self.input_descriptor)
+                    if self.input_client is None and self.input_worker is None:
+                        if os.name=='nt' and os.environ.get('LUMENWING_INPUT_PIPE')=='1':
+                            from wsl_input import ViewerInput
+                            self.input_worker=ViewerInput(self.input_descriptor,metadata['source_epoch'],self.input_log)
+                        else:
+                            config=json.loads(self.input_descriptor.read_text())
+                            if config.get('source_epoch')!=metadata['source_epoch']:raise ValueError('Input endpoint belongs to another source')
+                            self.input_client=InputClient.from_config(config)
                     if self.tiled and not any(tile['window']==window.value for tile in metadata['window_tiles']):
                         continue  # An event queued while this native window was closing.
                     record=dict(window=window.value if self.tiled else metadata['window_id'],source_token=metadata['source_token'],source_epoch=metadata['source_epoch'],at=time.time())
@@ -172,6 +176,9 @@ class NativePresenter:
                     else:
                         record.update(event={1:'left-down',2:'left-up',3:'mouse-moved',4:'left-dragged'}[event.type],x=event.x,y=event.y)
                         if event.type==1:record['clicks']=event.clicks
+                    if self.input_worker is not None:
+                        self.input_worker.submit(record,event.sequence)
+                        continue
                     self.input_client.send(record)
                     if self.input_log:
                         with self.input_log.open('a') as stream:stream.write(json.dumps(dict(record,presentation_sequence=event.sequence,sent_ns=time.time_ns()))+'\n')
@@ -186,6 +193,7 @@ class NativePresenter:
             while self.last_receipt!=self.last_raw and self.failure is None and time.monotonic()<deadline:time.sleep(.004)
         self.stop.set()
         if self.thread:self.thread.join(2)
+        if self.input_worker:self.input_worker.close()
         if self.input_client:self.input_client.close()
         if self.gpu_enabled:self.close_gpu()
         self.native.close()

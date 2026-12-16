@@ -1,0 +1,111 @@
+{
+  "xcode": {
+    "version": "27.2",
+    "build": "27B51",
+    "url": "https://developer.apple.com/services-account/download?path=/Developer_Tools/Xcode_27.2/Xcode_27.2.xip",
+    "catalog": "https://developer.apple.com/download/all/",
+    "xarContentSha1": "5313027edde966008140c5c540a60cfeb07606de",
+    "appleSignatureVerified": false
+  },
+  "macOS": {
+    "BuildVersion": "26B123",
+    "FirmwareURL": "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
+    "ProductVersion": "27.2",
+    "members": [
+      {
+        "component": "022-22150-174.dmg.aea",
+        "bytes": 1308622848,
+        "sha384": "ea5c5bfe6206e509a3390a6b5b768b458061a737e36c119196c698cff55448d70259abdbc906adddc2f37e168d128dd3",
+        "dataOffset": 51,
+        "crc32": "94d60001"
+      },
+      {
+        "component": "141-12293-172.dmg.aea",
+        "bytes": 2415919104,
+        "sha256": "3d5c59ff061ea8c84d3876fbc011090cbe42508ed1ab7296f51c845acbde557a",
+        "dataOffset": 19161436464,
+        "crc32": "8629bc86"
+      },
+      {
+        "component": "141-12228-170.dmg.aea",
+        "bytes": 11274289152,
+        "dataOffset": 1929874981,
+        "crc32": "2b8ff23a"
+      }
+    ],
+    "notes": "Byte offsets point at uncompressed ZIP member data in this exact restore build. CRC-32 values come from the ZIP directory. SHA digests are from local receipts. No independent whole-file SHA recorded for the OS member.",
+    "archiveBytes": 25595669503,
+    "etag": "\"07f74ff625a3a6fb6bdb10bc3d52d2c5-3051\""
+  },
+  "iOSSimulator": {
+    "version": "27.2",
+    "build": "24B8117",
+    "catalogPOST": "https://gdmf.apple.com/v2/assets",
+    "rootCertificate": "https://www.apple.com/appleca/AppleIncRootCertificate.cer",
+    "image": "141-80522-035.dmg",
+    "notes": "Query at installation time. Omit temporary download tokens and keys."
+  },
+  "ipsw": {
+    "tag": "v3.1.741",
+    "url": "https://github.com/blacktop/ipsw/releases/download/v3.1.741/ipsw_3.1.741_linux_x86_64.tar.gz",
+    "sha256": "992a93c708861c14118ebd69c3493d2f5d0af08f57fb345839630ece3e227b20",
+    "publisherChecksumVerified": true
+  },
+  "apfs-fuse": {
+    "url": "https://github.com/sgan81/apfs-fuse",
+    "commit": "66b86bd525e8cb90f9012543be89b1f092b75cf3"
+  },
+  "dynarmic": {
+    "url": "https://github.com/azahar-emu/dynarmic.git",
+    "commit": "a46601580d5512d324104f985b5f0209dc980ddc",
+    "localChanges": "dynarmic.patch",
+    "submodules": [
+      "https://github.com/lioncash/biscuit.git",
+      "https://github.com/catchorg/Catch2.git",
+      "https://github.com/fmtlib/fmt.git",
+      "https://github.com/azahar-emu/mcl.git",
+      "https://github.com/merryhime/oaknut.git",
+      "https://github.com/Tessil/robin-map.git",
+      "https://github.com/herumi/xbyak.git",
+      "https://github.com/zyantific/zycore-c.git",
+      "https://github.com/zyantific/zydis.git"
+    ]
+  },
+  "windows": [
+    "https://learn.microsoft.com/en-us/windows/wsl/install",
+    "https://www.python.org/downloads/windows/",
+    "https://nodejs.org/en/download",
+    "https://github.com/preinfection/lumenwing"
+  ],
+  "python": [
+    "https://pypi.org/project/unicorn/2.1.4/"
+  ],
+  "projectReferences": [
+    "https://cython.org/",
+    "https://github.com/AFK-surf/xnulinux",
+    "https://github.com/Tessil/robin-map",
+    "https://github.com/azahar-emu/dynarmic",
+    "https://github.com/azahar-emu/mcl",
+    "https://github.com/benfred/py-spy",
+    "https://github.com/blacktop/ipsw",
+    "https://github.com/darlinghq/darling",
+    "https://github.com/fmtlib/fmt",
+    "https://github.com/herumi/xbyak",
+    "https://github.com/sgan81/apfs-fuse",
+    "https://github.com/steelbrain/metal2vulkan",
+    "https://github.com/unicorn-engine/unicorn",
+    "https://github.com/zyantific/zycore-c",
+    "https://github.com/zyantific/zydis",
+    "https://launchpad.net/~kisak/+archive/ubuntu/kisak-mesa",
+    "https://www.electronjs.org/",
+    "https://www.mesa3d.org/",
+    "https://www.qemu.org/"
+  ],
+  "launcherBuild": {
+    "registry": "https://github.com/rust-lang/crates.io-index",
+    "lockfile": "../app/Cargo.lock",
+    "toolchain": "https://rustup.rs/",
+    "nativeBuild": "../app/build.ps1",
+    "dependencies": "../app/Cargo.toml"
+  }
+}

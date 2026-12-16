@@ -1,0 +1,9 @@
+Geist and Geist Mono are licensed under the SIL Open Font License, Version 1.1
+(full text in OFL-Geist.txt; https://openfontlicense.org).
+
+Geist: Copyright 2024 The Geist Project Authors (github.com/vercel/geist-font).
+
+Geist-*.ttf are static 400/500/600 instances of Geist[wght].ttf from
+github.com/google/fonts (ofl/geist). GeistMono-Medium.ttf is converted from the
+latin subset that ships with preinfection desk. Family names are unified to
+"Geist" / "Geist Mono" so each weight loads as one family; no glyphs changed.

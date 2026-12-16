@@ -9,8 +9,7 @@ tools/live/launch-labelled-live.py -> capture-profiled-source.py (Xcode on the D
 -Dark requests dark appearance in the guest and on the native Windows title bars.
 By default each visible Xcode window gets its own native window. -Desktop keeps the single composite display;
 -FirstWindowOnly follows the original first window. -GpuPresent uses the single-window presentation path.
-Built Windows pieces (xnu_m2v_gpu_present.dll, macrun_native_viewer_gpu.dll, the shader cache) come from -BinDir, by default the
-folder where they were built in November. Runtime files go to ..\lumenwing-runs\live\<Name>, outside the repository.
+The Windows bridge and shader cache come from -BinDir (default build). Runtime files go to ..\lumenwing-runs\live\<Name>, outside the repository.
 #>
 param(
     [ValidatePattern('^[a-z0-9-]+$')][string]$Name=('xcode-'+(Get-Date -Format 'MMdd-HHmmss')),
@@ -31,6 +30,7 @@ param(
     [string]$CompiledKernelDirectory,  # a separately built, source-matched kernel snapshot (Windows or absolute Linux path)
     [string]$DecodedCacheRoot,  # immutable offline-decoded cache artifacts; never builds them during app startup
     [string]$CacheHeadersRoot,  # immutable copies of actual shared-cache headers, packed offline
+    [switch]$PackagedRuntime,
     [string]$BackendDirectory,  # explicit Unicorn-compatible backend, Windows or absolute Linux path
     [switch]$KeepSharedTranslations,
     [switch]$PrewarmKeptTranslations,  # also selects bounded private cache chunks
@@ -64,7 +64,8 @@ param(
     [string]$ZstdLibrary,  # optional native Windows Zstandard DLL for lossless large graphics replies
     [ValidateRange(5,600)][int]$Minutes=60,
     [ValidateRange(4,12)][int]$MemoryGB=8,  # aggregate WSL memory limit for this owned Xcode source, renderer and helpers
-    [string]$BinDir='C:\Users\ekfb2\Documents\Codex\2026-11-27\files-mentioned-by-the-user-xcode\work'
+    [string]$RunRoot,
+    [string]$BinDir=(Join-Path $PSScriptRoot '..\..\build')
 )
 $ErrorActionPreference='Stop'
 if($FilePanelService -and -not $SystemServices){
@@ -77,7 +78,8 @@ if($DensePrewarm){$PrewarmKeptTranslations=$true}
 if($FirstWindowOnly -and $Desktop){throw 'Choose either -FirstWindowOnly or -Desktop.'}
 $separateWindows=-not ($FirstWindowOnly -or $Desktop -or $GpuPresent)
 $repo=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$run=Join-Path (Split-Path -Parent $repo) "lumenwing-runs\live\$Name"
+if(-not $RunRoot){$RunRoot=Join-Path (Split-Path -Parent $repo) 'lumenwing-runs'}
+$run=Join-Path $RunRoot "live\$Name"
 if(Test-Path -LiteralPath $run){throw "Run folder exists: $run"}
 New-Item -ItemType Directory -Force $run | Out-Null
 $metalDll=if($GpuPresent){'xnu_m2v_gpu_present.dll'}else{'xnu_m2v_before_gpu_present.dll'}
@@ -170,10 +172,10 @@ $descriptor=Join-Path $run "$Name.json";$inputDescriptor=Join-Path $run "$Name-i
 $seconds=$Minutes*60
 
 # 1. The Windows side: Metal server + native window (GPU presentation), launched without a console.
-$rust='C:/Users/ekfb2/.rustup/toolchains/1.98.1-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin'
+$BinDir=(Resolve-Path -LiteralPath $BinDir).Path
 $serverArgs=@("$repo\windows\native_metal_server.py",'--library',(Join-Path $BinDir $metalDll),
     '--descriptor',$descriptor,'--cache',(Join-Path $BinDir 'native-metal-replay-windows-1\shader-cache'),'--host',$hostIp,
-    '--dll-directory',$rust,'--dll-directory',"$rust/self-contained")
+    '--dll-directory',$BinDir)
 if($GpuPresent){$serverArgs+='--gpu-presentation'}
 if($zstdWindows){$serverArgs+=@('--zstd-library',$zstdWindows)}
 if($Dark){$serverArgs+='--dark-window-chrome'}
@@ -193,10 +195,14 @@ if($separateWindows){
         $serverConfig.icon_source=$iconSource
     }
 }
-$serverConfig | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $launch
+$serverConfig | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $launch -Encoding UTF8
+if($PackagedRuntime){$env:LUMENWING_INPUT_PIPE='1'}
 $serverPid=[int](& python "$PSScriptRoot\launch-native-window-server.py" $launch)
 & wsl -d Ubuntu-24.04 -u root -- python3 "$repoL/tools/live/probe-native-endpoint.py" (ToLinux $descriptor)
-if($LASTEXITCODE){throw 'The native server could not be reached from WSL (see server.stderr.txt).'}
+if($LASTEXITCODE){
+    if($serverPid -gt 0){Stop-Process -Id $serverPid -ErrorAction SilentlyContinue}
+    throw 'The native server could not be reached from WSL (see server.stderr.txt).'
+}
 
 # 2. WSL: Xcode + renderer + input relay, on this checkout.
 $flags=@(
@@ -216,6 +222,7 @@ $flags=@(
     'LUMENWING_CYTHON_DIR=/root/macrun-tools/cython-kernel-new','LUMENWING_NATIVE_TRIE=1',
     'LUMENWING_INTERACTIVE=1',"LUMENWING_XCODE_SECONDS=$seconds","LUMENWING_RENDER_SECONDS=$seconds","LUMENWING_LIVE_RUN_DIR=$runL","LUMENWING_XCODE_MEMORY_GIB=$MemoryGB"
 )
+if($PackagedRuntime){$flags+='LUMENWING_PACKAGED_RUNTIME=1'}
 $wslArgs=@('-d','Ubuntu-24.04','-u','root','--','env')+$flags
 $wslArgs+=$(if($Dark){'LUMENWING_XCODE_APPEARANCE=Dark'}else{'LUMENWING_XCODE_APPEARANCE=Light'})
 if($BatchTaskLinks){$wslArgs+='LUMENWING_BATCH_TASK_LINK_POLL=1'}
@@ -309,5 +316,5 @@ $quoted=$wslArgs | ForEach-Object { if($_ -match '\s'){'"'+$_+'"'}else{$_} }
 $source=Start-Process wsl.exe -ArgumentList $quoted -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $run 'launch.stdout.txt') -RedirectStandardError (Join-Path $run 'launch.stderr.txt')
 @{server_pid=$serverPid;wsl_pid=$source.Id;run=$run;output="/root/macrun-prof/xcode-$Name";dark=$Dark.IsPresent;minutes=$Minutes;display=(-not $FirstWindowOnly);native_windows=$separateWindows;render_batch_size=$RenderBatchSize;swift_inline=$SwiftInline.IsPresent;boot_timing=$BootTiming.IsPresent;native_swift=$NativeSwift.IsPresent;batch_task_links=$BatchTaskLinks.IsPresent;cached_task_link_sweep=$CachedTaskLinkSweep.IsPresent;compiled_kernel_directory=$compiledKernelL;decoded_cache_root=$decodedCacheL;cache_headers_root=$cacheHeadersL;backend_directory=$backendL;keep_shared_translations=($KeepSharedTranslations -or $PrewarmKeptTranslations);prewarm_kept_translations=$PrewarmKeptTranslations.IsPresent;dense_prewarm=$DensePrewarm.IsPresent;private_cache_chunks=($PrivateCacheChunks -or $PrewarmKeptTranslations);native_quantum_library=$quantumL;zstd=$zstdReceipt} |
-    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'processes.json')
+    ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $run 'processes.json')
 "Started. Xcode's window appears in a few minutes (first launch is the slow part). Run folder: $run"

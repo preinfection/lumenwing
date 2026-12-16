@@ -37,11 +37,15 @@ python3 "$HERE/ios_runtime.py" unpack "$WORK/$decrypted" runtime.dmg
 rm -f "$WORK/$decrypted"
 
 echo "5/6 Copying iOS 27.2.simruntime into $ROOT"
-mkdir -p mnt; fusermount -u mnt 2>/dev/null || true
+unmount_tool=$(command -v fusermount3 || command -v fusermount) || {
+  echo "Install fuse3 before mounting the simulator image." >&2
+  exit 1
+}
+mkdir -p mnt; "$unmount_tool" -u mnt 2>/dev/null || true
 "$APFS_FUSE" -o ro runtime.dmg mnt
 target="$ROOT/Library/Developer/CoreSimulator/Profiles/Runtimes"; mkdir -p "$target"
 cp -a "mnt/root/Library/Developer/CoreSimulator/Profiles/Runtimes/"*.simruntime "$target/"
-fusermount -u mnt
+"$unmount_tool" -u mnt
 
 echo "6/6 Checking"
 grep -A1 ProductBuildVersion "$target/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/System/Library/CoreServices/SystemVersion.plist" | tail -1

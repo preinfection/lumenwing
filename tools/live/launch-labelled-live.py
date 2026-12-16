@@ -1,10 +1,23 @@
 import fcntl, json, os, signal, subprocess, sys, time
 from pathlib import Path
-from runtime_options import select_runtime
-old=Path('/mnt/c/Users/ekfb2/Documents/Codex/2026-11-26/c/work')
+from runtime_options import select_runtime as apply_options
+
+def select_runtime(environment):
+    selected = apply_options(environment)
+    if selected.get('LUMENWING_PACKAGED_RUNTIME') == '1':
+        selected['LUMENWING_DYNARMIC_FALLBACK']='/root/.local/share/lumenwing/native-27.2/fallback/libunicorn.so.2'
+        for key,value in selected.items():
+            if key.startswith('LUMENWING_') and value.startswith('/root/macrun-tools/unicorn-fast/'):
+                selected[key] = value.replace('/root/macrun-tools/', '/root/.local/share/lumenwing/native-27.2/', 1)
+        for key in ('LD_LIBRARY_PATH','VK_DRIVER_FILES'):
+            selected.pop(key,None)
+    return selected
+
+old=Path(os.environ.get('LUMENWING_LIVE_RUN_DIR') or Path(__file__).parent)
 work=Path(os.environ.get('LUMENWING_LIVE_RUN_DIR') or Path(__file__).parent)  # where the run receipt goes
 repo=Path(__file__).resolve().parents[2]  # this Lumenwing checkout (was the old macrun tree)
 prof=Path('/root/macrun-prof')
+prof.mkdir(mode=0o700, exist_ok=True)
 lock=(prof/'labelled-live-launch.lock').open('a')
 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 env=dict(os.environ,PYTHONPATH='/root/macrun-tools/arm64-deps',LIBUNICORN_PATH='/root/macrun-tools/unicorn-src/unicorn-2.1.4/build-cold-exit',
@@ -31,7 +44,7 @@ if env.get('LUMENWING_XCODE_MEMORY_GIB'):
     (group/'memory.max').write_text(str(memory_gib*(1<<30)))
     (group/'memory.swap.max').write_text(str(32*(1<<30)))
     (group/'cgroup.procs').write_text(str(os.getpid()))
-def interrupted(signum,frame):raise KeyboardInterrupt()
+def interrupted(signum,frame):raise SystemExit(0)
 signal.signal(signal.SIGTERM,interrupted)
 try:
     source_env=dict(env)
@@ -59,7 +72,7 @@ try:
     if env.get('LUMENWING_INPUT_STREAM_DESCRIPTOR'):
         relay=subprocess.Popen([sys.executable,'-u',str(repo/'wsl/arm64_input_stream.py'),
             '--source',str(source_path),'--descriptor',env['LUMENWING_INPUT_STREAM_DESCRIPTOR'],
-            '--host',env['LUMENWING_HOST_VBLANK_BIND'],'--startup-seconds','660'],env=env,start_new_session=True)
+            '--host','127.0.0.1' if env.get('LUMENWING_PACKAGED_RUNTIME')=='1' else env['LUMENWING_HOST_VBLANK_BIND'],'--startup-seconds','2400' if env.get('LUMENWING_PACKAGED_RUNTIME')=='1' else '660'],env=env,start_new_session=True)
         processes.append(relay)
     render_env=dict(env)
     if env.get('LUMENWING_TEST_RENDER_DYNARMIC')=='1':

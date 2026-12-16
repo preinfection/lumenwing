@@ -1,6 +1,10 @@
 # Lumenwing testing status
 
-December 15, 2026 | Xcode 27.2 | Windows 11 and WSL2
+December 16, 2026 | Xcode 27.2 | Windows 11 and WSL2
+
+## v0.0.1 launcher preview
+
+The demo used a configured PC, cached files and a simulated setup sequence. The Windows viewer was manually reconnected during the run. The packaged input relay now waits for replies on a separate thread and reopens on new input after a disconnect. This change has only been reviewed in code. Recheck delayed replies, lost connections, held keys, rapid clicks and viewer shutdown on a real guest. The earlier results below predate this change. The public launcher ZIP excludes the separate native runtime and Apple files.
 
 > [!WARNING]
 > **Testing is incomplete.** Run trusted projects in a disposable environment. The emulator runs as root inside WSL and does not enforce all macOS sandbox policies. Save a separate copy of your work before trying the editor or debugger.
@@ -15,7 +19,19 @@ December 15, 2026 | Xcode 27.2 | Windows 11 and WSL2
 
 These totals use the final run of each test file after setup and reruns. Most ran with the patched Unicorn library. The Dynarmic clock, endpoint, translation reuse and Swift return-register checks ran against a fresh build of this checkout. An older local Dynarmic build failed three endpoint checks. Rebuild the library before comparing results.
 
-The full emulator suite on both CPU backends, a clean installation on a second PC, the converter's end-to-end fixtures and a fresh interactive Xcode session are still outstanding. The sample results below came from earlier sessions on one laptop.
+The full emulator suite on both CPU backends, a clean installation on a second PC and the converter's end-to-end fixtures remain outstanding. The sample results below come from one laptop.
+
+### Windows launcher check on December 15
+
+The native launcher opened a fresh profile with a staged Hello project in Xcode 27.2 (27B51). This session reused the installed Apple files, preferences and caches. It used a 10 GiB guest limit and an 85-minute session. The first frame took about 12 minutes. Reopening the launcher reattached to the same guest. The old input helper timed out during startup and was restarted manually. Its startup wait has since been increased.
+
+Guest input events triggered Run and then Test. The Swift build took 365 seconds. A breakpoint stopped the program at line 2 with the input 19. Step Over showed 42, Step Out returned to the caller, and Continue finished the program with exit code 0. The launch report included warnings about runtime diagnostics. The test build took 519 seconds and the Test action took 641 seconds in total. The saved result bundle recorded one successful XCTest case, Checks.testAddition, with zero failures. This case checks integer addition only.
+
+The project session used a development copy of the fallback CPU library. A subsequent launch from a freshly extracted private ZIP used the packaged CPU libraries, an empty launcher profile and the default 8 GiB guest limit. Set Up built the two missing Python helpers. The first Xcode frame arrived in about ten minutes. Windows viewer clicks advanced through Components, external agent permissions and What's New to the welcome screen. The welcome icon was blank. The guest and viewer exited with code 0. Both sessions reused the installed Apple files and existing licence record.
+
+The installer subsequently staged the four Xcode support packages in a temporary directory. All 2,938 staged payload files and links checked against the installed roots matched. Extraction receipts and files outside those packages were excluded. A second staging attempt preserved the original files. This does not cover downloading or extracting the full XIP, macOS restore or simulator on another machine.
+
+Repeat the complete workflow from the extracted package on an independent PC, including manual keyboard and mouse input, editing, export and reopening. The performance and compatibility checks below remain open.
 
 ### Six skipped checks
 

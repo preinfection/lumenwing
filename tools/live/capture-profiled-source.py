@@ -194,6 +194,14 @@ if os.environ.get("LUMENWING_XCODE_PROJECT"):
         if not (home / name).is_symlink():
             (home / name).symlink_to("private/" + name)
     env["LUMENWING_WRITABLE_ROOT_SHARED"] = "1"
+    if env.get("LUMENWING_PACKAGED_RUNTIME") == "1":
+        # LLDB's normal packet deadline can expire before emulated debugserver
+        # finishes booting. Only configure this run's disposable guest home.
+        user_home = home / "private" / "var" / "root"
+        user_home.mkdir(parents=True, exist_ok=True)
+        for name in (".lldbinit-Xcode", ".lldbinit"):
+            with (user_home / name).open("x") as init:
+                init.write("settings set plugin.process.gdb-remote.packet-timeout 90\n")
     copy = home / "private" / "var" / "root" / "dev" / source.name
     shutil.copytree(source, copy, symlinks=True)
     prior_implicit = env.pop('LUMENWING_IMPLICIT_MODULE_SOURCE', None)

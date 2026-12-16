@@ -6,7 +6,14 @@ from arm64_surface_stream import local_stream_host,receive_exact
 
 class InputClient:
     def __init__(self,descriptor):
-        config=json.loads(Path(descriptor).read_text());token=bytes.fromhex(config['token'])
+        self._connect(json.loads(Path(descriptor).read_text()))
+    @classmethod
+    def from_config(cls,config):
+        client=cls.__new__(cls)
+        client._connect(config)
+        return client
+    def _connect(self,config):
+        token=bytes.fromhex(config['token'])
         if config.get('version')!=1 or len(token)!=32 or type(config['port']) is not int or not 1<=config['port']<=65535:raise ValueError('Invalid input endpoint')
         self.peer=socket.create_connection((local_stream_host(config['host']),config['port']),timeout=5)
         self.peer.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1);self.peer.sendall(token)

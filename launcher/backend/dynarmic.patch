@@ -1,0 +1,404 @@
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index b234cd2..51e61f7 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -217,6 +217,7 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
+         frontend/A64/translate/impl/impl.cpp
+         frontend/A64/translate/impl/impl.h
+         frontend/A64/translate/impl/load_store_exclusive.cpp
++        frontend/A64/translate/impl/macrun_lse.cpp
+         frontend/A64/translate/impl/load_store_load_literal.cpp
+         frontend/A64/translate/impl/load_store_multiple_structures.cpp
+         frontend/A64/translate/impl/load_store_no_allocate_pair.cpp
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+index 272b896..6a6dc23 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -206,7 +206,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
+     } else {
+         // Use page table
+         ASSERT(conf.page_table);
+-        const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
++        const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, true);
+         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+ 
+         ctx.deferred_emits.emplace_back([=, this, &ctx] {
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.h b/src/dynarmic/backend/x64/emit_x64_memory.h
+index c99980d..c6c341d 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.h
++++ b/src/dynarmic/backend/x64/emit_x64_memory.h
+@@ -69,10 +69,10 @@ void EmitDetectMisalignedVAddr(BlockOfCode& code, EmitContext& ctx, size_t bitsi
+ }
+ 
+ template<typename EmitContext>
+-Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr);
++Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool write = false);
+ 
+ template<>
+-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
++[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool write) {
+     const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
+     const Xbyak::Reg32 tmp = ctx.conf.absolute_offset_page_table ? page.cvt32() : ctx.reg_alloc.ScratchGpr().cvt32();
+ 
+@@ -99,7 +99,7 @@ template<>
+ }
+ 
+ template<>
+-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
++[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool write) {
+     const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
+     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
+ 
+@@ -115,7 +115,7 @@ template<>
+         if (valid_page_index_bits >= 32) {
+             if (code.HasHostFeature(HostFeature::BMI2)) {
+                 const Xbyak::Reg64 bit_count = ctx.reg_alloc.ScratchGpr();
+-                code.mov(bit_count, unused_top_bits);
++                code.mov(bit_count, ctx.conf.page_table_address_space_bits);  // macrun: bzhi keeps bits below this index
+                 code.bzhi(tmp, vaddr, bit_count);
+                 code.shr(tmp, int(page_bits));
+                 ctx.reg_alloc.Release(bit_count);
+@@ -140,6 +140,10 @@ template<>
+     if (ctx.conf.page_table_pointer_mask_bits == 0) {
+         code.test(page, page);
+     } else {
++        if (write) {  // macrun: bit 0 of an entry marks a read-only page; a store takes the callback path
++            code.test(page.cvt32(), 1);
++            code.jnz(abort, code.T_NEAR);
++        }
+         code.and_(page, ~u32(0) << ctx.conf.page_table_pointer_mask_bits);
+     }
+     code.jz(abort, code.T_NEAR);
+diff --git a/src/dynarmic/frontend/A64/decoder/a64.inc b/src/dynarmic/frontend/A64/decoder/a64.inc
+index 23f8b71..fb877e4 100644
+--- a/src/dynarmic/frontend/A64/decoder/a64.inc
++++ b/src/dynarmic/frontend/A64/decoder/a64.inc
+@@ -182,10 +182,10 @@ INST(STLLR,                  "STLLRB, STLLRH, STLLR",                     "zz001
+ INST(STLR,                   "STLRB, STLRH, STLR",                        "zz00100010011111111111nnnnnttttt")
+ INST(LDLAR,                  "LDLARB, LDLARH, LDLAR",                     "zz00100011011111011111nnnnnttttt")
+ INST(LDAR,                   "LDARB, LDARH, LDAR",                        "zz00100011011111111111nnnnnttttt")
+-//INST(CASP,                   "CASP, CASPA, CASPAL, CASPL",                "0z0010000L1sssssp11111nnnnnttttt") // ARMv8.1
+-//INST(CASB,                   "CASB, CASAB, CASALB, CASLB",                "000010001L1sssssp11111nnnnnttttt") // ARMv8.1
+-//INST(CASH,                   "CASH, CASAH, CASALH, CASLH",                "010010001L1sssssp11111nnnnnttttt") // ARMv8.1
+-//INST(CAS,                    "CAS, CASA, CASAL, CASL",                    "1z0010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CASP,                   "CASP, CASPA, CASPAL, CASPL",                "0z0010000L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CASB,                   "CASB, CASAB, CASALB, CASLB",                "000010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CASH,                   "CASH, CASAH, CASALH, CASLH",                "010010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CAS,                    "CAS, CASA, CASAL, CASL",                    "1z0010001L1sssssp11111nnnnnttttt") // ARMv8.1
+ 
+ // Loads and stores - Load register (literal)
+ INST(LDR_lit_gen,            "LDR (literal)",                             "0z011000iiiiiiiiiiiiiiiiiiittttt")
+@@ -239,36 +239,36 @@ INST(LDTR,                   "LDTR",                                      "zz111
+ INST(LDTRSW,                 "LDTRSW",                                    "10111000100iiiiiiiii10nnnnnttttt")
+ 
+ // Loads and stores - Atomic memory options
+-//INST(LDADDB,                 "LDADDB, LDADDAB, LDADDALB, LDADDLB",        "00111000AR1sssss000000nnnnnttttt")
+-//INST(LDCLRB,                 "LDCLRB, LDCLRAB, LDCLRALB, LDCLRLB",        "00111000AR1sssss000100nnnnnttttt")
+-//INST(LDEORB,                 "LDEORB, LDEORAB, LDEORALB, LDEORLB",        "00111000AR1sssss001000nnnnnttttt")
+-//INST(LDSETB,                 "LDSETB, LDSETAB, LDSETALB, LDSETLB",        "00111000AR1sssss001100nnnnnttttt")
+-//INST(LDSMAXB,                "LDSMAXB, LDSMAXAB, LDSMAXALB, LDSMAXLB",    "00111000AR1sssss010000nnnnnttttt")
+-//INST(LDSMINB,                "LDSMINB, LDSMINAB, LDSMINALB, LDSMINLB",    "00111000AR1sssss010100nnnnnttttt")
+-//INST(LDUMAXB,                "LDUMAXB, LDUMAXAB, LDUMAXALB, LDUMAXLB",    "00111000AR1sssss011000nnnnnttttt")
+-//INST(LDUMINB,                "LDUMINB, LDUMINAB, LDUMINALB, LDUMINLB",    "00111000AR1sssss011100nnnnnttttt")
+-//INST(SWPB,                   "SWPB, SWPAB, SWPALB, SWPLB",                "00111000AR1sssss100000nnnnnttttt")
+-//INST(LDAPRB,                 "LDAPRB",                                    "0011100010111111110000nnnnnttttt")
+-//INST(LDADDH,                 "LDADDH, LDADDAH, LDADDALH, LDADDLH",        "01111000AR1sssss000000nnnnnttttt")
+-//INST(LDCLRH,                 "LDCLRH, LDCLRAH, LDCLRALH, LDCLRLH",        "01111000AR1sssss000100nnnnnttttt")
+-//INST(LDEORH,                 "LDEORH, LDEORAH, LDEORALH, LDEORLH",        "01111000AR1sssss001000nnnnnttttt")
+-//INST(LDSETH,                 "LDSETH, LDSETAH, LDSETALH, LDSETLH",        "01111000AR1sssss001100nnnnnttttt")
+-//INST(LDSMAXH,                "LDSMAXH, LDSMAXAH, LDSMAXALH, LDSMAXLH",    "01111000AR1sssss010000nnnnnttttt")
+-//INST(LDSMINH,                "LDSMINH, LDSMINAH, LDSMINALH, LDSMINLH",    "01111000AR1sssss010100nnnnnttttt")
+-//INST(LDUMAXH,                "LDUMAXH, LDUMAXAH, LDUMAXALH, LDUMAXLH",    "01111000AR1sssss011000nnnnnttttt")
+-//INST(LDUMINH,                "LDUMINH, LDUMINAH, LDUMINALH, LDUMINLH",    "01111000AR1sssss011100nnnnnttttt")
+-//INST(SWPH,                   "SWPH, SWPAH, SWPALH, SWPLH",                "01111000AR1sssss100000nnnnnttttt")
+-//INST(LDAPRH,                 "LDAPRH",                                    "0111100010111111110000nnnnnttttt")
+-//INST(LDADD,                  "LDADD, LDADDA, LDADDAL, LDADDL",            "1-111000AR1sssss000000nnnnnttttt")
+-//INST(LDCLR,                  "LDCLR, LDCLRA, LDCLRAL, LDCLRL",            "1-111000AR1sssss000100nnnnnttttt")
+-//INST(LDEOR,                  "LDEOR, LDEORA, LDEORAL, LDEORL",            "1-111000AR1sssss001000nnnnnttttt")
+-//INST(LDSET,                  "LDSET, LDSETA, LDSETAL, LDSETL",            "1-111000AR1sssss001100nnnnnttttt")
+-//INST(LDSMAX,                 "LDSMAX, LDSMAXA, LDSMAXAL, LDSMAXL",        "1-111000AR1sssss010000nnnnnttttt")
+-//INST(LDSMIN,                 "LDSMIN, LDSMINA, LDSMINAL, LDSMINL",        "1-111000AR1sssss010100nnnnnttttt")
+-//INST(LDUMAX,                 "LDUMAX, LDUMAXA, LDUMAXAL, LDUMAXL",        "1-111000AR1sssss011000nnnnnttttt")
+-//INST(LDUMIN,                 "LDUMIN, LDUMINA, LDUMINAL, LDUMINL",        "1-111000AR1sssss011100nnnnnttttt")
+-//INST(SWP,                    "SWP, SWPA, SWPAL, SWPL",                    "1-111000AR1sssss100000nnnnnttttt")
+-//INST(LDAPR,                  "LDAPR",                                     "1-11100010111111110000nnnnnttttt")
++INST(LDADDB,                 "LDADDB, LDADDAB, LDADDALB, LDADDLB",        "00111000AR1sssss000000nnnnnttttt")
++INST(LDCLRB,                 "LDCLRB, LDCLRAB, LDCLRALB, LDCLRLB",        "00111000AR1sssss000100nnnnnttttt")
++INST(LDEORB,                 "LDEORB, LDEORAB, LDEORALB, LDEORLB",        "00111000AR1sssss001000nnnnnttttt")
++INST(LDSETB,                 "LDSETB, LDSETAB, LDSETALB, LDSETLB",        "00111000AR1sssss001100nnnnnttttt")
++INST(LDSMAXB,                "LDSMAXB, LDSMAXAB, LDSMAXALB, LDSMAXLB",    "00111000AR1sssss010000nnnnnttttt")
++INST(LDSMINB,                "LDSMINB, LDSMINAB, LDSMINALB, LDSMINLB",    "00111000AR1sssss010100nnnnnttttt")
++INST(LDUMAXB,                "LDUMAXB, LDUMAXAB, LDUMAXALB, LDUMAXLB",    "00111000AR1sssss011000nnnnnttttt")
++INST(LDUMINB,                "LDUMINB, LDUMINAB, LDUMINALB, LDUMINLB",    "00111000AR1sssss011100nnnnnttttt")
++INST(SWPB,                   "SWPB, SWPAB, SWPALB, SWPLB",                "00111000AR1sssss100000nnnnnttttt")
++INST(LDAPRB,                 "LDAPRB",                                    "0011100010111111110000nnnnnttttt")
++INST(LDADDH,                 "LDADDH, LDADDAH, LDADDALH, LDADDLH",        "01111000AR1sssss000000nnnnnttttt")
++INST(LDCLRH,                 "LDCLRH, LDCLRAH, LDCLRALH, LDCLRLH",        "01111000AR1sssss000100nnnnnttttt")
++INST(LDEORH,                 "LDEORH, LDEORAH, LDEORALH, LDEORLH",        "01111000AR1sssss001000nnnnnttttt")
++INST(LDSETH,                 "LDSETH, LDSETAH, LDSETALH, LDSETLH",        "01111000AR1sssss001100nnnnnttttt")
++INST(LDSMAXH,                "LDSMAXH, LDSMAXAH, LDSMAXALH, LDSMAXLH",    "01111000AR1sssss010000nnnnnttttt")
++INST(LDSMINH,                "LDSMINH, LDSMINAH, LDSMINALH, LDSMINLH",    "01111000AR1sssss010100nnnnnttttt")
++INST(LDUMAXH,                "LDUMAXH, LDUMAXAH, LDUMAXALH, LDUMAXLH",    "01111000AR1sssss011000nnnnnttttt")
++INST(LDUMINH,                "LDUMINH, LDUMINAH, LDUMINALH, LDUMINLH",    "01111000AR1sssss011100nnnnnttttt")
++INST(SWPH,                   "SWPH, SWPAH, SWPALH, SWPLH",                "01111000AR1sssss100000nnnnnttttt")
++INST(LDAPRH,                 "LDAPRH",                                    "0111100010111111110000nnnnnttttt")
++INST(LDADD,                  "LDADD, LDADDA, LDADDAL, LDADDL",            "1z111000AR1sssss000000nnnnnttttt")
++INST(LDCLR,                  "LDCLR, LDCLRA, LDCLRAL, LDCLRL",            "1z111000AR1sssss000100nnnnnttttt")
++INST(LDEOR,                  "LDEOR, LDEORA, LDEORAL, LDEORL",            "1z111000AR1sssss001000nnnnnttttt")
++INST(LDSET,                  "LDSET, LDSETA, LDSETAL, LDSETL",            "1z111000AR1sssss001100nnnnnttttt")
++INST(LDSMAX,                 "LDSMAX, LDSMAXA, LDSMAXAL, LDSMAXL",        "1z111000AR1sssss010000nnnnnttttt")
++INST(LDSMIN,                 "LDSMIN, LDSMINA, LDSMINAL, LDSMINL",        "1z111000AR1sssss010100nnnnnttttt")
++INST(LDUMAX,                 "LDUMAX, LDUMAXA, LDUMAXAL, LDUMAXL",        "1z111000AR1sssss011000nnnnnttttt")
++INST(LDUMIN,                 "LDUMIN, LDUMINA, LDUMINAL, LDUMINL",        "1z111000AR1sssss011100nnnnnttttt")
++INST(SWP,                    "SWP, SWPA, SWPAL, SWPL",                    "1z111000AR1sssss100000nnnnnttttt")
++INST(LDAPR,                  "LDAPR",                                     "1z11100010111111110000nnnnnttttt")
+ //INST(LD64B,                  "LD64B",                                     "1111100000111111110100nnnnnttttt") // v8.7
+ //INST(ST64B,                  "ST64B",                                     "1111100000111111100100nnnnnttttt") // v8.7
+ //INST(ST64BV,                 "ST64BV",                                    "11111000001sssss101100nnnnnttttt") // v8.7
+@@ -309,7 +309,7 @@ INST(ASRV,                   "ASRV",                                      "z0011
+ INST(RORV,                   "RORV",                                      "z0011010110mmmmm001011nnnnnddddd")
+ INST(CRC32,                  "CRC32B, CRC32H, CRC32W, CRC32X",            "z0011010110mmmmm0100zznnnnnddddd")
+ INST(CRC32C,                 "CRC32CB, CRC32CH, CRC32CW, CRC32CX",        "z0011010110mmmmm0101zznnnnnddddd")
+-//INST(PACGA,                  "PACGA",                                     "10011010110mmmmm001100nnnnnddddd")
++INST(PACGA,                  "PACGA",                                     "10011010110mmmmm001100nnnnnddddd")
+ //INST(SUBP,                   "SUBP",                                      "10011010110mmmmm000000nnnnnddddd") // ARMv8.5
+ //INST(IRG,                    "IRG",                                       "10011010110mmmmm000100nnnnnddddd") // ARMv8.5
+ //INST(GMI,                    "GMI",                                       "10011010110mmmmm000101nnnnnddddd") // ARMv8.5
+diff --git a/src/dynarmic/frontend/A64/translate/impl/floating_point_compare.cpp b/src/dynarmic/frontend/A64/translate/impl/floating_point_compare.cpp
+index c1835b8..c94c422 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/floating_point_compare.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/floating_point_compare.cpp
+@@ -9,9 +9,17 @@ namespace Dynarmic::A64 {
+ namespace {
+ bool FPCompare(TranslatorVisitor& v, Imm<2> type, Vec Vm, Vec Vn, bool exc_on_qnan, bool cmp_with_zero) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return v.UnallocatedEncoding();
+     }
++    if (*datasize == 16) {  // macrun: FEAT_FP16 compare, widened exactly to single precision
++        const auto rounding = FP::RoundingMode::ToNearest_TieEven;
++        const IR::U32 operand1 = v.ir.FPHalfToSingle(v.ir.LeastSignificantHalf(IR::U32{v.V_scalar(32, Vn)}), rounding);
++        const IR::U32 operand2 = cmp_with_zero ? v.ir.Imm32(0)
++                                               : v.ir.FPHalfToSingle(v.ir.LeastSignificantHalf(IR::U32{v.V_scalar(32, Vm)}), rounding);
++        v.ir.SetNZCV(v.ir.FPCompare(operand1, operand2, exc_on_qnan));
++        return true;
++    }
+ 
+     const IR::U32U64 operand1 = v.V_scalar(*datasize, Vn);
+     IR::U32U64 operand2;
+diff --git a/src/dynarmic/frontend/A64/translate/impl/impl.h b/src/dynarmic/frontend/A64/translate/impl/impl.h
+index 86bc534..14657ae 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/impl.h
++++ b/src/dynarmic/frontend/A64/translate/impl/impl.h
+@@ -313,16 +313,16 @@ struct TranslatorVisitor final {
+     bool LDUMINH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool SWPH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool LDAPRH(Reg Rn, Reg Rt);
+-    bool LDADD(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDCLR(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDEOR(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDSET(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDSMAX(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDSMIN(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDUMAX(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDUMIN(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool SWP(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDAPR(Reg Rn, Reg Rt);
++    bool LDADD(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDCLR(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDEOR(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDSET(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDSMAX(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDSMIN(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDUMAX(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDUMIN(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool SWP(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDAPR(bool sz, Reg Rn, Reg Rt);
+ 
+     // Loads and stores - Load/Store register (register offset)
+     bool STRx_reg(Imm<2> size, Imm<1> opc_1, Reg Rm, Imm<3> option, bool S, Reg Rn, Reg Rt);
+diff --git a/src/dynarmic/frontend/A64/translate/impl/macrun_lse.cpp b/src/dynarmic/frontend/A64/translate/impl/macrun_lse.cpp
+new file mode 100755
+index 0000000..1ba2579
+--- /dev/null
++++ b/src/dynarmic/frontend/A64/translate/impl/macrun_lse.cpp
+@@ -0,0 +1,178 @@
++/* macrun additions to Dynarmic's A64 frontend: ARMv8.1 LSE atomics (CAS*, CASP, LD<op>*, SWP*), ARMv8.3 LDAPR*, and PACGA.
++ *
++ * macrun runs one guest thread at a time on one host thread per process, so an atomic read-modify-write is emitted as a
++ * plain load, operation and store, as Unicorn/QEMU does when it is not running vCPUs in parallel. Acquire/release
++ * variants (A/R/L bits) need no extra ordering for the same reason.
++ *
++ * PACGA (a keyed MAC, objc4 uses it as a keyed hash) ends the block and reaches the embedder through CallSupervisor with
++ * an immediate above the 16-bit SVC range: 0x10000 | Rd << 10 | Rn << 5 | Rm. The embedder computes and writes Rd.
++ * SPDX-License-Identifier: 0BSD (as Dynarmic)
++ */
++#include "dynarmic/frontend/A64/translate/impl/impl.h"
++
++namespace Dynarmic::A64 {
++namespace {
++
++enum class AtomicOp { Add, Clr, Eor, Set, Smax, Smin, Umax, Umin, Swp };
++
++IR::U64 BaseAddress(TranslatorVisitor& v, Reg Rn) {
++    IR::U64 address;
++    if (Rn == Reg::SP) address = v.SP(64);
++    else address = v.X(64, Rn);
++    return address;
++}
++
++// Value of `bytes` width from a register, extended to the operation width (32 for 8/16/32-bit, 64 for 64-bit).
++IR::U32U64 Narrow(TranslatorVisitor& v, IR::U32U64 value, size_t bytes, bool sign) {
++    if (bytes == 8 || bytes == 4) return value;
++    const IR::U32 w = IR::U32{value};
++    if (bytes == 2) {
++        const IR::U16 h = v.ir.LeastSignificantHalf(w);
++        return sign ? v.ir.SignExtendHalfToWord(h) : v.ir.ZeroExtendHalfToWord(h);
++    }
++    const IR::U8 b = v.ir.LeastSignificantByte(w);
++    return sign ? v.ir.SignExtendByteToWord(b) : v.ir.ZeroExtendByteToWord(b);
++}
++
++// Loads `bytes` from memory as an operation-width value.
++IR::U32U64 LoadExtended(TranslatorVisitor& v, IR::U64 address, size_t bytes, bool sign) {
++    const IR::UAnyU128 raw = v.Mem(address, bytes, IR::AccType::ATOMIC);
++    switch (bytes) {
++    case 8: return IR::U64{IR::Value{raw}};
++    case 4: return IR::U32{IR::Value{raw}};
++    case 2: {
++        const IR::U16 h = IR::U16{IR::Value{raw}};
++        return sign ? v.ir.SignExtendHalfToWord(h) : v.ir.ZeroExtendHalfToWord(h);
++    }
++    default: {
++        const IR::U8 b = IR::U8{IR::Value{raw}};
++        return sign ? v.ir.SignExtendByteToWord(b) : v.ir.ZeroExtendByteToWord(b);
++    }
++    }
++}
++
++void StoreNarrow(TranslatorVisitor& v, IR::U64 address, size_t bytes, IR::U32U64 value) {
++    switch (bytes) {
++    case 8: v.Mem(address, 8, IR::AccType::ATOMIC, IR::U64{value}); return;
++    case 4: v.Mem(address, 4, IR::AccType::ATOMIC, IR::U32{value}); return;
++    case 2: v.Mem(address, 2, IR::AccType::ATOMIC, v.ir.LeastSignificantHalf(IR::U32{value})); return;
++    default: v.Mem(address, 1, IR::AccType::ATOMIC, v.ir.LeastSignificantByte(IR::U32{value})); return;
++    }
++}
++
++// Zero-extension of the low `bytes` of an operation-width value (what Rt/Rs receive).
++IR::U32U64 ZeroExtended(TranslatorVisitor& v, IR::U32U64 value, size_t bytes) {
++    if (bytes == 8 || bytes == 4) return value;
++    const IR::U32 w = IR::U32{value};
++    return bytes == 2 ? v.ir.ZeroExtendHalfToWord(v.ir.LeastSignificantHalf(w)) : v.ir.ZeroExtendByteToWord(v.ir.LeastSignificantByte(w));
++}
++
++bool Atomic(TranslatorVisitor& v, size_t bytes, AtomicOp op, Reg Rs, Reg Rn, Reg Rt) {
++    const size_t regsize = bytes == 8 ? 64 : 32;
++    const bool sign = op == AtomicOp::Smax || op == AtomicOp::Smin;
++    const IR::U64 address = BaseAddress(v, Rn);
++    const IR::U32U64 old = LoadExtended(v, address, bytes, sign);
++    const IR::U32U64 s = Narrow(v, v.X(regsize, Rs), bytes, sign);
++    IR::U32U64 result;
++    switch (op) {
++    case AtomicOp::Add: result = v.ir.Add(old, s); break;
++    case AtomicOp::Clr: result = v.ir.AndNot(old, s); break;
++    case AtomicOp::Eor: result = v.ir.Eor(old, s); break;
++    case AtomicOp::Set: result = v.ir.Or(old, s); break;
++    case AtomicOp::Smax: result = v.ir.MaxSigned(old, s); break;
++    case AtomicOp::Smin: result = v.ir.MinSigned(old, s); break;
++    case AtomicOp::Umax: result = v.ir.MaxUnsigned(old, s); break;
++    case AtomicOp::Umin: result = v.ir.MinUnsigned(old, s); break;
++    case AtomicOp::Swp: result = s; break;
++    }
++    StoreNarrow(v, address, bytes, result);
++    if (Rt != Reg::ZR) v.X(regsize, Rt, ZeroExtended(v, old, bytes));
++    return true;
++}
++
++// All ones when a != b, zero when equal (no flags touched).
++IR::U32U64 NotEqualMask(TranslatorVisitor& v, IR::U32U64 a, IR::U32U64 b, size_t regsize) {
++    const IR::U32U64 diff = v.ir.Eor(a, b);
++    const IR::U32U64 zero = regsize == 64 ? IR::U32U64{v.ir.Imm64(0)} : IR::U32U64{v.ir.Imm32(0)};
++    const IR::U32U64 any = v.ir.Or(diff, v.ir.Sub(zero, diff));
++    return v.ir.ArithmeticShiftRight(any, v.ir.Imm8(u8(regsize - 1)));
++}
++IR::U32U64 Select(TranslatorVisitor& v, IR::U32U64 ne_mask, IR::U32U64 if_equal, IR::U32U64 if_not_equal) {
++    return v.ir.Or(v.ir.AndNot(if_equal, ne_mask), v.ir.And(if_not_equal, ne_mask));
++}
++
++bool CompareAndSwap(TranslatorVisitor& v, size_t bytes, Reg Rs, Reg Rn, Reg Rt) {
++    const size_t regsize = bytes == 8 ? 64 : 32;
++    const IR::U64 address = BaseAddress(v, Rn);
++    const IR::U32U64 old = LoadExtended(v, address, bytes, false);
++    const IR::U32U64 expected = Narrow(v, v.X(regsize, Rs), bytes, false);
++    const IR::U32U64 desired = Narrow(v, v.X(regsize, Rt), bytes, false);
++    const IR::U32U64 ne = NotEqualMask(v, old, expected, regsize);
++    StoreNarrow(v, address, bytes, Select(v, ne, desired, old));
++    if (Rs != Reg::ZR) v.X(regsize, Rs, old);
++    return true;
++}
++
++Reg Next(Reg r) { return static_cast<Reg>(static_cast<size_t>(r) + 1); }
++
++}  // namespace
++
++#define MACRUN_ATOMIC_FAMILY(NAME, OP)                                                                               \
++    bool TranslatorVisitor::NAME##B(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return Atomic(*this, 1, AtomicOp::OP, Rs, Rn, Rt); } \
++    bool TranslatorVisitor::NAME##H(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return Atomic(*this, 2, AtomicOp::OP, Rs, Rn, Rt); } \
++    bool TranslatorVisitor::NAME(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return Atomic(*this, sz ? 8 : 4, AtomicOp::OP, Rs, Rn, Rt); }
++
++MACRUN_ATOMIC_FAMILY(LDADD, Add)
++MACRUN_ATOMIC_FAMILY(LDCLR, Clr)
++MACRUN_ATOMIC_FAMILY(LDEOR, Eor)
++MACRUN_ATOMIC_FAMILY(LDSET, Set)
++MACRUN_ATOMIC_FAMILY(LDSMAX, Smax)
++MACRUN_ATOMIC_FAMILY(LDSMIN, Smin)
++MACRUN_ATOMIC_FAMILY(LDUMAX, Umax)
++MACRUN_ATOMIC_FAMILY(LDUMIN, Umin)
++MACRUN_ATOMIC_FAMILY(SWP, Swp)
++#undef MACRUN_ATOMIC_FAMILY
++
++bool TranslatorVisitor::CASB(bool, Reg Rs, bool, Reg Rn, Reg Rt) { return CompareAndSwap(*this, 1, Rs, Rn, Rt); }
++bool TranslatorVisitor::CASH(bool, Reg Rs, bool, Reg Rn, Reg Rt) { return CompareAndSwap(*this, 2, Rs, Rn, Rt); }
++bool TranslatorVisitor::CAS(bool sz, bool, Reg Rs, bool, Reg Rn, Reg Rt) { return CompareAndSwap(*this, sz ? 8 : 4, Rs, Rn, Rt); }
++
++bool TranslatorVisitor::CASP(bool sz, bool, Reg Rs, bool, Reg Rn, Reg Rt) {
++    if ((static_cast<size_t>(Rs) & 1) || (static_cast<size_t>(Rt) & 1)) return UnallocatedEncoding();
++    const size_t bytes = sz ? 8 : 4, regsize = sz ? 64 : 32;
++    const IR::U64 address = BaseAddress(*this, Rn);
++    const IR::U64 second = ir.Add(address, ir.Imm64(bytes));
++    const IR::U32U64 old0 = LoadExtended(*this, address, bytes, false);
++    const IR::U32U64 old1 = LoadExtended(*this, second, bytes, false);
++    const IR::U32U64 ne = ir.Or(NotEqualMask(*this, old0, X(regsize, Rs), regsize), NotEqualMask(*this, old1, X(regsize, Next(Rs)), regsize));
++    StoreNarrow(*this, address, bytes, Select(*this, ne, X(regsize, Rt), old0));
++    StoreNarrow(*this, second, bytes, Select(*this, ne, X(regsize, Next(Rt)), old1));
++    if (Rs != Reg::ZR) X(regsize, Rs, old0);
++    if (Next(Rs) != Reg::ZR) X(regsize, Next(Rs), old1);
++    return true;
++}
++
++bool TranslatorVisitor::LDAPRB(Reg Rn, Reg Rt) {
++    const IR::U32U64 value = LoadExtended(*this, BaseAddress(*this, Rn), 1, false);
++    if (Rt != Reg::ZR) X(32, Rt, value);
++    return true;
++}
++bool TranslatorVisitor::LDAPRH(Reg Rn, Reg Rt) {
++    const IR::U32U64 value = LoadExtended(*this, BaseAddress(*this, Rn), 2, false);
++    if (Rt != Reg::ZR) X(32, Rt, value);
++    return true;
++}
++bool TranslatorVisitor::LDAPR(bool sz, Reg Rn, Reg Rt) {
++    const IR::U32U64 value = LoadExtended(*this, BaseAddress(*this, Rn), sz ? 8 : 4, false);
++    if (Rt != Reg::ZR) X(sz ? 64 : 32, Rt, value);
++    return true;
++}
++
++bool TranslatorVisitor::PACGA(Reg Rm, Reg Rn, Reg Rd) {
++    ir.SetPC(ir.Imm64(ir.current_location->PC() + 4));
++    ir.CallSupervisor(0x10000u | (static_cast<u32>(Rd) << 10) | (static_cast<u32>(Rn) << 5) | static_cast<u32>(Rm));
++    ir.SetTerm(IR::Term::CheckHalt{IR::Term::ReturnToDispatch{}});
++    return false;
++}
++
++}  // namespace Dynarmic::A64

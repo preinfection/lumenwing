@@ -1,0 +1,27 @@
+[package]
+name = "lumenwing-launcher"
+version = "0.1.0"
+edition = "2024"
+description = "Sets up, starts and manages Xcode 27.2 on Windows with Lumenwing."
+license-file = "../../LICENSE"
+publish = false
+
+[[bin]]
+name = "Lumenwing"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "1"
+serde_json = "1"
+futures = "0.3"
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Time"] }
+
+[profile.release]
+# Fast to build: no LTO; dependencies optimised, the launcher itself builds incrementally.
+lto = false
+codegen-units = 16
+incremental = true
+strip = true
