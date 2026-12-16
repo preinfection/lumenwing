@@ -7,8 +7,8 @@ cd "$(dirname "$0")/../.."
 source /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID == 24.04 ]] || { echo 'Expected Ubuntu 24.04.' >&2; exit 1; }
 apt-get update
-apt-get install -y build-essential python3-dev python3-pip clang-15 lld-15 g++-mingw-w64-x86-64-posix \
-  curl openssl ca-certificates poppler-utils iproute2 libzstd1 git ninja-build cmake \
+apt-get install -y build-essential python3-dev python3-pip python3-numpy python3-pil clang-15 lld-15 g++-mingw-w64-x86-64-posix \
+  curl openssl ca-certificates xz-utils pkg-config liblzma-dev libicu-dev libxml2-dev libcurl4-openssl-dev poppler-utils iproute2 libzstd1 git ninja-build cmake \
   libfuse3-dev fuse3 libbz2-dev libattr1-dev zlib1g-dev libssl-dev
 tools=/root/macrun-tools
 mkdir -p "$tools" /root/macrun-prof
@@ -45,5 +45,5 @@ if [[ ! -x "$tools/apfs-fuse/build/apfs-fuse" ]]; then
   cmake -S "$tools/apfs-fuse" -B "$tools/apfs-fuse/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
   cmake --build "$tools/apfs-fuse/build" --target apfs-fuse -j2
 fi
-echo 'Ready for the native bundle and user-supplied Apple inputs.'
+echo 'Ready for the included native runtime and your Xcode archive.'
 

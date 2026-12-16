@@ -15,7 +15,7 @@ import tempfile
 from runtime import ROOT, APP, TOOLS, FIRST, OS, CACHE, plist, cache_files
 
 HERE = Path(__file__).resolve().parent
-NATIVE_HOME = Path('/root/.local/share/lumenwing/native-27.2')
+NATIVE_HOME = Path('/root/.local/share/lumenwing/native-27.2-v002')
 PKGS = {
     'CoreTypes': 'd3cef3a03f63910ee76351bf8499aec2a39f64a2',
     'MobileDevice': 'c79950ca1b58b92e25e4839052704f2a38911614',
@@ -77,7 +77,7 @@ def stage_native(bundle, dest=NATIVE_HOME):
         staging.rename(dest)
     return dest
 
-def stage_kernel(bundle, dest=NATIVE_HOME.parent/'kernel-27.2'):
+def stage_kernel(bundle, dest=NATIVE_HOME.parent/'kernel-27.2-v002'):
     # Optional Python 3.12 accelerator. The original sources remain the fallback.
     if not (bundle/'kernel').exists():
         return

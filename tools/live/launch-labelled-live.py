@@ -5,10 +5,10 @@ from runtime_options import select_runtime as apply_options
 def select_runtime(environment):
     selected = apply_options(environment)
     if selected.get('LUMENWING_PACKAGED_RUNTIME') == '1':
-        selected['LUMENWING_DYNARMIC_FALLBACK']='/root/.local/share/lumenwing/native-27.2/fallback/libunicorn.so.2'
+        selected['LUMENWING_DYNARMIC_FALLBACK']='/root/.local/share/lumenwing/native-27.2-v002/fallback/libunicorn.so.2'
         for key,value in selected.items():
             if key.startswith('LUMENWING_') and value.startswith('/root/macrun-tools/unicorn-fast/'):
-                selected[key] = value.replace('/root/macrun-tools/', '/root/.local/share/lumenwing/native-27.2/', 1)
+                selected[key] = value.replace('/root/macrun-tools/', '/root/.local/share/lumenwing/native-27.2-v002/', 1)
         for key in ('LD_LIBRARY_PATH','VK_DRIVER_FILES'):
             selected.pop(key,None)
     return selected

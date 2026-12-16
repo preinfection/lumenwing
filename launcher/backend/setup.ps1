@@ -47,7 +47,7 @@ if($needMacOS -and $Ipsw){
 }
 $needSimulator=$InstallSimulatorRuntime -and $initial.system -contains 'iOS 27.2 simulator (24B8117)'
 $required=0
-if(!$initial.build){$required+=12GB}
+if(!$initial.build){$required+=20GB}
 if($initial.packagesMissing){$required+=1GB}
 if($needMacOS){$required+=40GB}
 if($needSimulator){$required+=40GB}

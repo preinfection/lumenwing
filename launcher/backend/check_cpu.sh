@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
-export LIBUNICORN_PATH=/root/.local/share/lumenwing/native-27.2/dynarmic-unicorn
-export LUMENWING_DYNARMIC_FALLBACK=/root/.local/share/lumenwing/native-27.2/fallback/libunicorn.so.2
+export LIBUNICORN_PATH=/root/.local/share/lumenwing/native-27.2-v002/dynarmic-unicorn
+export LUMENWING_DYNARMIC_FALLBACK=/root/.local/share/lumenwing/native-27.2-v002/fallback/libunicorn.so.2
 export PYTHONPATH=/root/macrun-tools/arm64-deps
 python3 -B - <<'PY'
 import os

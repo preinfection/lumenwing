@@ -89,7 +89,7 @@ const xipMinimum=12*2**30;
 export function setupPlan(h,{hasBundle,missingBridge,presenter,accepted,xip,storage}){
   const plan={};
   const pending=(id,note,status='pending')=>{plan[id]={status,note,error:null,progress:0}};
-  if(hasBundle&&helperOnly(h))pending('wsl','Build local helpers');
+  if(hasBundle&&!h.depsMissing&&helperOnly(h))pending('wsl','Build local helpers');
   if(hasBundle&&!h.bundle&&!h.depsMissing&&h.emulator.length)pending('emulator','Included in launcher');
   if(hasBundle&&((missingBridge&&presenter?.startsWith('Install the Lumenwing Windows bridge'))||
       (!h.bundle&&h.presenter.length&&presenter===h.presenter[0])))pending('presenter','Included in launcher');
@@ -169,12 +169,16 @@ export async function create({profile=process.env.LUMENWING_PROFILE||path.join(p
   const data=await read(cfg).catch(e=>{if(e.code!=='ENOENT')throw e;return {}});
   const local=await read(path.join(process.env.LOCALAPPDATA,'Lumenwing','runtime.json')).catch(e=>{if(e.code!=='ENOENT')throw e;return {}});
   const packaged=path.join(root,'runtime');
-  const installed=path.join(process.env.LOCALAPPDATA,'Lumenwing','native-27.2');
+  const installed=path.join(process.env.LOCALAPPDATA,'Lumenwing','native-27.2-v002');
+  // A saved profile may still point to the previous default DLL directory.
+  if(data.settings?.paths?.bin===path.join(process.env.LOCALAPPDATA,'Lumenwing','native-27.2')){
+    delete data.settings.paths.bin;
+  }
   const hasBundle=await exists(path.join(packaged,'windows',bridge));
   const defaults={appearance:'light',windows:'separate',cpu:'dynarmic',memoryGB:8,minutes:60,services:true,filePanels:false,
     prestart:true,reuseCaches:true,gpuPresent:false,keepRuns:10,paths:{xcode:wslroot+'macrun-apps\\Xcode27_2',system:wslroot+'macrun-tools\\os-files-27.2',
     runs:path.resolve(root,'../lumenwing-runs'),bin:process.env.LUMENWING_BIN||(hasBundle||await exists(path.join(installed,bridge))?installed:null)||local.bin||path.join(root,'build')}};
-  const S={demo:false,version:{lumenwing:'0.0.1',xcode:'27.2',build:null},host:{cpu:os.cpus()[0]?.model,threads:os.cpus().length,memory:os.totalmem(),gpu:null,wsl:null},
+  const S={demo:false,version:{lumenwing:'0.0.2',xcode:'27.2',build:null},host:{cpu:os.cpus()[0]?.model,threads:os.cpus().length,memory:os.totalmem(),gpu:null,wsl:null},
     ready:false,setup:{running:false,xip:data.xip||null,steps:['wsl','emulator','presenter','xcode','system','license'].map(id=>({id,status:'missing',progress:0,done:0,total:0,error:null}))},
     license:{accepted:false},xcode:data.active||stopped(),projects:data.projects||[],runs:data.runs||[],settings:settings(defaults,data.settings||{}),
     storage:{drive:'C:',xcode:0,system:0,runs:0,derived:0,free:0}};
@@ -206,7 +210,9 @@ export async function create({profile=process.env.LUMENWING_PROFILE||path.join(p
     let problem=null;
     try{hardware=await runtime(['probe']);S.host.wsl='Ubuntu 24.04';}
     catch(e){hardware=null;problem='Check Ubuntu-24.04 in WSL 2. '+cleanError(e)}
-    step('wsl',problem||hardware.wsl.join(', '));
+    const prerequisite=hardware?.wsl?.length||hardware?.depsMissing;
+    step('wsl',problem||(prerequisite&&(!helperOnly(hardware)||hardware.depsMissing)?
+      'Run Install.ps1 from the extracted ZIP. Missing '+(hardware.wsl.join(', ')||'Python CPU bindings'):hardware.wsl.join(', ')));
     if(!hardware){for(const id of ['emulator','presenter','xcode','system','license'])step(id,'Waiting for Ubuntu-24.04.',true);S.ready=false;S.license.accepted=false;return}
     S.version.build=hardware.build;
     let presenter=hardware.presenter[0];
@@ -214,12 +220,12 @@ export async function create({profile=process.env.LUMENWING_PROFILE||path.join(p
     const dll=path.join(bin,bridge);
     const missingBridge=!await exists(dll);
     if(missingBridge)presenter=hasBundle?'Install the Lumenwing Windows bridge in '+bin:
-      'This launcher needs the separate native runtime. See launcher/backend/SETUP.md. Missing Windows bridge in '+bin;
-    else if(await digest(dll)!==expected)presenter='The Windows bridge differs from the tested build.';
+      'Extract the entire Windows ZIP and run Install.ps1. Missing Windows bridge in '+bin;
+    else if(await digest(dll)!==expected)presenter='The Windows bridge differs from the v0.0.2 package.';
     else if(S.settings.windows!=='separate'){
       const viewer='macrun_native_viewer_direct.dll';
       if(!await exists(path.join(bin,viewer))||await digest(path.join(bin,viewer))!==manifest['windows/'+viewer])
-        presenter='Single-window viewer DLL is missing or differs from the tested build.';
+        presenter='Single-window viewer DLL is missing or differs from the v0.0.2 package.';
     }
     try{await win('python',['-c','import sys;sys.exit(sys.version_info<(3,11))'])}
     catch{presenter='Install Python 3.11 or later for Windows and add it to PATH.'}
@@ -227,7 +233,8 @@ export async function create({profile=process.env.LUMENWING_PROFILE||path.join(p
     step('xcode',hardware.xcode[0]);
     if(hardware.xcode.length&&!hardware.xcodeMissing)
       step('xcode','The existing Xcode installation is incomplete or the wrong version. Expected Xcode 27.2 (27B51). '+hardware.xcode[0]);
-    step('system',hardware.system[0]);
+    step('system',hardware.system.includes('iOS 27.2 simulator (24B8117)')&&!hardware.macOSMissing&&!hardware.packagesMissing?
+      'Run Install.ps1 to install the iOS runtime required by Xcode services.':hardware.system[0]);
     for(const [id,total] of [['xcode',10348922356],['system',29604000000]]){
       const st=S.setup.steps.find(x=>x.id===id);
       st.total=total;st.done=st.status==='done'?total:0;
@@ -300,7 +307,7 @@ export async function create({profile=process.env.LUMENWING_PROFILE||path.join(p
       if(hardware?.active?.length){
         emit('toast',{kind:'error',text:'Close the running guest before setup.'});return;
       }
-      if(hasBundle&&hardware&&helperOnly(hardware)){
+      if(hasBundle&&hardware&&!hardware.depsMissing&&helperOnly(hardware)){
         stage='wsl';
         const st=S.setup.steps[0];
         st.status='running';st.note=null;st.error=null;send();
@@ -309,7 +316,7 @@ export async function create({profile=process.env.LUMENWING_PROFILE||path.join(p
         if(cancelSetup||closed)return;
       }
       if(!hardware||S.setup.steps[0].status!=='done'){
-        emit('toast',{kind:'error',text:'Complete Ubuntu and the prerequisites in launcher/backend/SETUP.md, then retry.'});
+        emit('toast',{kind:'error',text:'Run Install.ps1 from the extracted ZIP first. See START-HERE.txt.'});
         return;
       }
       if(hasBundle&&(!hardware.bundle||hardware.emulator.length||hardware.presenter.length||!await exists(path.join(installed,bridge)))){
@@ -321,7 +328,7 @@ export async function create({profile=process.env.LUMENWING_PROFILE||path.join(p
         if(cancelSetup||closed)return;
         if(!hardware||hardware.emulator.length||hardware.presenter.length||S.setup.steps.find(s=>s.id==='presenter').status!=='done')return;
       }
-      if(!hasBundle&&S.setup.steps.some(s=>['presenter','emulator'].includes(s.id)&&s.status!=='done')){
+      if(S.setup.steps.some(s=>['presenter','emulator'].includes(s.id)&&s.status!=='done')){
         emit('toast',{kind:'error',text:'Resolve the native runtime checks before importing Apple files. See launcher/backend/SETUP.md.'});
         return;
       }

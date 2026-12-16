@@ -14,7 +14,7 @@ function Test-LumenwingFiles([string]$folder,[string]$prefix) {
     }
 }
 Test-LumenwingFiles $source ''
-$target = Join-Path $env:LOCALAPPDATA 'Lumenwing\native-27.2'
+$target = Join-Path $env:LOCALAPPDATA 'Lumenwing\native-27.2-v002'
 if(Test-Path -LiteralPath $target){Test-LumenwingFiles $target 'windows/'}
 $wsl = @('-d','Ubuntu-24.04','-u','root','--exec')
 $script = (& wsl.exe @wsl wslpath -u "$PSScriptRoot/backend/provision.py".Replace('\','/')).Trim()

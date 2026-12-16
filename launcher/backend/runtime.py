@@ -10,7 +10,7 @@ CACHE = TOOLS/'runtime-assets/dyld-cache'
 OS = TOOLS/'os-files-27.2'
 FIRST = TOOLS/'first-launch-27.2'
 NOTIFY = FIRST/'Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/usr/sbin/notifyd'
-BUNDLE = Path('/root/.local/share/lumenwing/native-27.2')
+BUNDLE = Path('/root/.local/share/lumenwing/native-27.2-v002')
 NATIVE_ROOT = BUNDLE if BUNDLE.is_dir() else TOOLS
 BRIDGE = NATIVE_ROOT/'metal/cross-plugin'
 if NATIVE_ROOT == TOOLS and not (BRIDGE/'functions.json').is_file():
@@ -64,7 +64,7 @@ def probe():
     config=Path('/root/.config/lumenwing/runtime.json')
     local=json.loads(config.read_text()) if config.is_file() else {}
     cpu=BUNDLE/'dynarmic-unicorn' if BUNDLE.is_dir() else Path(local.get('cpu',TOOLS/'dynarmic-unicorn'))
-    packaged_kernel=BUNDLE.parent/'kernel-27.2'
+    packaged_kernel=BUNDLE.parent/'kernel-27.2-v002'
     compiled=local.get('kernel')
     if packaged_kernel.is_dir():
         hashes=json.loads((Path(__file__).parent/'kernel-27.2.json').read_text())

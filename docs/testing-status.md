@@ -2,9 +2,13 @@
 
 December 16, 2026 | Xcode 27.2 | Windows 11 and WSL2
 
+## v0.0.2 runtime release
+
+The Windows ZIP now contains the native runtime. The Windows graphics bridge, guest Metal libraries and CPU components were rebuilt. Their interfaces were compared with the demo. This release still needs a clean install on another Windows PC, a first launch with cold caches and a repeat of the build, debugger, signing and Simulator checks. The results below come from earlier builds.
+
 ## v0.0.1 launcher preview
 
-The demo used a configured PC, cached files and a simulated setup sequence. The Windows viewer was manually reconnected during the run. The packaged input relay now waits for replies on a separate thread and reopens on new input after a disconnect. This change has only been reviewed in code. Recheck delayed replies, lost connections, held keys, rapid clicks and viewer shutdown on a real guest. The earlier results below predate this change. The public launcher ZIP excludes the separate native runtime and Apple files.
+The demo used a configured PC, cached files and a simulated setup sequence. The Windows viewer was manually reconnected during the run. The packaged input relay now waits for replies on a separate thread and reopens on new input after a disconnect. This change has only been reviewed in code. Recheck delayed replies, lost connections, held keys, rapid clicks and viewer shutdown on a real guest. The earlier results below predate this change. The v0.0.1 launcher ZIP excludes the separate native runtime and Apple files.
 
 > [!WARNING]
 > **Testing is incomplete.** Run trusted projects in a disposable environment. The emulator runs as root inside WSL and does not enforce all macOS sandbox policies. Save a separate copy of your work before trying the editor or debugger.

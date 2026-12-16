@@ -36,7 +36,7 @@ if os.environ.get('LUMENWING_DISPLAY_COMPOSITE')=='1':
         from arm64_window_atlas import ATLAS_SIZE
         size=ATLAS_SIZE
 command=['python3','-u',str(Path(__file__).resolve().parents[2]/'scripts/probe-quartzcore-metal.py'),
-    '--scout',str(Path('/root/.local/share/lumenwing/native-27.2/metal') if os.environ.get('LUMENWING_PACKAGED_RUNTIME')=='1' else Path('/root/macrun-tools/metal') if Path('/root/macrun-tools/metal/cross-plugin/functions.json').is_file() else root/'metal-scout.aLdEY5'),'--bridge-library',os.environ['LUMENWING_RENDER_BRIDGE'],
+    '--scout',str(Path('/root/.local/share/lumenwing/native-27.2-v002/metal') if os.environ.get('LUMENWING_PACKAGED_RUNTIME')=='1' else Path('/root/macrun-tools/metal') if Path('/root/macrun-tools/metal/cross-plugin/functions.json').is_file() else root/'metal-scout.aLdEY5'),'--bridge-library',os.environ['LUMENWING_RENDER_BRIDGE'],
     '--source',str(source),'--source-pid',str(header['source_epoch']),'--out',str(out),
     '--context',context,'--width',str(size[0]),'--height',str(size[1]),'--changed-frames-only','--inline-metal-calls','--damage-only',
     '--native-window','--metal-remote-descriptor',os.environ['LUMENWING_METAL_REMOTE_DESCRIPTOR'],'--wall-seconds',os.environ.get('LUMENWING_RENDER_SECONDS','180')]

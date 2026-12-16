@@ -1,0 +1,25 @@
+Lumenwing 0.0.2 native runtime
+
+The Lumenwing Attribution License applies to original Lumenwing code.
+Third-party components retain their own terms. See native-licenses/ and
+https://github.com/preinfection/lumenwing/releases/download/v0.0.2/Lumenwing-v0.0.2-native-source.zip
+The tagged launcher and Python sources are at
+https://github.com/preinfection/lumenwing/tree/v0.0.2
+
+The Windows Metal bridge and guest Metal plugin derive from the GPL-2.0-or-later
+parts of AFK-surf/xnulinux and steelbrain/metal2vulkan. The shim header carries
+its BSD-2-Clause-Patent terms. See individual source files for credits.
+The source archive includes the Windows port, guest build and linked Cargo
+sources. The local graphics port and guest adapter were prepared for this
+release on December 16, 2026.
+
+Unicorn 2.1.4 is the separate GPL-2.0 fallback library. The archive contains
+the upstream source package, the inline exit patch used in this build and
+Unicorn's license texts. Its API headers have their own terms. The Dynarmic
+source snapshot includes the Lumenwing fork of azahar-emu/dynarmic at
+4c709187c1662b20e9ed5b92d2c0db059da888d5 and its bundled dependencies.
+The CPython modules accelerate the Python sources under wsl. See the separate
+launcher notices and bundled font licenses for UI credits.
+
+These components are supplied without warranty. Apple applications, SDKs,
+operating system files, personal project data and credentials are excluded.

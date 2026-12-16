@@ -1,12 +1,20 @@
-# Lumenwing v0.0.1 for Xcode 27.2
+# Lumenwing v0.0.2 for Windows x64
 
-**Launcher preview for configured Windows x64 PCs.** The public ZIP includes the launcher, backend and source. The native emulator and Windows bridge used in the recording are separate prerequisites. There is no public download for that bundle in this release. On a fresh PC you can inspect the launcher, but you cannot start Xcode from this ZIP alone. Check the requirements before downloading Apple files.
+**Experimental.** Download the [Windows ZIP](https://github.com/preinfection/lumenwing/releases/download/v0.0.2/Lumenwing-v0.0.2-windows-x64.zip) and extract the entire folder. The native runtime is included. GitHub's automatic source archives contain source only.
 
 The launcher manages the Windows viewer and a WSL 2 guest. The command-line interface and the native app use the same backend. Use only trusted projects. The emulator runs as root inside WSL, can read Windows files and does not enforce all macOS sandbox rules. Use a disposable environment for evaluation. Do not store your only copy of a project here.
 
 ## Opening the Windows launcher
 
-Use the compiled Lumenwing.exe in the root of your extracted preview folder or follow the [Rust build instructions](../app/README.md). Keep the executable beside the launcher, tools, windows and wsl directories. The app uses local Node and Python installations. On an already provisioned PC, open Lumenwing.exe and review the setup checks. Only if you have a separate matching bundle in the runtime folder, you can install it from PowerShell with `.\launcher\backend\setup.ps1 -Bundle .\runtime` in the extracted directory. This reuses the installed Apple files. Launching the executable alone without its backend will fail. This preview only targets Xcode 27.2. If you select Cancel during setup, the launcher finishes its current step and keeps completed files.
+Start with the requirements and downloads below. Use a fresh Ubuntu-24.04 distribution, finish its first-run prompts and close any running guest before setup. From the extracted directory in PowerShell run the following.
+
+```powershell
+.\Install.ps1 -Xip 'D:\Downloads\Xcode_27.2.xip'
+```
+
+Review what setup will do and type INSTALL to proceed. The script installs Ubuntu prerequisites, checks the bundled Windows and Linux files against the manifests and imports the Apple files. The iOS runtime supplies a notification service required by the launcher. Simulator deployment remains unverified. For an interrupted setup, rerun the same command. Existing installations that differ will be left in place for review.
+
+Open Lumenwing.exe, read the Xcode licence when prompted and decide whether to accept it. Check the installation with `node launcher/backend/cli.mjs verify` from the same folder. Select a trusted project or start Xcode without a project. Keep the executable and its folders together. The [Rust build guide](../app/README.md) covers building the UI.
 
 ### First window
 
@@ -14,7 +22,7 @@ On this laptop, loading the first window took about ten minutes. For a desktop-o
 
 Allow several GiB of headroom even on a preconfigured PC. On a 16 GiB laptop the Windows paging file grew by multiple GiB during the test. Keep important work outside the guest and export saved changes before the session time limit.
 
-## On the existing development PC
+## Command-line controls
 
 From the repository root in Windows PowerShell, use these commands individually.
 
@@ -28,16 +36,14 @@ node launcher/backend/cli.mjs stop
 
 To open a project at launch, use `node launcher/backend/cli.mjs start "D:\Projects\Hello"`. Select a dedicated folder with exactly one .xcodeproj. The guest builds a separate copy. Save your changes in Xcode before closing it. Stop terminates the guest, including unsaved changes. Each run gets a unique folder. Keep the old folders until you have recovered any work you want to retain. Run `node launcher/backend/cli.mjs export` to write a fresh verified project ZIP into the Windows run folder. Pass a recorded run ID after export to select an earlier session. It does not replace the original. Default session duration is 60 minutes. For a long build, set a longer limit in Settings before launching and allow enough memory for the guest. The sample Run and Test used a 10 GiB limit on a 16 GiB laptop.
 
-## Developer setup with a separately supplied native bundle
+## Requirements and downloads
 
-**Untested on a clean PC.** Continue only if you have a separate runtime matching [native-27.2.json](native-27.2.json). See [sources.json](sources.json) for upstream projects and Apple archives. These links alone do not recreate the custom binaries. The instructions below assume an existing matching bundle. Simulator staging uses setup.ps1.
-
-1. Use Windows x64 with a working Vulkan driver, Windows Python 3.11+, Node 22+ and WSL 2 with Ubuntu-24.04. Use `wsl --install -d Ubuntu-24.04` if needed, finish Ubuntu setup and check `wsl --list --verbose`. Use WSL NAT networking. The viewer uses a private connection for graphics. The packaged input relay uses a local pipe to WSL and a guest loopback socket. Allow space for the WSL virtual disk to grow on its physical drive. The reference extraction contains about 40 GB of logical file data. Temporary disk images, original archives, caches, builds and swap need additional space. Plan for at least 100 GiB free on the WSL host drive plus the input downloads. This is an estimate.
+1. Use Windows x64 with a working Vulkan driver, Windows Python 3.11+, Node 22+ and WSL 2 with Ubuntu-24.04. Use `wsl --install -d Ubuntu-24.04` if needed, finish Ubuntu setup and check `wsl --list --verbose`. Use WSL NAT networking. The viewer uses a private connection for graphics. The packaged input relay uses a local pipe to WSL and a guest loopback socket. Allow space for the WSL virtual disk to grow on its physical drive. The reference extraction contains about 40 GB of logical file data. Temporary disk images, original archives, caches, builds and swap need additional space. Plan for at least 110 GiB free on the WSL host drive plus the input downloads. This is an estimate.
 2. Obtain [Xcode 27.2 (27B51)](https://developer.apple.com/services-account/download?path=/Developer_Tools/Xcode_27.2/Xcode_27.2.xip) with your own Apple account. Setup reads three images directly from the [matching macOS restore archive](https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw). Use only trusted originals you are permitted to use. See [sources.json](sources.json) for the recorded component names, URLs and available checksums. The iOS simulator asset address is looked up at setup time. Never store transient download keys in a release.
-3. From the repository root, run the following in PowerShell after replacing the example paths. The prerequisites flag installs Ubuntu packages and builds helpers. The simulator flag requests iOS 27.2 build 24B8117 from Apple for the guest notification service. Both are explicit. The script does not remove a previous installation. Already installed Xcode and macOS trees can be reused. Omit -Xip when Xcode is already installed. Add -Ipsw with the original UniversalMac_27.2_26B123_Restore.ipsw path to use a local copy. Close Xcode before changing installed components. Keep this checkout on a local Windows drive and preserve LF line endings for the Linux scripts.
+3. For advanced setup you can run the underlying script directly from the extracted ZIP instead of Install.ps1. The prerequisites flag installs Ubuntu packages and builds helpers. The simulator flag requests iOS 27.2 build 24B8117 from Apple for the guest notification service. Both are explicit. The script does not remove a previous installation. Already installed Xcode and macOS trees can be reused. Omit -Xip when Xcode is already installed. Add -Ipsw with the original UniversalMac_27.2_26B123_Restore.ipsw path to use a local copy. Close Xcode before changing installed components. Keep this checkout on a local Windows drive and preserve LF line endings for the Linux scripts.
 
 ```powershell
-.\launcher\backend\setup.ps1 -Bundle 'D:\Downloads\runtime' -Xip 'D:\Downloads\Xcode_27.2.xip' -InstallPrerequisites -InstallSimulatorRuntime
+.\launcher\backend\setup.ps1 -Bundle '.\runtime' -Xip 'D:\Downloads\Xcode_27.2.xip' -InstallPrerequisites -InstallSimulatorRuntime
 ```
 
 4. Inspect any reported missing files. Review the licence in an interactive terminal using `node launcher/backend/cli.mjs license` and decide whether to accept. Then run verify, status and start. A first window may take several minutes. A successful launch does not establish support for an arbitrary project, device signing or Simulator deployment.

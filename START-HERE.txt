@@ -1,0 +1,34 @@
+Lumenwing v0.0.2 for Windows x64
+
+The native runtime is in this ZIP. Setup still needs your own copy of Xcode.
+This is experimental. The complete install has not been verified on a second PC.
+
+1. Use Windows 11 x64 with a Vulkan driver, Node.js 22 or later, Python 3.11
+   or later on PATH and WSL 2 with Ubuntu-24.04. Finish Ubuntu's first-run
+   prompts first. Use a disposable environment. The guest runs as root in
+   Ubuntu and can access Windows files. Open only trusted projects.
+
+2. Leave at least 110 GiB free on the WSL drive, plus room for your archive.
+   Download Xcode_27.2.xip (build 27B51) from https://developer.apple.com/download/all/
+   with your Apple account. Check the terms that apply to you.
+   Setup downloads the required macOS files and iOS support runtime separately.
+
+3. Extract the entire Windows ZIP into a new writable local folder. Read
+   launcher/backend/SETUP.md. Open PowerShell there and run
+
+   .\Install.ps1
+
+   Enter the full XIP path when prompted. Review the setup summary.
+   If script execution is restricted, follow your administrator's policy.
+   Keep the terminal open and check for errors before continuing.
+
+4. Open Lumenwing.exe in the same folder and review the Xcode licence.
+   Check your installation in PowerShell with
+
+   node launcher/backend/cli.mjs verify
+
+5. Open a project or start Xcode. The first window can take several minutes.
+   Save and export edits before stopping. Sessions use separate project copies.
+
+See docs/testing-status.md for remaining checks and NATIVE-NOTICES.txt for
+the runtime source and licence information.
