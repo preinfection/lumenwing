@@ -1,0 +1,57 @@
+name: Refresh README release badge
+on:
+  release:
+    types: [published, edited, unpublished, deleted, released]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: readme-release-badge
+
+jobs:
+  badge:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Update only the release badge on the default branch
+        shell: python
+        run: |
+          import base64, html, json, os, re, subprocess
+          from urllib.parse import quote
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          root = f"repos/{repo}"
+          def get(path):
+              return json.loads(subprocess.check_output(["gh", "api", root + path]))
+
+          # A private repo cannot use Shields' public GitHub release lookup.
+          # Use the latest published tag, falling back to Preview before release.
+          pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
+                                                     root + "/releases?per_page=100"]))
+          releases = [r for page in pages for r in page if not r["draft"] and r["published_at"]]
+          link, label, value = "docs/testing-status.md", "Status", "Preview"
+          if releases:
+              release = max(releases, key=lambda r: r["published_at"])
+              tag = release["tag_name"]
+              link = f"https://github.com/{repo}/releases/tag/" + quote(tag, safe="")
+              label = "Prerelease" if release["prerelease"] else "Release"
+              value = quote(tag, safe="").replace("_", "__").replace("-", "--")
+
+          alt = html.escape(tag) if releases else value
+          file = get("/contents/README.md")
+          text = base64.b64decode(file["content"]).decode()
+          badge = (f'<a href="{link}"><img alt="{label} {alt}" height="24" '
+                   f'src="https://img.shields.io/badge/{label}-{value}-2563eb?labelColor=1e293b"></a>')
+          pattern = (r'<a href="[^"]+"><img alt="[^"]+" height="24" '
+                     r'src="https://img\.shields\.io/badge/(?:Status|Release|Prerelease)-[^"]+-2563eb\?labelColor=1e293b"></a>')
+          updated, count = re.subn(pattern, lambda _: badge, text)
+          if count != 1:
+              raise SystemExit("Expected one release badge. README left unchanged.")
+          if updated != text:
+              body = dict(message="Refresh release badge", sha=file["sha"],
+                          content=base64.b64encode(updated.encode()).decode())
+              subprocess.run(["gh", "api", "--method", "PUT", root + "/contents/README.md",
+                              "--input", "-", "--silent"], input=json.dumps(body), text=True, check=True)

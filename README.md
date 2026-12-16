@@ -5,9 +5,7 @@
 <p align="center">Run ARM64 Xcode on Windows without booting macOS.</p>
 
 <p align="center">
-  <a href="docs/testing-status.md"><img src="assets/badges/status.svg" alt="Status Preview" width="129" height="40"></a><br>
-  <a href="#requirements"><img src="assets/badges/windows.svg" alt="Windows 11 x64 + WSL 2" width="188" height="40"></a><br>
-  <a href="#status"><img src="assets/badges/xcode.svg" alt="Xcode 27.2 ARM64" width="155" height="40"></a>
+  <a href="docs/testing-status.md"><img alt="Status Preview" height="24" src="https://img.shields.io/badge/Status-Preview-2563eb?labelColor=1e293b"></a>&emsp;<a href="#requirements"><img alt="Windows 11 x64 + WSL 2" height="24" src="https://img.shields.io/badge/Windows-11%20x64%20%2B%20WSL%202-0284c7?labelColor=1e293b"></a>&emsp;<a href="#status"><img alt="Xcode 27.2 ARM64" height="24" src="https://img.shields.io/badge/Xcode-27.2%20ARM64-7c3aed?labelColor=1e293b"></a>
 </p>
 
 > [!WARNING]
